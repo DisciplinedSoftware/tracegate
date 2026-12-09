@@ -1,0 +1,8 @@
+{
+  "name": "tracegate-feel-oracle",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "feelin": "^8.2.2"
+  }
+}

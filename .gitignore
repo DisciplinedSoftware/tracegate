@@ -1,0 +1,6 @@
+target/
+node_modules/
+dist/
+tracegate-data/
+*.log
+tracegate-work/

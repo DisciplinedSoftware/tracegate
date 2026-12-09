@@ -1,0 +1,19 @@
+//! Tracegate: map a process, track items through its gates, keep the trace.
+
+pub mod bpmn;
+pub mod calendar;
+pub mod db;
+pub mod decision;
+pub mod dmn;
+pub mod engine;
+pub mod error;
+pub mod expr;
+pub mod feel;
+pub mod http;
+pub mod layout;
+pub mod mcp;
+pub mod model;
+pub mod ops;
+pub mod seed;
+pub mod source;
+pub mod worker;

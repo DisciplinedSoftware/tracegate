@@ -1,0 +1,584 @@
+# Tracegate
+
+Map a process, run items through its gates, keep the trace.
+
+Tracegate draws a process as a diagram (BPMN 2.0, value stream mapping, or both in one diagram), then takes any number of items through it. The engine runs what can run by itself: workers execute the commands of automated actions, conditions decide gates, timers fire, messages arrive, sub-processes and called processes run their own steps. It stops wherever a person is needed, at a manual action or a manual gate. Everything that happens is recorded: which state each item is in, which path it took, how often it went back for rework, what each command printed, and which notes and documents were attached along the way.
+
+The first use case is following codebases being ported from one language to another (`examples/codebase-port.yaml`), but nothing in the product is specific to that.
+
+- **Backend**: Rust (`backend/`). One binary: the engine with its REST API and MCP server, the worker, and optionally the web UI. Data is one SQLite file plus a folder of attached files.
+- **Frontend**: TypeScript and React (`frontend/`). It holds no data of its own; everything goes through the REST API.
+
+## Quick start
+
+Needs Rust 1.88 or later and Node.js 22 or later.
+
+```bash
+# build the UI, then run the server with the UI, the example templates and one built-in worker
+cd frontend && npm install && npm run build && cd ..
+cd backend && cargo run --release -- serve --static-dir ../frontend/dist --seed --workers 1
+```
+
+Open <http://127.0.0.1:8787>.
+
+- **Tracking by hand:** under **Templates**, open *Codebase port*, choose **Create process from template**, register an item on the **Items** tab and open it. Every step waits for you.
+- **Execution:** do the same with *Automated checks (example)*. The item runs by itself: a command fails once, the gate sends it back, a timer waits, the second run passes, and it stops at the manual action *Sign-off* for you. The commands of that example only print and write small files.
+- **More BPMN:** *Module checks (example)* adds a script task, an action that runs once per module, a sub-process, and a manual action with two boundary events: a reminder after 10 seconds and a message that withdraws the item.
+- **The rest of BPMN:** *Change review (example)* has a script run by a worker, a decision table, an ad-hoc sub-process, a complex gate (two of three reviews), a transaction that is cancelled and undone when the item has the variable `breaks = true`, and two event sub-processes. Name the item something with "solver" in it to take the deep lane.
+- **Decisions and FEEL:** *Dinner booking (example)* takes its decisions from a DMN file (`examples/dinner.dmn`, imported by `--seed`; see the **Decisions** page), works out the price and the tables in FEEL, waits for a deposit or two days at an event with two definitions, and reserves one table per run. Register an item with `season` ("Winter"), `guestCount` (10) and `guestsWithChildren` (true); the message `booking-cancelled` with the item's name as key, or **Start** next to *Cancelled* on the item's page, releases each table again.
+
+For frontend development, run the backend without `--static-dir` and start `npm run dev` in `frontend/`. The dev server on port 5173 forwards `/api` to the backend (`TRACEGATE_API` changes the target).
+
+| Command | What it does |
+| --- | --- |
+| `tracegate serve` | The engine: REST API under `/api`, MCP at `/mcp`, UI at `/` when `--static-dir` is given. With `--workers N` it also runs commands itself. |
+| `tracegate worker --server URL` | A worker: takes jobs from a server and runs their commands on this machine. |
+| `tracegate mcp` | MCP server on stdin/stdout, working on the same data directory |
+| `tracegate seed` | Adds the example templates when they are missing |
+| `tracegate openapi` | Prints the OpenAPI 3.1 description of the REST API |
+
+`--data-dir` (or `TRACEGATE_DATA_DIR`, default `./tracegate-data`) says where data lives. `--addr` (or `TRACEGATE_ADDR`) defaults to `127.0.0.1:8787`.
+
+## Vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| Process | A mapped workflow: nodes joined by edges. |
+| Template | A process definition kept as a starting point. It holds no items. |
+| Item | The thing taken through a process, for example one codebase. A process can hold many items. |
+| Action | A node where work happens: a BPMN task, a VSM process step. |
+| Gate | A node where a decision is taken: a BPMN gateway. Its outgoing edges are its outcomes, and an outcome may lead back to an earlier state (rework). |
+| State | One stay of an item in one node. It is *pending* (waiting for a manual start), *active* or *closed*. |
+| Performer | Who does the work of a state: a **person** (a manual action or a manual gate), a **worker** (an action with a command), a **timer**, an **event** (a message, a signal or a condition the state waits for), another **process** (a call activity), the **steps** inside it (a sub-process), or the **engine** (pass-through states, script tasks, and gates decided by conditions). |
+| Inside | A sub-process, or an action that runs several times, is open while states inside it are. It is not itself "where the item is"; the states inside are. |
+| Job | One execution of an action's command for one item, queued for a pool of workers. |
+| Worker | A program that takes jobs and runs them. A *pool* is a name that says which workers may take a job. |
+| Variables | What the process knows about an item: inputs given when it was registered, results of commands, values people set. Conditions read them. |
+| Trigger | When a state *starts*. *Automatic*: as soon as the previous one closes. *Manual*: it waits until someone starts it. This is separate from who performs it: a command can wait for a manual start too. |
+
+## How the engine works
+
+The engine moves items and records every move in an append-only log. It never runs a command itself: it queues a job, and a worker runs it.
+
+- Registering an item places it on the start of its process: the start events, or when there are none, the nodes without incoming flow.
+- When a state starts, its performer gets the work:
+  - **An action with a command** gets a job. When the job succeeds, the state closes and the item moves on.
+  - **A timer event** closes when its duration has passed.
+  - **A gate whose outgoing flows have conditions** is decided on the spot.
+  - **A sub-process** starts its inner steps and completes when none of them is open any more. **A call activity** sends a child item through another process and waits for it.
+  - **A message or signal event** waits to be told; **an event-based gate** waits for the first of the events after it.
+  - **Start and end events, parallel gates and gates that only merge paths** pass through. Events that throw (a message, a signal, an error, a compensation) do so on the way.
+  - **Everything else waits for a person**: a manual action, a gate without conditions, a message or signal event. It is closed with `state_close` from the UI, the API or MCP. The engine waits for as long as it takes.
+- A node set to start **manually** is reached as *pending* and must be started first, whoever performs it.
+- While an action is open, the **boundary events** on it listen. When one fires, the item leaves along its flow, instead of the action (interrupting: the action stops, with its command, its inner steps and the items it called) or in addition to it.
+- A parallel gate with several outgoing flows opens all of them. With several incoming flows it waits until each one has arrived. An inclusive gate that joins paths waits for those that can still arrive, and no longer.
+- An item is completed when no state is open any more.
+
+The current state, the traversed path and the rework count are derived from the log, so they cannot drift apart. A rework loop is one trip along an edge that leads back to an earlier state.
+
+A process can be edited while items are in it. Only removing a state that an item currently occupies is refused.
+
+## Executing a process
+
+### Commands
+
+Give an action a `run` block and it becomes executable:
+
+```yaml
+- id: cargo_checks
+  kind: bpmn:task
+  name: Cargo checks
+  run:
+    command: cargo clippy --all-targets -- -D warnings && cargo test
+    dir: ${port_dir}          # an item variable; default: an empty scratch directory
+    pool: local               # which workers may run it; default: default
+    timeout: 30m              # default 1h
+    retries: 1                # further attempts after a failure; default 0
+    allow_failure: true       # a non-zero exit code is a result, see below
+    env: { RUSTFLAGS: "-D warnings", BASELINE: "${source_dir}" }
+```
+
+The command runs under `sh -c` on the worker. It sees:
+
+| In the command | Meaning |
+| --- | --- |
+| `$TG_ITEM_NAME`, `$TG_ITEM_ID`, `$TG_ITEM_REF` | The item and its external reference |
+| `$TG_VAR_<NAME>` | Every text, number or boolean variable of the item, e.g. `$TG_VAR_PORT_DIR` |
+| `$TG_VARIABLES` | A JSON file with all variables |
+| `$TG_OUTPUT` | Write a JSON object to this file to report results |
+| `$TG_ARTIFACTS` | Files written to this directory are attached to the state as documents |
+| `$TG_RUN`, `$TG_ATTEMPT` | How often the action has run for this item, and the attempt within this run |
+
+Afterwards the item has a variable named after the node:
+
+```json
+{ "cargo_checks": { "ok": true, "exit_code": 0, "duration_seconds": 41.2, "run": 2, "worker": "laptop" } }
+```
+
+plus whatever the command wrote to `$TG_OUTPUT`. What the command printed is attached to the state as a document (`cargo_checks run 2 attempt 1.log`), with the command line, the worker and the exit code. Output beyond the last megabyte is dropped.
+
+`${name}` in `dir` and `env` is filled in from the item's variables when the job is queued (`${item.name}`, `${item.id}` and `${item.ref}` are there too). The command itself is not rewritten; it reads variables through the environment. The **Items** tab asks for the variables a process uses this way.
+
+### Conditions
+
+A condition on a flow lets its gate decide by itself:
+
+```yaml
+edges:
+  - { from: checks_pass, to: numerical_equivalence, name: "yes", condition: cargo_checks.ok }
+  - { from: checks_pass, to: wait_commit, name: "no" }      # no condition: the default
+  - { from: within_tolerance, to: performance, name: "yes", condition: compare.max_error < 1e-6 and compare.cases >= 10 }
+```
+
+The gate takes the first flow whose condition is true (an inclusive gate: all of them). The flow without a condition is the default. Operators: `= != < <= > >=`, `and or not`, `+ - * / %`, parentheses; values: numbers, `'text'`, `true`, `false`, `null`; variables by path (`a.b[0]`, positions from 0). What other tools write as JUEL is read as well: `eq ne lt gt le ge`, `div mod`, `empty x`, `c ? a : b`.
+
+Conditions also work on the flows out of an action or an event, where they pick the way once the work is done. They never take a manual action away from its person: the action waits, and when the person closes it without naming an outcome, the conditions choose.
+
+A variable that is not set makes the condition undecidable rather than false, so a misspelt name stops the gate for a person instead of quietly taking the default. Only `= null` and `!= null` accept a missing variable. A gate that cannot be decided stays open, says why, and is decided as soon as the variable is set, or by a person picking the outcome.
+
+**FEEL.** An expression that starts with `=` is FEEL, the expression language of BPMN and DMN tools, with FEEL's own rules: positions count from 1, a variable that is not set is `null`, and there are `if … then … else`, `for`, `some`/`every`, lists, contexts, ranges, dates and durations and the built-in functions (`=sum(order.lines[qty > 2].price)`, `=date(due) < today()`). This holds wherever an expression is written: conditions, `data.set`, inputs and outputs, completion conditions. A FEEL condition that gives `null` stops its gate for a person, like an unset variable does. FEEL computes with decimals of 34 significant digits, as DMN asks: `0.1 + 0.2` is `0.3`. JSON has no decimals, so a number from JSON is taken as it is written there, and a number that goes to JSON is a whole number when it is one that fits 64 bits and otherwise the nearest 64-bit float (15 to 17 digits); `string(n)` keeps every digit. Time-zone names (`@Europe/Paris`) are compared by the bundled IANA rules.
+
+**Conditions in a scripting language.** A flow with `data: { language: javascript }` (or `python`, `groovy`) has its condition evaluated by a worker, with `node`, `python3` or `groovy` on the worker's machine:
+
+```yaml
+- { from: size, to: big, name: big, condition: "order.lines.filter((l) => l.qty > 2).length >= 2", data: { language: javascript } }
+```
+
+Variables are names in the condition (`execution.getVariable("name")`, as other engines write it, works too). The gate waits for that job as an action waits for its command; when the script fails, the job is *failed* and a person decides the gate or retries. A loop that comes back to such a gate five times in a row with nobody stepping in is stopped the same way as a loop of commands.
+
+The conditions an element has of its own can be scripted the same way: the condition of a loop (`data.loop.language`), the completion condition of a multi-instance action (`data.multi_instance.completion_language`) or of an ad-hoc sub-process (`data.completion_language`), and the condition of a conditional event (`data.language` on an intermediate event, a boundary event or the start of an event sub-process):
+
+```yaml
+- { id: polish, kind: "bpmn:task", name: Polish, data: { loop: { condition: "shine < 3", language: javascript } } }
+- { id: enough, kind: "bpmn:intermediateEvent", name: Enough stock, data: { event_type: conditional, condition: "stock >= 10", language: python } }
+```
+
+The worker is asked once after each run that ended (a loop, a completion condition) or once per change of the item's variables (an event); the answer is kept with its job, never as a variable. While it is asked, the state waits; an answer that could not be given (the job failed) counts as not given until a person retries the job. The one place a scripting language does not work is the conditional start event of a process: there is no item yet whose worker could be asked, and the validation says so.
+
+### Timers and events
+
+An intermediate event with `data: { event_type: timer, duration: 10m }` closes when the time has passed. A timer can also name a moment (`date: 2026-12-24T10:00:00Z`) or repeat (`cycle: R3/PT10M`, three times ten minutes apart; `R/PT1H` or `1h` without end); durations may be written the ISO 8601 way (`PT10M`, and `P1M` or `P1Y` for a calendar month or year). A cycle can be a cron expression, in UTC: `0 2 * * *` (minute, hour, day, month, weekday), `0 0 9 ? * MON-FRI` (with seconds in front, as Spring and Camunda 8 write it), `@daily`; as day of the month `L` (the last), `L-2`, `15W` (the working day nearest to the 15th) and `LW` (the last working day), as weekday `FRI#3` (the third Friday) and `FRIL` (the last Friday). A message event with a message name closes when that message is published, for example by a CI job when a commit lands (`POST /api/messages` with `name`, the `key` that says which item, and `variables` such as the commit id). An event without a name waits until something closes it with `state_close`. *BPMN elements* below has the rest: signals, boundary events, event-based gates.
+
+### Manual actions and manual gates
+
+An action without a command is a manual action; a gate without conditions is a manual gate. The engine stops there and the item page shows it as waiting for a person. Closing it can record results for later conditions:
+
+```bash
+curl -s -X POST $API/items/<item_id>/states/close -H 'content-type: application/json' \
+     -d '{"actor":"pl","note":"Reviewed with the owner.","variables":{"review":{"approved":true}}}'
+```
+
+### When something goes wrong
+
+The engine never moves an item on after a failure. It retries what it may, then stops and says what a person has to look at (`tracking.problems`, the **Needs attention** marker in the UI):
+
+| What happened | What the engine does |
+| --- | --- |
+| The command exits non-zero | With `allow_failure`: that is the result (`ok: false`), the state closes and the next gate can send the item back. Otherwise: tried again while `retries` are left, then the job is *failed*. |
+| The command runs longer than `timeout` | It is stopped, with everything it started. Counts as a failed attempt. |
+| The worker disappears | Its lease runs out (60 s without a heartbeat by default) and the job goes to another worker. This does not use up a retry, up to three times. A late result from the lost worker is refused. |
+| A variable used in `dir` or `env` is not set, or the directory does not exist on the worker | The job is *failed* with that reason. |
+| A rework loop keeps going round with nobody stepping in | After `max_runs` runs of a command in a row (default 5) the next job is not started. An action that runs once per element, a loop action and a call activity are stopped the same way after 5 entries in a row; **Check again** lets them run once more. Stepping in means a person or an outside caller closing or starting a state of that item, retrying a job, or asking the engine to check again. |
+| A gate's conditions cannot be decided | The gate stays open with the reason. |
+| A call activity names a process that does not exist, a list for a multi-instance action is missing, a called item ends in an uncaught error | The state stays open with the reason. **Check again** (`item_advance`) tries it anew once the cause is fixed. |
+| The command succeeded but the diagram gives the item nowhere to go (for example gates that pass it round forever) | The result is kept, the state stays open and says why. After the diagram is corrected, **Check again** (`item_advance`) moves the item on. |
+
+To step in: **retry** the job (`job_retry`; the command is prepared again from the current diagram and variables), **cancel** it (`job_cancel`; a running command is stopped on the worker), set a **variable** (`item_update`), or **close the state by hand** (`state_close`, with `{"<node id>": {"ok": false}}` in `variables` to record that it did not pass).
+
+## BPMN elements
+
+Everything below can be drawn in the editor, written as code, and imported from or exported to BPMN 2.0 XML.
+
+| BPMN element | How it executes here |
+| --- | --- |
+| User task, manual task | A manual action: a person closes it. |
+| Service task | With a command: a worker runs it. Without: a manual action. |
+| Script task | With `data.script` and `data.script_format`: a worker runs the script with the interpreter of its language. In FEEL (`script_format: feel`), or with `data.set`: the engine works it out itself. |
+| Business-rule task | With `data.decision`: the engine evaluates the decision table. With `data.decision_ref`: the decision of that name from an imported DMN file. |
+| Send task | With a message name: sends that message. With a command: a worker runs it. |
+| Receive task, message catch event | With a message name: waits for that message (`message_publish`). Without: waits for a person or an API call. A receive task with `instantiate: true` creates the item when its message comes. |
+| Timer catch event | Closes after its duration or at its date. |
+| Multiple and parallel multiple events | An event with several definitions (`data.events`) happens when any one of them does; with `parallel: true`, when all of them have. A throwing one throws them all. |
+| Signal, conditional, link events | Wait for a signal broadcast, for a condition on the variables to become true, or jump from a link throw event to the catch event of the same name. |
+| Message, signal, escalation throw events and end events | Send the message to its one receiver, broadcast the signal, or raise the escalation, and go on. |
+| Error end event | Ends its sub-process; the nearest error boundary event for that code takes the item. Uncaught, the item ends there with outcome `error:<code>`. |
+| Terminate end event | Ends everything still open in its sub-process, or in the item. |
+| Cancel end event, cancel boundary event | In a transaction: stops it, undoes what it completed, and leaves by the cancel boundary event. |
+| Exclusive and inclusive gateway | By conditions, or by a person. An inclusive gateway that joins waits for every path that can still arrive. |
+| Parallel gateway | Opens every outgoing path; waits for every incoming one. |
+| Complex gateway | Splits like an inclusive gateway. As a join it fires once enough paths arrived (a count or a condition) and absorbs the rest. |
+| Event-based gateway | Waits for the first of the timers, messages, signals and conditions after it; the others stop listening. With `event_gate_type: parallel`, for all of them. With `instantiate: true`, the first of its events creates the item (of the parallel kind: when all of them have come). |
+| Sub-process (expanded) | Runs its inner steps; completes when none is open. With `own_variables: true` what is set inside stays inside. |
+| Event sub-process | Starts on its start event while the scope around it is open, or by hand; interrupting or not. |
+| Transaction | A sub-process whose completed work is undone when it is cancelled. |
+| Ad-hoc sub-process | Its steps are started in any order, any number of times; complete by condition or by hand. |
+| Call activity | Sends a child item through another process and waits for it; what it hands over and takes back is set by `input`, `input_all`, `output`, `output_all`. |
+| Boundary event: timer, message, signal, conditional, error, escalation | Fires while its action is open; interrupting or not. A timer may repeat. |
+| Compensation boundary event, compensation throw event, compensation action | The throw event runs the compensation actions of what was completed, last completed first; once per completed run of a multi-instance or loop action. |
+| Multi-instance and loop markers | The action runs once per element of a list, at once or one after the other, or repeats while a condition holds. |
+| Message, signal, timer and conditional start events | A published message or signal, a timer that is due (also by cron expression), or offered variables for which the condition holds start a new item; with `check_every` the engine looks at the condition by itself. |
+| Several flows out of an activity | A choice by default; with `data.split: all`, BPMN's implicit split (set for files imported from other tools). |
+| Pools, lanes, data objects, annotations, message flows | Drawn; they have no effect on execution, except a data object inside a sub-process that names a `variable`. |
+
+**Sub-process.** Inner steps name their sub-process as `parent`:
+
+```yaml
+- { id: package, kind: "bpmn:subProcess", name: Package }
+- { id: archive, kind: "bpmn:task", name: Archive, parent: package, run: { command: ./archive.sh } }
+- { id: checksum, kind: "bpmn:task", name: Checksum, parent: package, run: { command: ./sum.sh } }
+edges:
+  - { from: archive, to: checksum }      # inside the sub-process
+  - { from: package, to: approve }       # the sub-process itself is connected like any action
+```
+
+**Boundary events** name the action they sit on as `attached_to`:
+
+```yaml
+- { id: approve, kind: "bpmn:task", name: Approve release }
+- { id: remind, kind: "bpmn:boundaryEvent", name: After 2 days, attached_to: approve,
+    data: { event_type: timer, duration: 2d, interrupting: false } }       # opens a second path
+- { id: withdrawn, kind: "bpmn:boundaryEvent", name: Withdrawn, attached_to: approve,
+    data: { event_type: message, message: withdrawn, correlation_key: "${item.name}" } }   # takes the item away
+- { id: broken, kind: "bpmn:boundaryEvent", name: Build broken, attached_to: build,
+    data: { event_type: error } }                                           # catches a failed command
+```
+
+A command that fails for good (no retries left, no `allow_failure`) goes to the error boundary event of its action, or of a sub-process around it, when there is one; otherwise it waits for a person as before. A command can name its error by writing `{"error_code": "DISK"}` to `$TG_OUTPUT` before it exits non-zero; a boundary event with `error: DISK` catches just that one, and such an error is not retried. A person can take any boundary path by hand: close the state with the boundary event's name as `outcome`.
+
+**Messages and signals.** A message goes to exactly one waiting state; a signal goes to all of them.
+
+```bash
+curl -s -X POST $API/messages -H 'content-type: application/json' \
+     -d '{"name":"commit-pushed","key":"solver-core","variables":{"commit":"4f2a91c"}}'
+curl -s -X POST $API/signals -H 'content-type: application/json' -d '{"name":"code-freeze"}'
+```
+
+A waiting state may name a `correlation_key` (for example `${item.name}` or `${order_id}`); it then takes only messages with that key, which is how one of many items waiting for the same message name is picked. When several states could take a message, it is refused rather than delivered to a guess. When nobody waits and no process starts on that message, the answer says `delivered: false`; with a `ttl` the message is kept for a while (see *Kept messages* below). Message throw events and message end events deliver the same way, between items.
+
+**Call activity.** `data.called_process` names a process (by id or name; a template cannot be called). The child item starts with a copy of the caller's variables (or, with `data.input`, with what that names) and its own page, history and jobs; when it completes, the caller gets `<node id>: { ok, item_id, outcome, variables }`, where `variables` is what the child added or changed, and moves on. `data.input_all: true` hands over everything and the inputs in addition, `data.input_all: false` only the inputs (nothing, without inputs); `data.output_all: true` also sets every variable the child ended with on the caller, under its own name. If the caller's state is interrupted, the child is cancelled. If the child ends in an error, an error boundary event on the call activity takes it; without one, the call activity stays open and says so. An escalation nothing catches in the child reaches the escalation boundary events of the call activity.
+
+**Once per element, and loops.**
+
+```yaml
+- id: check
+  kind: bpmn:task
+  name: Check module
+  run: { command: './check.sh "$TG_VAR_MODULE"', allow_failure: true }
+  data: { multi_instance: { collection: modules, element: module } }   # sequential: true for one at a time
+```
+
+Each run sees its element (`module`, `module_index`); the item's own variables are not touched until all runs are in, then `check` is `{ ok, count, results: [...] }` in the order of the list, with `ok` false if any run was not. For a sub-process, the result of a run is what was set inside it. The same works on a sub-process and on a call activity (one child item per element). `completion_condition` (for example `instances.completed >= 2`) stops the remaining runs early. `data.loop: { condition, max }` repeats an action while a condition holds (`test_before: true` looks before the first run too). Both conditions may be in a scripting language, see *Conditions*.
+
+**Compensation.** An action with a compensation boundary event is undone by the action that event is connected to (`data.for_compensation: true`). A compensation throw event runs those actions for everything that completed in its sub-process, one at a time, last completed first, and goes on when they are done.
+
+Compensation reaches into a completed sub-process: its inner actions are undone unless the sub-process has compensation of its own (a compensation boundary event, or an event sub-process whose start event has `event_type: compensation`). Of a multi-instance or loop action every completed run is undone by itself, and the undoing action sees the variables that run had (its element). A compensation throw event inside an event sub-process undoes what was completed in the scope that event sub-process belongs to, which is how an error event sub-process takes back the work of its sub-process.
+
+**Event sub-process.** A sub-process with `data.triggered_by_event: true`, placed at the top level or inside a sub-process, has no flow leading to it. Its start event says what starts it, while the scope around it is open:
+
+```yaml
+- { id: on_withdrawn, kind: "bpmn:subProcess", name: Withdrawn, data: { triggered_by_event: true } }
+- { id: w_start, kind: "bpmn:startEvent", parent: on_withdrawn,
+    data: { event_type: message, message: withdrawn, correlation_key: "${item.name}" } }   # interrupting
+- { id: on_nudge, kind: "bpmn:subProcess", name: Nudge, data: { triggered_by_event: true } }
+- { id: n_start, kind: "bpmn:startEvent", parent: on_nudge,
+    data: { event_type: timer, cycle: R/P1D, interrupting: false } }                         # beside the rest, daily
+```
+
+An interrupting one stops everything else in its scope and takes its place; the scope ends when it does. One that does not interrupt runs beside the rest, as often as its event comes. The start event can be a timer, a message, a signal, a condition, an error or an escalation. An error or escalation goes to the event sub-processes inside a scope first, then to the boundary events on it, then outwards. `tracking.event_subs` lists the ones that can start for an item. Each of them can also be started by hand, as if its event had happened (`event_sub_start`, or **Start** on the item's page); only an event sub-process that undoes its sub-process (`event_type: compensation`) cannot.
+
+**Events with several definitions.** `data.events` gives an event more than one event definition:
+
+```yaml
+- id: either
+  kind: bpmn:intermediateEvent
+  name: Go, or an hour
+  data:
+    events:
+      - { event_type: message, message: go, correlation_key: "${item.name}" }
+      - { event_type: timer, duration: PT1H }
+```
+
+A catching event (a start event, an intermediate event, a boundary event, the start of an event sub-process) happens when any one of them does; the others then stop listening. With `parallel: true` it happens only once all of them have (BPMN's parallel multiple event); what came with each part is kept. A throwing event (an end event, or an intermediate event that passes through) throws them all: its signals, messages and escalations first, then at most one of error, cancel, terminate, compensation and link.
+
+**Transaction.** A sub-process with `data.transaction: true`. When an end event inside with `event_type: cancel` is reached, what still runs in the transaction stops, what was completed in it is undone (the compensation actions, last completed first), and the item leaves by the boundary event with `event_type: cancel`. Taking that boundary event by hand does the same.
+
+**Ad-hoc sub-process.** A sub-process with `data.ad_hoc: true`. Nothing in it starts by itself: its steps without an incoming flow are started from outside, in any order and as often as needed (`step_start`, or the buttons on the item's page); flows between inner steps are followed as usual.
+
+```yaml
+- { id: investigate, kind: "bpmn:subProcess", name: Investigate,
+    data: { ad_hoc: true, completion_condition: "investigated = true" } }
+- { id: read_diff, kind: "bpmn:task", name: Read the diff, parent: investigate }
+- { id: run_cases, kind: "bpmn:task", name: Run reference cases, parent: investigate, run: { command: ./cases.sh } }
+```
+
+The completion condition is looked at whenever a step ended; when it holds, the sub-process completes and what is still open in it is cancelled (`cancel_remaining: false` lets it finish instead). Without a condition a person closes the sub-process. `data.activate` (an expression giving step ids) starts some steps on entry.
+
+**Complex gateway.** `bpmn:complexGateway` with `data.activation_count: 2` fires when two of its incoming paths have arrived; `data.activation_condition` does the same with an expression over `arrived`, `incoming` and the variables. Paths of the same round that arrive later are absorbed. Without either it waits for every path that can still arrive.
+
+**Scripts.** A script task carries its script and its language; a worker runs it with the interpreter of that language (`node`, `python3`, `sh`, `bash`, `ruby`, `groovy`, `perl`, `php`, `Rscript`, `pwsh`; `data.interpreter` names another program). The script reads the variables from the JSON file `$TG_VARIABLES` and writes a JSON object to `$TG_OUTPUT`, whose entries become variables. `run` gives it a pool, a timeout and retries like any command.
+
+```yaml
+- id: count
+  kind: bpmn:task
+  name: Count words
+  data:
+    task_type: script
+    script_format: javascript
+    script: |
+      const fs = require("fs");
+      const v = JSON.parse(fs.readFileSync(process.env.TG_VARIABLES, "utf8"));
+      fs.writeFileSync(process.env.TG_OUTPUT, JSON.stringify({ words: v.text.split(" ").length }));
+```
+
+**Decision tables.** A business-rule task with `data.decision` evaluates the table when it starts and keeps the result under its id (or `data.result_variable`):
+
+```yaml
+- id: route
+  kind: bpmn:task
+  name: Choose lane
+  data:
+    task_type: businessRule
+    decision:
+      hit_policy: first                 # unique (default), first, any, priority, collect, rule_order, output_order
+      inputs: [touches_solver, lines]   # expressions
+      outputs: [lane, approvals]
+      rules:
+        - { when: [true, ">= 400"], then: ["'deep'", 2] }
+        - { when: [true, "-"],      then: ["'deep'", 1] }
+        - { when: ["-", "-"],       then: ["'light'", 0] }
+```
+
+A test is `-` (anything), a value, a comparison (`> 5`), a range (`[1..5]`, `(1..5)`), several of these separated by commas, or `not(...)`. The next gate reads `route.lane`. `collect` with `aggregation: sum` (or `min`, `max`, `count`) gives `route.value`; `collect`, `rule_order` and `output_order` give `route.results`.
+
+**Decisions from DMN files.** A DMN file is imported once (`decision_import`, or the **Decisions** page); a business-rule task then names one of its decisions by id or name:
+
+```bash
+curl -s -X POST $API/decisions -H 'content-type: application/json' -d "$(jq -Rs '{source: .}' examples/dinner.dmn)"
+```
+
+```yaml
+- { id: drinks, kind: "bpmn:task", name: Choose beverages,
+    data: { task_type: businessRule, decision_ref: Beverages, result_variable: beverages } }
+```
+
+Decision tables with every hit policy and aggregation, literal expressions, contexts, invocations, relations, lists, business knowledge models and decision services are read; the tests and expressions in them are FEEL. A decision that requires other decisions has them evaluated first. The result has DMN's shape: the value for one output, an object for several, a list for the collect, rule order and output order policies, and nothing (`null`) when no rule matches or the result is not of the type the file declares. `data.map_decision_result` (`singleEntry`, `singleResult`, `collectEntries`, `resultList`) reshapes it the way other engines offer. Importing a file with the same definitions id and namespace again replaces it, for every task that names its decisions. A file may import other DMN files (`<import>`): what the file imported as `b` defines is used as `b.Name`, its input data is given under that name (`{"b": {"Region": "north"}}`), and the files find each other by namespace among the imported files when a decision is made, so the order of importing does not matter. While an imported file is missing, `decision_import` says so and the decisions that need it stop with that reason. `decision_evaluate` tries a decision out without an item. When no imported file holds the named decision, saving the process says so, and an item stops at the task with that reason until the file is there.
+
+A table written in the task itself (`data.decision`, above) can use FEEL too: `language: feel` makes its tests FEEL unary tests and its entries FEEL expressions.
+
+**Variables of their own.** Variables belong to the item, with these exceptions. `data.input: { name: expression }` gives an action (a task, a sub-process, a call activity) variables of its own while it is open, and `data.output: { name: expression }` hands values on when it completes. The element of a multi-instance run belongs to that run. And whatever is set inside one run of a multi-instance action stays with that run, so that runs side by side do not overwrite each other; the action gathers it into `results`. A call activity with an input mapping gives the called item what the mapping names, together with the element of its run and the own variables of the sub-processes around it, instead of a copy of everything; its output mapping is worked out over the variables the called item ended with. On a multi-instance action, inputs and outputs are worked out for each run, and the outputs land in that run's entry of `results`, not on the item.
+
+A sub-process shares the item's variables: what its steps set is set on the item. With `data.own_variables: true` it keeps what is set inside to itself, and it is gone when the sub-process ends, except what `data.output` hands on:
+
+```yaml
+- { id: draft, kind: "bpmn:subProcess", name: Draft, data: { own_variables: true, output: { text: "=upper case(scratch)" } } }
+- { id: write, kind: "bpmn:task", name: Write, parent: draft, data: { task_type: script, set: { scratch: "title + '!'" } } }
+```
+
+Between the two, a data object drawn inside a sub-process with `data: { variable: note }` declares that one name as the sub-process's own: `note` is set and read inside, the item's variable of the same name is not touched. This is what BPMN's data objects mean; the sub-process without either is how most engines behave when nothing is said, and stays the default.
+
+**Items that start by themselves.** A start event of the process with `event_type: timer` creates items when it is due (`date`, `cycle` or `duration`; a template creates none). With `event_type: conditional`, `POST /api/conditions` offers variables, and each process whose condition holds for them starts an item. Message and signal start events start one when the message or signal is published. A start event with several definitions starts on any of them; a parallel one creates the item only when all of its events have come. Until then each event is remembered, per correlation key (`key` of `message_publish`): an order for `A` and a payment for `B` start nothing, the payment for `A` starts the item for `A`, with the variables both carried. An event that has no key (a signal, a timer) counts for every key. `GET /api/subscriptions` lists what is remembered as `starts`; the answer of `message_publish` and `signal_publish` says `remembered` with how many of how many have come.
+
+A conditional start event with `check_every: 1m` is looked at by the engine itself, that often: it starts an item when the condition becomes true, and again only after it was false in between. Nobody offers variables then, so such a condition is about the clock (`=today() > date("2027-01-01")`, `=now().hour >= 18`).
+
+Two more elements can create the item. A receive task with `instantiate: true` and no incoming flow does when its message is published. An event-based gateway with `instantiate: true` and no incoming flow does when the first of its events happens (a message or a signal that is published, a timer that is due, a condition that holds for offered variables); with `event_gate_type: parallel` the item is created when all of its events have come, remembered per key like those of a parallel start event, and every event's path is taken. An item registered by hand in such a process waits at the receive task or the gate like at any other.
+
+**Kept messages.** `message_publish` with `ttl` (for example `10m`), or `data.ttl` on a message throw event or send task, keeps a message nobody waits for; the first state that comes to wait for it within that time receives it. `tracegate --message-ttl 10m serve` (or `TRACEGATE_MESSAGE_TTL`) keeps every message that names no time itself for that long; without it such a message is not kept.
+
+**What a thrown message or signal carries.** Nothing, unless `data.payload` says so: `payload: all` sends every variable the throwing state sees, `payload: { amount: "total * 2" }` the named values. They are set on the item that takes the message or signal, or on the item it starts.
+
+## Where it runs: locally, on the server, on a farm
+
+The engine and the workers are separate, and a worker only needs to reach the engine's REST API. That gives three arrangements, which can be mixed in one process through pools.
+
+**Everything on one machine.** `tracegate serve --workers 1` on your laptop: the engine and the commands run where the code is.
+
+**Engine on a server, commands on your machine.** The server keeps the processes, the status and the evidence for everybody. A worker on the machine that holds the data runs the commands:
+
+```bash
+# on the server
+tracegate serve --addr 0.0.0.0:8787 --token "$TOKEN" --allowed-host tracegate.example.org --static-dir frontend/dist
+# on the laptop that has the checkouts
+tracegate worker --server https://tracegate.example.org --token "$TOKEN" --pool local
+```
+
+**Engine on a server, commands on the server or on a farm of VMs.** `serve --workers N` runs commands on the server itself. For a farm, every VM runs `tracegate worker --server ... --pool cloud`; workers of one pool share one queue, a job is handed to exactly one of them, and the jobs of a VM that goes away are taken over by the others. `GET /api/workers` reports per pool how many jobs are queued and running and how many workers are online, which is what an autoscaler needs.
+
+```yaml
+run: { command: ./bench.sh, pool: cloud }     # heavy work goes to the farm
+run: { command: ./inventory.sh, pool: local, dir: "${source_dir}" }   # this needs the files on the laptop
+```
+
+**Where the data is.** Today a command works on files that are already on the worker's machine (`dir`), or in an empty scratch directory. Nothing in the engine depends on that: a job carries only the command, the variables and a directory, and its results come back as variables and attached files. To work from a git repository instead, keep the URL and the commit in item variables and let the command fetch them into the scratch directory (`git clone "$TG_VAR_REPO" . && git checkout "$TG_VAR_COMMIT" && cargo test`); that already works on any worker, including a VM that starts empty. A built-in checkout step and a cache of clones are not there yet.
+
+A worker is not tied to Tracegate's binary: anything that calls `job_claim`, `job_complete` and `job_fail` is one, over REST or MCP.
+
+### Access
+
+Without `--token`, the server has no login. It listens on localhost only by default, refuses requests addressed to other host names and refuses changes coming from other web sites.
+
+With `--token` (or `TRACEGATE_TOKEN`), every API and MCP call must carry `Authorization: Bearer <token>`; the web UI asks for the token once. The server refuses to start built-in workers on an address other machines can reach unless a token is set, because whoever can edit a process decides what the workers run. The token is one shared secret, not user accounts: `actor` is still whatever the caller says. Use HTTPS (a reverse proxy) when the token travels over a network.
+
+The worker applies the same rule from its side: it does not take jobs from a server on another machine that asks for no token (`--allow-open-server` overrides this for a server that is protected some other way, such as a proxy that authenticates).
+
+A worker runs the commands of the processes on its server, as the user it was started as. Run workers under an account that may only do what those commands need, and connect them only to a server you trust.
+
+## Mapping a process
+
+**Visually.** Drag elements from the palette, connect them from one side dot to another, select anything to edit its name, description, kind, who performs it (a person or a worker with a command), when it starts, and its data; select a flow to edit its outcome name and condition. Changes are saved as you make them. If someone else changes the same process meanwhile, the editor says so instead of overwriting.
+
+**As code.** The **Code** tab shows the same diagram as YAML, JSON or BPMN 2.0 XML, editable in place. Positions may be left out; Tracegate lays the diagram out. Lines and the places of names are not stored: `process_drawing` works them out from positions and sides, the diagram and the BPMN export both use it, and a flow is led around unrelated nodes even after nodes are moved or sides are chosen by hand; the name of an event or a gate moves to another side of its shape when a flow runs through the usual one.
+
+```yaml
+name: Review
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: draft, kind: "bpmn:task", name: Draft, description: Write the change. }
+  - { id: lint, kind: "bpmn:task", name: Lint, run: { command: "make lint", allow_failure: true } }
+  - { id: clean, kind: "bpmn:exclusiveGateway", name: "Clean?" }
+  - { id: ok, kind: "bpmn:exclusiveGateway", name: "Approved?" }
+  - { id: done, kind: "bpmn:endEvent", name: Merged }
+edges:
+  - { from: start, to: draft }
+  - { from: draft, to: lint }
+  - { from: lint, to: clean }
+  - { from: clean, to: ok, name: "yes", condition: lint.ok }
+  - { from: clean, to: draft, name: "no" }
+  - { from: ok, to: done, name: "yes" }
+  - { from: ok, to: draft, name: "no", description: Changes requested. }
+```
+
+Here *Draft* is a manual action, *Lint* is run by a worker, *Clean?* is decided by the engine and *Approved?* by a person. `GET /api/meta/kinds` (MCP tool `meta_kinds`) lists every node and edge kind and the execution settings.
+
+**BPMN 2.0.** Files written by Camunda Modeler or bpmn.io can be imported, and exports are written for those tools. The end-to-end checks load exports with `bpmn-moddle`, the parser both tools are built on, and require zero warnings. They also import every export into `bpmn-js`, the renderer of both tools, in a headless browser and require that it draws every element without a warning. With `CAMUNDA_MODELER` naming the program, they also open every export, and every stored DMN file, in the Camunda Modeler application itself (run without a window, with its reports, statistics and update checks off, and checked to have reached no server), and require that it draws each one and writes nothing about it to its log; a file with a flow that leads nowhere is opened too, and must be complained about.
+
+- **Read and written as standard BPMN:** events with all their definitions (timers by duration, date, cycle or cron expression; messages, signals, errors and escalations as root elements that the events refer to; `parallelMultiple`), all task types, expanded sub-processes with their inner steps to any depth, event sub-processes (`triggeredByEvent`), transactions, ad-hoc sub-processes, call activities with `calledElement`, boundary events with `attachedToRef` and `cancelActivity`, all five gateway types (with `instantiate` and `eventGatewayType` on the event-based one), `instantiate` on receive tasks, conditions as `conditionExpression` with their `language`, default flows, multi-instance and standard loop characteristics with their conditions, `isForCompensation`, scripts with their `scriptFormat`, data objects, data stores, text annotations, pools and lanes, sequence flows, message flows and associations, with the diagram layout.
+- **Carried in `tracegate:` attributes**, because BPMN has no simple standard place: commands, the list and element name of a multi-instance action, correlation keys, manual starts, decision tables and the names of DMN decisions, and the VSM kinds. The whole `data` of a node travels there too, so a file exported and imported again comes back unchanged.
+- **From other tools:** the standard elements are enough to execute. Camunda's and Zeebe's own attributes are understood for multi-instance collections, correlation keys, input and output mappings, called processes, FEEL script tasks and the decision a business-rule task calls. An expression that starts with `=`, or is marked as FEEL, stays FEEL; JUEL's `${...}` is unwrapped and read by Tracegate's own language; a condition in JavaScript, Groovy or Python keeps its language and is evaluated by a worker, on a flow as on a loop, a completion condition or a conditional event. Event definitions kept at the root of the file and referred to by `eventDefinitionRef` are read where they are used. On call activities, Camunda 7's `camunda:in` / `camunda:out` and Zeebe's `propagateAll…` attributes become `input`, `input_all`, `output` and `output_all`; the variables a thrown signal carries (`camunda:in`) become its `payload`. Scripts and conditions a file keeps in files of their own (`camunda:resource="classpath://rules/check.groovy"`) are taken from `resources` (file name -> text) of `process_create` and `process_import`. Several flows out of an activity are taken together, as BPMN says (`split: all`).
+- **Imported with a remark:** choreographies and conversations, scripts in JUEL, conditions in a language nobody evaluates, a script or condition kept in a file that was not given with the import, a reference to an event definition the file does not hold, and what Camunda 7 has no counterpart for here: a business key other than the item's own reference, input parameters of a call activity (its own variables there, the called item's inputs here), `local` sources without such a parameter. A boundary event whose action is missing from the file is dropped, with a remark. The import dialog of the editor takes one file; `resources` are given through the API.
+- **To other tools:** Tracegate's own expressions are written with a leading `=`, as FEEL is, so that other tools read them as expressions; where they use what FEEL does not have (`'text'`, `&&`, `not x`), those tools will not accept them.
+
+**VSM.** Process steps with a data box (cycle time, changeover time, uptime, operators), inventory, supermarket, supplier, customer, production control and kaizen bursts, joined by push, pull, shipment and information flows. They can be wired to BPMN elements in the same diagram (`examples/delivery-value-stream.yaml`), and a VSM process step can have a command like any other action. In a BPMN export they are written as the nearest BPMN element with their real kind in a `tracegate:` attribute, so importing the file again restores them.
+
+Every element, including edges and lanes, has a description.
+
+## Notes and documents
+
+Notes and documents attach to a gate, an action, any other node, or to the process or item as a whole. There are two levels:
+
+- **On the definition** (`process_id`): guidance such as a checklist. It is shown for every item and is copied when a template is made from a process or a process from a template.
+- **On an item** (`item_id`): evidence about that item at that state. It is tied to the stay during which it was added. The logs and artifacts of commands are attached here by the workers.
+
+A document is an uploaded file (up to 50 MB) or a link. Nodes with attachments carry a badge on the diagram.
+
+## API
+
+Every capability is a REST operation, described by `GET /api/openapi.json`.
+
+```bash
+API=http://127.0.0.1:8787/api
+# create a process from a template, register a codebase with the variables its commands need
+curl -s $API/templates
+curl -s -X POST $API/templates/<template_id>/processes -H 'content-type: application/json' -d '{"name":"Port of the solver"}'
+curl -s -X POST $API/items -H 'content-type: application/json' \
+     -d '{"process_id":"<process_id>","name":"solver-core","variables":{"port_dir":"/srv/solver-rs"}}'
+# see where it is, who it waits for and what needs attention
+curl -s $API/items/<item_id>            # tracking.actions, tracking.jobs, tracking.problems, variables
+# close a manual action, decide a manual gate
+curl -s -X POST $API/items/<item_id>/states/close -H 'content-type: application/json' -d '{"actor":"pl"}'
+curl -s -X POST $API/items/<item_id>/states/close -H 'content-type: application/json' \
+     -d '{"outcome":"no","actor":"pl","note":"3 include files not mapped"}'
+# start a step of an ad-hoc sub-process; send a message; offer variables to processes that start on a condition
+curl -s -X POST $API/items/<item_id>/steps/start -H 'content-type: application/json' -d '{"step":"Read the diff","actor":"pl"}'
+curl -s -X POST $API/messages -H 'content-type: application/json' -d '{"name":"withdrawn","key":"solver-core","ttl":"10m"}'
+curl -s -X POST $API/conditions -H 'content-type: application/json' -d '{"variables":{"temperature":41}}'
+# start an event sub-process by hand; import a DMN file and try one of its decisions
+curl -s -X POST $API/items/<item_id>/event-subs/start -H 'content-type: application/json' -d '{"event_sub":"Cancelled","actor":"pl"}'
+curl -s -X POST $API/decisions -H 'content-type: application/json' -d "$(jq -Rs '{source: .}' examples/dinner.dmn)"
+curl -s -X POST $API/decisions/dinner/evaluate -H 'content-type: application/json' \
+     -d '{"decision":"Beverages","variables":{"season":"Fall","guestCount":4,"guestsWithChildren":true}}'
+# step in on a job, watch the workers
+curl -s -X POST $API/jobs/<job_id>/retry -H 'content-type: application/json' -d '{"actor":"pl"}'
+curl -s $API/workers
+# attach evidence to an action, then read the status report
+curl -s -X POST $API/documents/upload -F item_id=<item_id> -F node_id=cargo_checks -F file=@report.txt
+curl -s $API/reports/overview
+```
+
+`GET /api/items/<item_id>` returns `tracking.actions`: for every open state who it waits for (`performer`), its job, what a person can do and which outcomes a gate offers. Mutating calls accept `actor` (or `author`), which is kept in the item's history and in the audit log (`GET /api/audit`). With `--token`, add `-H "Authorization: Bearer $TOKEN"`.
+
+## MCP
+
+The MCP server offers the same 63 operations as tools, with the same names and inputs as the REST API. Both are generated from one list in `backend/src/ops/`, and a test fails if they differ.
+
+```bash
+# Streamable HTTP, served by `tracegate serve`
+claude mcp add --transport http tracegate http://127.0.0.1:8787/mcp
+# or stdio, working on the data directory directly
+claude mcp add tracegate -- /path/to/tracegate --data-dir /path/to/tracegate-data mcp
+```
+
+Documents are uploaded through MCP as `text` or `content_base64` and read back with `document_read`. An MCP client can also be a worker: `job_claim` with a pool of its own, do what the command says, `job_complete` with the result.
+
+## Reporting
+
+- **Status** (the home page, `report_overview`): every item with its process, current state, who that state waits for and since when, progress, rework loops taken, attachment counts, last activity, and what needs attention. The workers and the queue of each pool are shown next to it.
+- **Process report** (`report_process`): per state the items there now, entries, rework entries and average time spent, the planned value-stream times and the measured lead time.
+- **Item page**: the item on its diagram. The current state is ringed and pulses, pending states are dashed, the traversed path is green with a count on edges and states travelled more than once, and unreached states are dimmed. Next to it: what happens next and who does it, the jobs with their logs, and the item's variables. The **History** tab lists every event with who did it, the engine and the workers included.
+
+## Repository layout
+
+```
+backend/src/model.rs      graph model, the BPMN and VSM kinds, commands and conditions
+backend/src/engine/       the engine: states and scopes, events, jobs, called items, and what is derived from the log
+backend/src/expr.rs       the condition language
+backend/src/feel/         FEEL: parser, values, built-in functions
+backend/src/dmn.rs        DMN files: reading them, evaluating their decisions
+backend/src/decision.rs   decision tables: hit policies, in Tracegate's own form or FEEL
+backend/src/calendar.rs   cron expressions, durations with months and years
+backend/src/worker.rs     the worker: runs commands, built into the server or as its own process
+backend/src/ops/          the operations: the single source for REST, MCP and OpenAPI
+backend/src/http.rs       REST routes generated from the operations, access token
+backend/src/mcp.rs        MCP tools generated from the operations
+backend/src/bpmn.rs       BPMN 2.0 XML import and export
+backend/src/layout.rs     automatic layout, and the drawing: the line of every flow and the place of every name
+third_party/dmn-tck/      the DMN Technology Compatibility Kit, a git submodule (only the tests read it)
+frontend/src/diagram/     canvas, node shapes and edges
+frontend/src/pages/       status report, process editor, item page
+examples/                 templates and the DMN file added by --seed
+e2e/                      end-to-end checks
+e2e/feel/                 the comparison of Tracegate's FEEL with another implementation
+```
+
+## Tests
+
+```bash
+cd backend && cargo test    # engine rules, every BPMN element, conditions, jobs and their failure cases, a real worker
+                            # running commands, rework loops, templates, editing as code, BPMN round trips, REST/MCP parity
+                            # and the DMN compatibility kit (a git submodule; fetch it once, see below)
+bash e2e/run.sh             # builds everything, then checks REST, MCP, execution with worker processes, FEEL against
+                            # another implementation, and the browser UI
+git submodule update --init --depth 1 third_party/dmn-tck      # once after cloning: the DMN compatibility kit
+CAMUNDA_MODELER=/path/to/camunda-modeler bash e2e/run.sh        # also opens every export in Camunda Modeler itself
+```
+
+FEEL and DMN are checked against two references that are not Tracegate's own: the DMN Technology Compatibility Kit, of which all 116 cases of conformance level 2 and all 3321 cases of level 3 pass (numbers are compared as the kit's own runners compare them, to 0.00000001, because the kit writes some expected results rounded), and the `feelin` interpreter, with which 359 of 382 expressions agree. The 23 others are listed in `e2e/feel/known.mjs`, each with the clause of the DMN standard that settles it, and `e2e/feel/run.mjs` fails on any difference that is not listed. The kit is part of the repository as a git submodule, `third_party/dmn-tck`, pinned to the commit these numbers were counted on; `cargo test` runs it and fails when the submodule has not been fetched (`DMN_TCK_SKIP=1` leaves it out). The checkout is about 430 MB, most of it the kit's own documentation; only `TestCases` is read.
+
+`e2e/run.sh` starts a server with one built-in worker on a throwaway data directory and checks, among other things: the porting scenario with its rework loops, uploads and downloads, the BPMN exports against `bpmn-moddle`, the MCP tool list against the REST operations using the official MCP client over HTTP and stdio, an MCP client working as a worker, concurrent writes from two processes, the executable example running to its manual action, twelve jobs shared by two worker processes with each run exactly once, a worker killed in the middle of a job, a cancelled job being stopped on its worker, the access token, the second example with its multi-instance action, sub-process and boundary events firing on real timers, an interrupting boundary timer stopping a running command, call activities with child items, signals and an event-based gate, the third example with its script, decision table, ad-hoc sub-process, complex gate, cancelled transaction and event sub-processes, a JavaScript script task run with `node`, a timer start event creating items by itself, a kept message, conditions in JavaScript and Python evaluated by `node` and `python3` on the worker (on flows, and those of a loop, a completion and conditional events; in Groovy too when `groovy` is on the `PATH`, otherwise that part says it was skipped), a parallel start that waits for both of its messages, a conditional start seen by the clock, a cron timer firing every second, items created by a receive task and by an event-based gate, each run of a multi-instance action undone by its own command in an event sub-process started by hand, the fourth example with its DMN decisions and FEEL, the exports rendered by `bpmn-js` (and, with `CAMUNDA_MODELER` set, opened in Camunda Modeler), Tracegate's FEEL compared with `feelin`, and in the browser the tracking indicators, closing manual actions and gates, attaching notes, and editing by diagram and by code. The browser check uses the installed Google Chrome (`E2E_BROWSER_CHANNEL` selects another Playwright channel).
+
+## Limits
+
+- **The token is a shared secret, not a login.** There are no user accounts or roles, and `actor` is whatever the caller says. Without `--token` anyone who can reach the server can read and change everything.
+- **What remains of BPMN.** Choreographies and conversations are not executable in BPMN itself and are not drawn. An event that throws several definitions throws at most one of error, cancel, terminate, compensation and link. Cron expressions are worked out in UTC. A start that needs several events remembers them per correlation key for as long as the process keeps that start; an event without a key counts for every key, and completes the set that has waited longest.
+- **FEEL and DMN.** Numbers are decimals of 34 digits inside FEEL, but a number that leaves FEEL as JSON keeps at most what a 64-bit float holds. Functions written in Java (`external`) are worked out without Java for a fixed list of `java.lang` methods; any other method, and PMML, gives `null`, with a remark at import. Two times are equal when they are the same second. Text needs double quotes in FEEL, and `'a'`, `&&` and `==` are errors there: an expression written for Tracegate's own language may stop being valid when a `=` is put in front of it.
+- **Scripts and scripted conditions run on workers.** A script needs its interpreter installed where the worker runs, and reads and writes variables through `$TG_VARIABLES` and `$TG_OUTPUT`, not through an `execution` object as in other engines. Conditions in JavaScript, Python or Groovy are evaluated by a worker wherever a condition is written, with two exceptions that must be in Tracegate's language or in FEEL: the conditional start event of a process (no item exists yet) and the activation condition of a complex gateway (the engine works it out while paths arrive). A gate whose flows are scripted in two different languages asks no worker; the validation says so. JUEL is read as far as operators go (`${amount gt 100 && !empty name}`); method calls in it are not. The Groovy path is run by `e2e/rest3.mjs` when `groovy` is on the `PATH` (Groovy 6.0.1 when this was written); without it that part is skipped, and the check says so.
+- **Choices where BPMN leaves room.** A plain sub-process shares the item's variables unless `own_variables` or a data object with a `variable` says otherwise. A message nobody waits for is kept only when its sender gives a `ttl` or the server was started with `--message-ttl`. A conditional start event is looked at when variables are offered (`condition_publish`), or by the clock with `check_every`; it does not watch the variables of other items. A gate that has asked a worker for the conditions of its flows is not asked again when variables change by themselves, only when a person changes them or lets the engine check again (the conditions of events, loops and completion are asked again whenever what they read has changed).
+- A parallel join waits for every incoming flow, as BPMN says. If one of them can never arrive (for example it sits behind an exclusive choice), the item stays waiting there.
+- **Commands run on Unix-like systems** (`sh -c`, process groups). The worker has not been tried on Windows.
+- A command that is running when its worker is killed outright (`kill -9`, power loss) is not stopped with it; the job is still given to another worker when the lease runs out, so such a command may run twice. Commands should be safe to repeat.
+- Only loops that run commands are stopped after `max_runs`. A loop made of timers and gates alone repeats for as long as its conditions say, and a timer start event or a repeating timer without an end keeps firing (at most once a second) until the process is changed or the item completes.
+- Workers ask for work every couple of seconds rather than being pushed to, and one SQLite file holds everything: fine for tens of workers, not built for thousands.
+- A job keeps the command it was queued with. Editing the diagram changes later jobs, and a retry prepares the command anew.
+- Timers fire while `tracegate serve` or `tracegate mcp` is running, within about half a second of their time.
+- There is no undo for closing a state. Corrections are made by continuing along the process or by editing it.
+- The editor selects one element at a time.
+- Notes and documents attached to an element stay stored when the element is removed. They are no longer shown on the diagram, remain listed by `note_list` and `document_list` for the process, and show again if an element with the same id is added.

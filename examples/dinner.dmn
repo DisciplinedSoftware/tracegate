@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Two decisions for the "Dinner booking" example: which dish to cook, and what to pour with it.
+     "Beverages" requires "Dish": it is evaluated first, and its result is an input of the second table. -->
+<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="dinner" name="Dinner" namespace="urn:tracegate:examples:dinner">
+  <inputData id="in_season" name="season"><variable name="season" typeRef="string"/></inputData>
+  <inputData id="in_guests" name="guestCount"><variable name="guestCount" typeRef="number"/></inputData>
+  <inputData id="in_children" name="guestsWithChildren"><variable name="guestsWithChildren" typeRef="boolean"/></inputData>
+
+  <decision id="dish" name="Dish">
+    <variable name="Dish" typeRef="string"/>
+    <informationRequirement id="r1"><requiredInput href="#in_season"/></informationRequirement>
+    <informationRequirement id="r2"><requiredInput href="#in_guests"/></informationRequirement>
+    <decisionTable id="dish_table" hitPolicy="UNIQUE">
+      <input id="d_i1" label="Season"><inputExpression typeRef="string"><text>season</text></inputExpression></input>
+      <input id="d_i2" label="How many guests"><inputExpression typeRef="number"><text>guestCount</text></inputExpression></input>
+      <output id="d_o1" label="Dish" name="dish" typeRef="string"/>
+      <rule id="d_r1"><inputEntry><text>"Fall"</text></inputEntry><inputEntry><text>&lt;= 8</text></inputEntry><outputEntry><text>"Spareribs"</text></outputEntry></rule>
+      <rule id="d_r2"><inputEntry><text>"Winter"</text></inputEntry><inputEntry><text>&lt;= 8</text></inputEntry><outputEntry><text>"Roastbeef"</text></outputEntry></rule>
+      <rule id="d_r3"><inputEntry><text>"Spring"</text></inputEntry><inputEntry><text>&lt;= 4</text></inputEntry><outputEntry><text>"Dry Aged Gourmet Steak"</text></outputEntry></rule>
+      <rule id="d_r4"><inputEntry><text>"Spring"</text></inputEntry><inputEntry><text>[5..8]</text></inputEntry><outputEntry><text>"Steak"</text></outputEntry></rule>
+      <rule id="d_r5"><inputEntry><text>"Fall", "Winter", "Spring"</text></inputEntry><inputEntry><text>&gt; 8</text></inputEntry><outputEntry><text>"Stew"</text></outputEntry></rule>
+      <rule id="d_r6"><inputEntry><text>"Summer"</text></inputEntry><inputEntry><text></text></inputEntry><outputEntry><text>"Light Salad and a nice Steak"</text></outputEntry></rule>
+    </decisionTable>
+  </decision>
+
+  <decision id="beverages" name="Beverages">
+    <variable name="Beverages"/>
+    <informationRequirement id="r3"><requiredDecision href="#dish"/></informationRequirement>
+    <informationRequirement id="r4"><requiredInput href="#in_children"/></informationRequirement>
+    <decisionTable id="beverages_table" hitPolicy="COLLECT">
+      <input id="b_i1" label="Dish"><inputExpression typeRef="string"><text>Dish</text></inputExpression></input>
+      <input id="b_i2" label="Guests with children"><inputExpression typeRef="boolean"><text>guestsWithChildren</text></inputExpression></input>
+      <output id="b_o1" label="Beverages" name="beverages" typeRef="string"/>
+      <rule id="b_r1"><inputEntry><text>"Spareribs"</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"Aecht Schlenkerla Rauchbier"</text></outputEntry></rule>
+      <rule id="b_r2"><inputEntry><text>"Stew"</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"Guiness"</text></outputEntry></rule>
+      <rule id="b_r3"><inputEntry><text>"Roastbeef"</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"Bordeaux"</text></outputEntry></rule>
+      <rule id="b_r4"><inputEntry><text>"Steak", "Dry Aged Gourmet Steak", "Light Salad and a nice Steak"</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"Pinot Noir"</text></outputEntry></rule>
+      <rule id="b_r5"><inputEntry><text>-</text></inputEntry><inputEntry><text>true</text></inputEntry><outputEntry><text>"Apple Juice"</text></outputEntry></rule>
+      <rule id="b_r6"><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"Water"</text></outputEntry></rule>
+    </decisionTable>
+  </decision>
+
+  <decision id="price" name="Price per guest">
+    <variable name="Price per guest" typeRef="number"/>
+    <informationRequirement id="r5"><requiredDecision href="#dish"/></informationRequirement>
+    <literalExpression><text>if Dish = "Stew" then 12 else if contains(Dish, "Steak") then 32 else 24</text></literalExpression>
+  </decision>
+</definitions>

@@ -1,0 +1,96 @@
+# A process the engine runs by itself. Workers execute the commands, conditions
+# decide the gates, a failed check loops back after a pause, and a person signs
+# off at the end. The commands are harmless: they only print and write small files.
+#
+# Try it:  tracegate serve --seed --workers 1
+name: Automated checks (example)
+description: >-
+  Executable example: commands run by workers, gates decided by conditions, an
+  automatic rework loop with a timer, and a manual sign-off at the end.
+nodes:
+  - id: registered
+    position: { x: 62, y: 142 }
+    kind: bpmn:startEvent
+    name: Registered
+  - id: prepare
+    position: { x: 150, y: 125 }
+    kind: bpmn:task
+    name: Prepare
+    description: Writes an inventory file and reports how many entries it has.
+    data: { task_type: service }
+    run:
+      command: |
+        printf 'main.f90\nsolver.f90\nio.f90\n' > "$TG_ARTIFACTS/inventory.txt"
+        echo "inventory written for $TG_ITEM_NAME"
+        echo '{"files": 3}' > "$TG_OUTPUT"
+  - id: again
+    position: { x: 340, y: 135 }
+    kind: bpmn:exclusiveGateway
+    description: Rework re-enters here.
+  - id: checks
+    position: { x: 450, y: 125 }
+    kind: bpmn:task
+    name: Run checks
+    description: >-
+      Stands for a build and test run. It fails the first time it runs for an
+      item and passes afterwards, to show a rework loop.
+    data: { task_type: service }
+    run:
+      command: |
+        echo "checking $TG_ITEM_NAME, run $TG_RUN"
+        test "$TG_RUN" -ge 2
+      allow_failure: true
+      timeout: 5m
+  - id: checks_pass
+    position: { x: 640, y: 135 }
+    kind: bpmn:exclusiveGateway
+    name: Checks pass?
+    description: Decided by the engine from the exit code of the checks.
+  - id: pause
+    position: { x: 497, y: 300 }
+    kind: bpmn:intermediateEvent
+    name: Wait 3 s
+    description: Stands for waiting for the next commit.
+    data: { event_type: timer, duration: 3s }
+  - id: measure
+    position: { x: 810, y: 125 }
+    kind: bpmn:task
+    name: Measure
+    description: Reports a score for the gate that follows.
+    data: { task_type: service }
+    run:
+      command: |
+        echo '{"score": 0.97}' > "$TG_OUTPUT"
+  - id: good_enough
+    position: { x: 1000, y: 135 }
+    kind: bpmn:exclusiveGateway
+    name: Good enough?
+  - id: sign_off
+    position: { x: 1230, y: 125 }
+    kind: bpmn:task
+    name: Sign-off
+    description: A manual action. A person reviews the attached logs and closes it.
+    data: { task_type: user }
+  - id: approved
+    position: { x: 1420, y: 135 }
+    kind: bpmn:exclusiveGateway
+    name: Approved?
+    description: A manual gate. The person who signed off picks the outcome.
+  - id: done
+    position: { x: 1532, y: 142 }
+    kind: bpmn:endEvent
+    name: Done
+edges:
+  - { from: registered, to: prepare }
+  - { from: prepare, to: again }
+  - { from: again, to: checks }
+  - { from: checks, to: checks_pass }
+  - { from: checks_pass, to: measure, name: "yes", condition: checks.ok }
+  - { from: checks_pass, to: pause, name: "no", description: Taken when the checks did not pass., source_handle: bottom, target_handle: right }
+  - { from: pause, to: again, source_handle: left, target_handle: bottom }
+  - { from: measure, to: good_enough }
+  - { from: good_enough, to: sign_off, name: "yes", condition: measure.score >= 0.9 }
+  - { from: good_enough, to: again, name: "no", source_handle: bottom, target_handle: bottom }
+  - { from: sign_off, to: approved }
+  - { from: approved, to: done, name: "yes" }
+  - { from: approved, to: again, name: "no", source_handle: bottom, target_handle: bottom }

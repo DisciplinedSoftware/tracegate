@@ -1,0 +1,16 @@
+{
+  "name": "tracegate-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "End-to-end checks: the same porting scenario through REST, through MCP, and in a browser.",
+  "scripts": {
+    "test": "bash run.sh"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "bpmn-js": "^18.33.1",
+    "bpmn-moddle": "^10.3.1",
+    "playwright-core": "^1.65.1"
+  }
+}

@@ -1,0 +1,332 @@
+//! The operation registry: the single list of everything Tracegate can do.
+//!
+//! Each `Op` is declared once with its HTTP method, path and typed input. The
+//! REST router (`http.rs`), the MCP tool list (`mcp.rs`) and the OpenAPI
+//! document are all generated from this list, so a capability cannot exist in
+//! one surface and be missing from another.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use rusqlite::{Transaction, TransactionBehavior, params};
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::db::{App, now};
+use crate::error::{AppError, Result};
+
+pub mod attach;
+pub mod decision;
+pub mod event;
+pub mod item;
+pub mod job;
+pub mod process;
+pub mod report;
+
+pub struct Ctx<'a> {
+    pub tx: &'a Transaction<'a>,
+    pub app: &'a App,
+    /// Which surface the call came from: `rest`, `mcp` or `cli`.
+    pub source: &'static str,
+    refs: RefCell<(Option<String>, Option<String>)>,
+    /// Blob files written by this call; removed again if the call fails.
+    created: RefCell<Vec<PathBuf>>,
+    /// Blob files to remove once the call has committed.
+    removed: RefCell<Vec<PathBuf>>,
+}
+
+impl Ctx<'_> {
+    /// Records which process and item this call touched, for the audit log.
+    pub fn touch(&self, process_id: Option<&str>, item_id: Option<&str>) {
+        let mut refs = self.refs.borrow_mut();
+        if let Some(p) = process_id {
+            refs.0 = Some(p.to_string());
+        }
+        if let Some(i) = item_id {
+            refs.1 = Some(i.to_string());
+        }
+    }
+    pub fn blob_created(&self, path: PathBuf) {
+        self.created.borrow_mut().push(path);
+    }
+    pub fn blob_removed(&self, path: PathBuf) {
+        self.removed.borrow_mut().push(path);
+    }
+}
+
+type Handler = Box<dyn Fn(&Ctx, Value) -> Result<Value> + Send + Sync>;
+
+pub struct Op {
+    /// Stable identifier; also the MCP tool name.
+    pub name: &'static str,
+    pub method: &'static str,
+    /// Path under `/api`, with `{param}` placeholders taken from the input.
+    pub path: &'static str,
+    pub summary: &'static str,
+    /// JSON Schema of the input object (path, query and body fields merged).
+    pub schema: Value,
+    /// Whether calls leave an audit record. Off for the calls workers repeat every few seconds.
+    pub audit: bool,
+    run: Handler,
+}
+
+impl Op {
+    pub fn mutating(&self) -> bool {
+        self.method != "GET"
+    }
+    /// Keeps this operation out of the audit log.
+    pub fn quiet(mut self) -> Op {
+        self.audit = false;
+        self
+    }
+    pub fn path_params(&self) -> Vec<&'static str> {
+        self.path.split('/').filter_map(|s| s.strip_prefix('{')?.strip_suffix('}')).collect()
+    }
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
+pub fn op<I, O>(
+    name: &'static str,
+    method: &'static str,
+    path: &'static str,
+    summary: &'static str,
+    f: fn(&Ctx, I) -> Result<O>,
+) -> Op
+where
+    I: DeserializeOwned + JsonSchema + 'static,
+    O: Serialize + 'static,
+{
+    let mut schema = schemars::schema_for!(I).to_value();
+    if let Some(obj) = schema.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+        obj.entry("type").or_insert(json!("object"));
+        obj.entry("properties").or_insert(json!({}));
+    }
+    Op {
+        name,
+        method,
+        path,
+        summary,
+        schema,
+        audit: true,
+        run: Box::new(move |ctx, input| {
+            let input: I = serde_json::from_value(input).map_err(|e| AppError::invalid(format!("invalid input: {e}")))?;
+            Ok(serde_json::to_value(f(ctx, input)?)?)
+        }),
+    }
+}
+
+pub fn registry() -> &'static [Op] {
+    static REGISTRY: OnceLock<Vec<Op>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut ops = Vec::new();
+        ops.extend(process::ops());
+        ops.extend(item::ops());
+        ops.extend(job::ops());
+        ops.extend(event::ops());
+        ops.extend(decision::ops());
+        ops.extend(attach::ops());
+        ops.extend(report::ops());
+        ops
+    })
+}
+
+pub fn find(name: &str) -> Option<&'static Op> {
+    registry().iter().find(|o| o.name == name)
+}
+
+/// Shortens bulky fields so the audit log stays readable.
+fn audit_detail(input: &Value) -> Value {
+    match input {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                let v = match v {
+                    Value::String(_) if k == "token" => json!("<hidden>"),
+                    Value::String(s) if s.len() > 300 => json!(format!("<{} characters>", s.len())),
+                    Value::Object(_) | Value::Array(_) if k == "graph" => json!("<graph>"),
+                    other => other.clone(),
+                };
+                out.insert(k.clone(), v);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+impl App {
+    /// Runs one operation in a transaction. Mutating operations leave an audit record.
+    pub fn run(&self, name: &str, input: Value, source: &'static str) -> Result<Value> {
+        let op = find(name).ok_or_else(|| AppError::NotFound(format!("unknown operation '{name}'")))?;
+        let input = if input.is_null() { json!({}) } else { input };
+        let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+        // A writer takes the write lock up front and waits its turn (busy timeout). A deferred transaction
+        // would instead fail when another process, such as `tracegate mcp`, writes in between.
+        let behavior = if op.mutating() { TransactionBehavior::Immediate } else { TransactionBehavior::Deferred };
+        let tx = conn.transaction_with_behavior(behavior)?;
+        let ctx = Ctx {
+            tx: &tx,
+            app: self,
+            source,
+            refs: RefCell::default(),
+            created: RefCell::default(),
+            removed: RefCell::default(),
+        };
+        let result = (op.run)(&ctx, input.clone()).and_then(|output| {
+            if op.mutating() && op.audit {
+                let actor = ["actor", "author"]
+                    .iter()
+                    .find_map(|k| input.get(k).and_then(Value::as_str))
+                    .unwrap_or("");
+                let refs = ctx.refs.borrow();
+                let pick = |key: &str, touched: &Option<String>| {
+                    touched.clone().or_else(|| input.get(key).and_then(Value::as_str).map(str::to_string))
+                };
+                tx.execute(
+                    "INSERT INTO audit_log (at, op, source, actor, process_id, item_id, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![now(), op.name, source, actor, pick("process_id", &refs.0), pick("item_id", &refs.1), audit_detail(&input).to_string()],
+                )?;
+            }
+            Ok(output)
+        });
+        let created = ctx.created.take();
+        let removed = ctx.removed.take();
+        match result {
+            Ok(output) => {
+                tx.commit()?;
+                for path in removed {
+                    let _ = std::fs::remove_file(path);
+                }
+                Ok(output)
+            }
+            Err(e) => {
+                drop(tx);
+                for path in created {
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl App {
+    /// The engine's clock: fires the timers that are due and takes back the jobs of workers that
+    /// stopped reporting. Called every second by `serve` and `mcp`. Returns how much it did.
+    pub fn tick(&self) -> Result<usize> {
+        let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+        let at = now();
+        let due: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM jobs WHERE (status = 'running' AND lease_until < ?1)
+                        OR (kind = 'timer' AND status = 'queued' AND due_at <= ?1))
+                  + (SELECT COUNT(*) FROM schedules WHERE due_at IS NOT NULL AND due_at <= ?1)
+                  + (SELECT COUNT(*) FROM start_conditions WHERE due_at <= ?1)",
+            [&at],
+            |r| r.get(0),
+        )?;
+        if due == 0 {
+            return Ok(0);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ctx = Ctx {
+            tx: &tx,
+            app: self,
+            source: "engine",
+            refs: RefCell::default(),
+            created: RefCell::default(),
+            removed: RefCell::default(),
+        };
+        let done = crate::engine::expire_leases(&ctx)?
+            + crate::engine::fire_timers(&ctx)?
+            + crate::engine::fire_schedules(&ctx)?
+            + crate::engine::check_start_conditions(&ctx)?;
+        drop(ctx);
+        tx.commit()?;
+        Ok(done)
+    }
+}
+
+/// OpenAPI 3.1 description of the REST surface, generated from the registry.
+pub fn openapi() -> Value {
+    let mut paths = Map::new();
+    let mut schemas = Map::new();
+    for op in registry() {
+        let mut schema = op.schema.clone();
+        if let Some(defs) = schema.as_object_mut().and_then(|o| o.remove("$defs"))
+            && let Value::Object(defs) = defs
+        {
+            schemas.extend(defs);
+        }
+        let path_params = op.path_params();
+        let props = schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+        let required: Vec<String> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let in_query = matches!(op.method, "GET" | "DELETE");
+        let mut parameters = Vec::new();
+        let mut body_props = Map::new();
+        for (name, prop) in props {
+            if path_params.contains(&name.as_str()) {
+                parameters.push(json!({"name": name, "in": "path", "required": true, "schema": {"type": "string"},
+                    "description": prop.get("description").cloned().unwrap_or(json!(""))}));
+            } else if in_query {
+                parameters.push(json!({"name": name, "in": "query", "required": required.contains(&name), "schema": prop}));
+            } else {
+                body_props.insert(name, prop);
+            }
+        }
+        let mut operation = json!({
+            "operationId": op.name,
+            "summary": op.summary,
+            "parameters": parameters,
+            "responses": {
+                "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "object"}}}},
+                "400": {"description": "Invalid input"},
+                "404": {"description": "Not found"},
+                "409": {"description": "Conflict with the current state"}
+            }
+        });
+        if !in_query {
+            let body_required: Vec<&String> = required.iter().filter(|r| !path_params.contains(&r.as_str())).collect();
+            operation["requestBody"] = json!({"content": {"application/json": {"schema": {
+                "type": "object", "properties": body_props, "required": body_required }}}});
+        }
+        let entry = paths.entry(format!("/api{}", op.path)).or_insert_with(|| json!({}));
+        entry[op.method.to_lowercase()] = operation;
+    }
+    paths.insert(
+        "/api/documents/upload".into(),
+        json!({"post": {"operationId": "document_upload", "summary": "Multipart form of document_add: field `file` plus the same text fields.",
+            "requestBody": {"content": {"multipart/form-data": {"schema": {"type": "object"}}}},
+            "responses": {"200": {"description": "The created document"}}}}),
+    );
+    paths.insert(
+        "/api/documents/{document_id}/content".into(),
+        json!({"get": {"operationId": "document_download", "summary": "Raw bytes of document_read, for browsers.",
+            "parameters": [{"name": "document_id", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "The file content"}}}}),
+    );
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Tracegate API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Map processes (BPMN 2.0, VSM or both), track items through their states and gates, and attach notes and documents. Every operation is also an MCP tool of the same name at /mcp."
+        },
+        "paths": paths,
+        "components": {"schemas": schemas}
+    });
+    // Schemas were hoisted out of each operation, so point the references at the shared section.
+    let text = doc.to_string().replace("#/$defs/", "#/components/schemas/");
+    serde_json::from_str(&text).unwrap_or(doc)
+}

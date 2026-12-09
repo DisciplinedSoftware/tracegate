@@ -1,0 +1,117 @@
+# BPMN elements beyond tasks and gates, in one small executable process. The commands are harmless:
+# they only print and write small files.
+#
+# Try it:  tracegate serve --seed --workers 1
+name: Module checks (example)
+description: >-
+  Executable example of further BPMN elements: a script task, a multi-instance action, a
+  sub-process, boundary events on a manual action, a timer and a message.
+nodes:
+  - id: registered
+    kind: bpmn:startEvent
+    name: Registered
+  - id: plan
+    kind: bpmn:task
+    name: List modules
+    description: A script task. The engine sets the list of modules itself.
+    data: { task_type: script, set: { modules: "['io', 'mesh', 'solver']" } }
+  - id: again
+    kind: bpmn:exclusiveGateway
+    description: Rework re-enters here.
+  - id: test
+    kind: bpmn:task
+    name: Test module
+    description: >-
+      Runs once per module, all at the same time. The module "mesh" fails in the first round
+      and passes in the second, to show a rework loop over a multi-instance action.
+    data: { task_type: service, multi_instance: { collection: modules, element: module } }
+    run:
+      command: |
+        echo "testing $TG_VAR_MODULE (run $TG_RUN)"
+        echo "{\"module\": \"$TG_VAR_MODULE\"}" > "$TG_OUTPUT"
+        test "$TG_VAR_MODULE" != mesh || test "$TG_RUN" -gt 3
+      allow_failure: true
+  - id: all_passed
+    kind: bpmn:exclusiveGateway
+    name: All passed?
+    description: Decided by the engine. test.ok is true only when every module passed.
+  - id: pause
+    kind: bpmn:intermediateEvent
+    name: Wait 3 s
+    data: { event_type: timer, duration: 3s }
+  - id: package
+    kind: bpmn:subProcess
+    name: Package
+    description: A sub-process. Its inner steps run one after the other; then the item moves on.
+  - id: p_start
+    kind: bpmn:startEvent
+    parent: package
+  - id: archive
+    kind: bpmn:task
+    name: Archive
+    parent: package
+    data: { task_type: service }
+    run:
+      command: |
+        echo "modules: $(cat "$TG_VARIABLES" | tr -d '\n' | head -c 300)" > "$TG_ARTIFACTS/manifest.txt"
+        echo "archive written"
+  - id: checksum
+    kind: bpmn:task
+    name: Checksum
+    parent: package
+    data: { task_type: service }
+    run:
+      command: |
+        echo '{"sha": "0000example"}' > "$TG_OUTPUT"
+  - id: p_end
+    kind: bpmn:endEvent
+    parent: package
+  - id: approve
+    kind: bpmn:task
+    name: Approve release
+    description: >-
+      A manual action with two boundary events. After 10 seconds a reminder path opens next to it
+      (it does not interrupt). The message "withdrawn" takes the item away from it (it interrupts).
+    data: { task_type: user }
+  - id: remind
+    kind: bpmn:boundaryEvent
+    name: After 10 s
+    attached_to: approve
+    data: { event_type: timer, duration: 10s, interrupting: false }
+  - id: withdrawn
+    kind: bpmn:boundaryEvent
+    name: Withdrawn
+    attached_to: approve
+    data: { event_type: message, message: withdrawn, correlation_key: "${item.name}" }
+  - id: note
+    kind: bpmn:task
+    name: Note the reminder
+    description: A script task on the reminder path.
+    data: { task_type: script, set: { reminded: "true" } }
+  - id: reminded
+    kind: bpmn:endEvent
+    name: Reminded
+  - id: stopped
+    kind: bpmn:endEvent
+    name: Withdrawn
+    description: A terminate end event. Whatever else is still open ends with it.
+    data: { event_type: terminate }
+  - id: released
+    kind: bpmn:endEvent
+    name: Released
+edges:
+  - { from: registered, to: plan }
+  - { from: plan, to: again }
+  - { from: again, to: test }
+  - { from: test, to: all_passed }
+  - { from: all_passed, to: package, name: "yes", condition: test.ok }
+  - { from: all_passed, to: pause, name: "no" }
+  - { from: pause, to: again }
+  - { from: p_start, to: archive }
+  - { from: archive, to: checksum }
+  - { from: checksum, to: p_end }
+  - { from: package, to: approve }
+  - { from: approve, to: released }
+  - { from: remind, to: note }
+  - { from: note, to: reminded }
+  - { from: withdrawn, to: stopped }

@@ -1,0 +1,121 @@
+# Decisions from a DMN file, FEEL, an event with several definitions, compensation per run and
+# an event sub-process that takes the work back. The commands are harmless: they only print.
+#
+# Try it:  tracegate serve --seed --workers 1
+# The decisions come from examples/dinner.dmn, which --seed imports as well. Register an item
+# with the variables season ("Spring", "Summer", "Fall", "Winter"), guestCount and
+# guestsWithChildren, or publish the message "booking-request" with them to a process made from
+# this template. The message "booking-cancelled" with the item's name as key releases the tables.
+name: Dinner booking (example)
+description: >-
+  Executable example of decisions from a DMN file, FEEL expressions, a start event and a catch
+  event with several definitions, compensation once per run, and an event sub-process that
+  undoes the bookings.
+nodes:
+  - id: requested
+    kind: bpmn:startEvent
+    name: Booking requested
+    description: A start event with two definitions - a message or a signal starts an item. One registered by hand passes it.
+    data:
+      events:
+        - { event_type: message, message: booking-request }
+        - { event_type: signal, signal: open-house }
+  - id: dish
+    kind: bpmn:task
+    name: Choose dish
+    description: A business-rule task. The decision "Dish" of the imported DMN file is evaluated.
+    data: { task_type: businessRule, decision_ref: Dish, result_variable: dish }
+  - id: drinks
+    kind: bpmn:task
+    name: Choose beverages
+    description: The decision "Beverages" requires "Dish", which is evaluated first; its hit policy collects a list.
+    data: { task_type: businessRule, decision_ref: Beverages, result_variable: beverages }
+  - id: per_guest
+    kind: bpmn:task
+    name: Price per guest
+    description: A decision that is one FEEL expression instead of a table.
+    data: { task_type: businessRule, decision_ref: Price per guest, result_variable: per_guest }
+  - id: plan
+    kind: bpmn:task
+    name: Plan tables and price
+    description: A script task without a script language - the engine sets these variables from FEEL expressions (they start with "=").
+    data:
+      task_type: script
+      set:
+        price: "=guestCount * per_guest + count(beverages) * 3"
+        tables: '=for i in 1..ceiling(guestCount / 4) return "table " + string(i)'
+  - id: reserve
+    kind: bpmn:task
+    name: Reserve table
+    description: Runs once per table. Each run that completed can be undone by itself.
+    data: { task_type: service, multi_instance: { collection: tables, element: table } }
+    run: { command: 'echo "reserved $TG_VAR_TABLE for $TG_ITEM_NAME"' }
+  - id: reserve_undo
+    kind: bpmn:boundaryEvent
+    attached_to: reserve
+    data: { event_type: compensation }
+  - id: release
+    kind: bpmn:task
+    name: Release table
+    data: { task_type: service, for_compensation: true }
+    run: { command: 'echo "released $TG_VAR_TABLE of $TG_ITEM_NAME"' }
+  - id: large
+    kind: bpmn:exclusiveGateway
+    name: Large party?
+  - id: deposit
+    kind: bpmn:intermediateEvent
+    name: Deposit paid, or two days
+    description: An event with two definitions - whichever happens first lets the item go on.
+    data:
+      events:
+        - { event_type: message, message: deposit-paid, correlation_key: "${item.name}" }
+        - { event_type: timer, duration: P2D }
+  - id: confirm
+    kind: bpmn:task
+    name: Confirm booking
+    description: A manual action.
+  - id: booked
+    kind: bpmn:endEvent
+    name: Booked
+  - id: on_cancel
+    kind: bpmn:subProcess
+    name: Cancelled
+    description: >-
+      An event sub-process. The message "booking-cancelled" with the item's name as key (or
+      Start on the item's page) stops everything else; the compensation event in it releases
+      every table that was reserved, one by one.
+    data: { triggered_by_event: true }
+  - id: c_start
+    kind: bpmn:startEvent
+    name: Booking cancelled
+    parent: on_cancel
+    data: { event_type: message, message: booking-cancelled, correlation_key: "${item.name}" }
+  - id: c_undo
+    kind: bpmn:intermediateEvent
+    name: Release tables
+    parent: on_cancel
+    auto_complete: true
+    data: { event_type: compensation }
+  - id: c_note
+    kind: bpmn:task
+    name: Record cancellation
+    parent: on_cancel
+    data: { task_type: script, set: { cancelled: "true" } }
+  - id: c_end
+    kind: bpmn:endEvent
+    parent: on_cancel
+edges:
+  - { from: requested, to: dish }
+  - { from: dish, to: drinks }
+  - { from: drinks, to: per_guest }
+  - { from: per_guest, to: plan }
+  - { from: plan, to: reserve }
+  - { from: reserve_undo, to: release, kind: bpmn:association }
+  - { from: reserve, to: large }
+  - { from: large, to: deposit, name: "yes", condition: "=guestCount > 8 or price > 200" }
+  - { from: large, to: confirm, name: "no" }
+  - { from: deposit, to: confirm }
+  - { from: confirm, to: booked }
+  - { from: c_start, to: c_undo }
+  - { from: c_undo, to: c_note }
+  - { from: c_note, to: c_end }

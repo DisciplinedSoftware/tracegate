@@ -1,0 +1,33 @@
+[package]
+name = "tracegate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Map a process, track items through its gates, keep the trace."
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.23.1"
+bigdecimal = "0.4.11"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10.4"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+fancy-regex = "0.21.0"
+libc = "0.2.191"
+rmcp = { version = "3.12.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
+regex = "1"
+roxmltree = "0.21.2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.11.2"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "io-std", "io-util", "time"] }
+tower-http = { version = "0.7.1", features = ["cors", "fs", "trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ureq = { version = "3", features = ["json"] }
+uuid = { version = "1.29.3", features = ["v4"] }

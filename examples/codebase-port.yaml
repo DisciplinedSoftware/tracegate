@@ -1,0 +1,124 @@
+# Porting a codebase from one language to another (here Fortran to Rust).
+# Six gates, two rework loops: setup problems go back through "Fix setup",
+# verification failures go back to waiting for the next commit.
+name: Codebase port (Fortran to Rust)
+description: >-
+  Tracks one codebase from registration to an accepted port. Each gate is a
+  yes/no decision; a "no" loops back for rework.
+nodes:
+  - id: registered
+    kind: bpmn:startEvent
+    name: Project registered
+    description: The codebase is registered for porting.
+    position: { x: 62, y: 142 }
+  - id: setup_merge
+    kind: bpmn:exclusiveGateway
+    description: Setup rework re-enters here.
+    position: { x: 165, y: 135 }
+  - id: inventory
+    kind: bpmn:task
+    name: Fortran inventory
+    description: List every source file, its entry points and its dependencies.
+    position: { x: 275, y: 125 }
+    data: { task_type: service }
+  - id: files_mapped
+    kind: bpmn:exclusiveGateway
+    name: All files mapped?
+    description: Every source file has a target module or an explicit decision not to port it.
+    position: { x: 465, y: 135 }
+  - id: reference_outputs
+    kind: bpmn:task
+    name: Reference outputs
+    description: Run the original code on the agreed inputs and store the golden outputs.
+    position: { x: 575, y: 125 }
+    data: { task_type: service }
+  - id: golden_ok
+    kind: bpmn:exclusiveGateway
+    name: Golden outputs OK?
+    description: The golden outputs are complete and reproducible.
+    position: { x: 765, y: 135 }
+  - id: fix_setup
+    kind: bpmn:task
+    name: Fix setup
+    description: Repair the inventory or the reference run, then go through setup again.
+    position: { x: 575, y: 305 }
+    data: { task_type: user }
+  - id: verify_merge
+    kind: bpmn:exclusiveGateway
+    description: Verification rework re-enters here.
+    position: { x: 875, y: 135 }
+  - id: wait_commit
+    kind: bpmn:intermediateEvent
+    name: Wait for Rust commit
+    description: Closed when a new commit of the port is ready to be verified.
+    position: { x: 992, y: 142 }
+    data: { event_type: message }
+  - id: cargo_checks
+    kind: bpmn:task
+    name: Cargo checks
+    description: Build, lint and unit tests on the commit.
+    position: { x: 1095, y: 125 }
+    data: { task_type: service }
+  - id: checks_pass
+    kind: bpmn:exclusiveGateway
+    name: Checks pass?
+    position: { x: 1285, y: 135 }
+  - id: numerical_equivalence
+    kind: bpmn:task
+    name: Numerical equivalence
+    description: Compare the port's outputs with the golden outputs.
+    position: { x: 1395, y: 125 }
+    data: { task_type: service }
+  - id: within_tolerance
+    kind: bpmn:exclusiveGateway
+    name: Within tolerance?
+    position: { x: 1585, y: 135 }
+  - id: performance
+    kind: bpmn:task
+    name: Performance
+    description: Benchmark the port against the original.
+    position: { x: 1695, y: 125 }
+    data: { task_type: service }
+  - id: fast_enough
+    kind: bpmn:exclusiveGateway
+    name: Fast enough?
+    position: { x: 1885, y: 135 }
+  - id: sign_off
+    kind: bpmn:task
+    name: Sign-off
+    description: The owner reviews the evidence and decides. Starts when the owner picks it up.
+    trigger: manual
+    position: { x: 1995, y: 125 }
+    data: { task_type: user }
+  - id: approved
+    kind: bpmn:exclusiveGateway
+    name: Approved?
+    position: { x: 2185, y: 135 }
+  - id: accepted
+    kind: bpmn:endEvent
+    name: Port accepted
+    position: { x: 2302, y: 142 }
+edges:
+  - { from: registered, to: setup_merge }
+  - { from: setup_merge, to: inventory }
+  - { from: inventory, to: files_mapped }
+  - { from: files_mapped, to: reference_outputs, name: "yes" }
+  - { from: files_mapped, to: fix_setup, name: "no", description: Unmapped files found. }
+  - { from: reference_outputs, to: golden_ok }
+  - { from: golden_ok, to: verify_merge, name: "yes" }
+  - { from: golden_ok, to: fix_setup, name: "no", description: Golden outputs missing or not reproducible. }
+  - { from: fix_setup, to: setup_merge, description: Back through setup. }
+  - { from: verify_merge, to: wait_commit }
+  - { from: wait_commit, to: cargo_checks }
+  - { from: cargo_checks, to: checks_pass }
+  - { from: checks_pass, to: numerical_equivalence, name: "yes" }
+  - { from: checks_pass, to: verify_merge, name: "no" }
+  - { from: numerical_equivalence, to: within_tolerance }
+  - { from: within_tolerance, to: performance, name: "yes" }
+  - { from: within_tolerance, to: verify_merge, name: "no" }
+  - { from: performance, to: fast_enough }
+  - { from: fast_enough, to: sign_off, name: "yes" }
+  - { from: fast_enough, to: verify_merge, name: "no" }
+  - { from: sign_off, to: approved }
+  - { from: approved, to: accepted, name: "yes" }
+  - { from: approved, to: verify_merge, name: "no" }

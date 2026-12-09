@@ -1,0 +1,922 @@
+//! SQLite storage: schema, row types and the small queries shared by several operations.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::error::{AppError, Result};
+use crate::model::Graph;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS processes (
+    id          TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL CHECK (kind IN ('process', 'template')),
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    graph       TEXT NOT NULL,
+    version     INTEGER NOT NULL DEFAULT 1,
+    source_id   TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS items (
+    id           TEXT PRIMARY KEY,
+    process_id   TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    external_ref TEXT NOT NULL DEFAULT '',
+    metadata     TEXT NOT NULL DEFAULT '{}',
+    status       TEXT NOT NULL CHECK (status IN ('not_started', 'in_progress', 'completed')),
+    created_at   TEXT NOT NULL,
+    started_at   TEXT,
+    completed_at TEXT,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS items_process ON items(process_id);
+-- Append-only log of every state an item entered. Current state, traversed
+-- path and rework counts are all derived from it.
+CREATE TABLE IF NOT EXISTS visits (
+    id            TEXT PRIMARY KEY,
+    item_id       TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    seq           INTEGER NOT NULL,
+    node_id       TEXT NOT NULL,
+    node_name     TEXT NOT NULL,
+    node_kind     TEXT NOT NULL,
+    via_edge_id   TEXT,
+    from_visit_id TEXT,
+    status        TEXT NOT NULL CHECK (status IN ('pending', 'waiting', 'active', 'closed')),
+    entered_at    TEXT NOT NULL,
+    started_at    TEXT,
+    closed_at     TEXT,
+    started_by    TEXT,
+    start_actor   TEXT NOT NULL DEFAULT '',
+    close_actor   TEXT NOT NULL DEFAULT '',
+    outcome       TEXT NOT NULL DEFAULT '[]',
+    outcome_label TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS visits_item ON visits(item_id, seq);
+CREATE TABLE IF NOT EXISTS notes (
+    id         TEXT PRIMARY KEY,
+    scope      TEXT NOT NULL CHECK (scope IN ('process', 'item')),
+    process_id TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+    item_id    TEXT REFERENCES items(id) ON DELETE CASCADE,
+    node_id    TEXT,
+    visit_id   TEXT,
+    body       TEXT NOT NULL,
+    author     TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notes_process ON notes(process_id, scope);
+CREATE INDEX IF NOT EXISTS notes_item ON notes(item_id);
+CREATE TABLE IF NOT EXISTS documents (
+    id          TEXT PRIMARY KEY,
+    scope       TEXT NOT NULL CHECK (scope IN ('process', 'item')),
+    process_id  TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+    item_id     TEXT REFERENCES items(id) ON DELETE CASCADE,
+    node_id     TEXT,
+    visit_id    TEXT,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL CHECK (kind IN ('file', 'link')),
+    url         TEXT,
+    media_type  TEXT,
+    size        INTEGER,
+    sha256      TEXT,
+    author      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS documents_process ON documents(process_id, scope);
+CREATE INDEX IF NOT EXISTS documents_item ON documents(item_id);
+-- Work the engine hands out: a command for a worker, or a timer the engine fires itself.
+-- The state (visit) stays `active` while its job is queued, running or failed.
+CREATE TABLE IF NOT EXISTS jobs (
+    id              TEXT PRIMARY KEY,
+    item_id         TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    process_id      TEXT NOT NULL,
+    visit_id        TEXT NOT NULL,
+    node_id         TEXT NOT NULL,
+    node_name       TEXT NOT NULL,
+    kind            TEXT NOT NULL CHECK (kind IN ('command', 'timer')),
+    pool            TEXT NOT NULL DEFAULT 'default',
+    spec            TEXT NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+    run             INTEGER NOT NULL DEFAULT 1,
+    attempt         INTEGER NOT NULL DEFAULT 0,
+    max_attempts    INTEGER NOT NULL DEFAULT 1,
+    worker          TEXT,
+    token           TEXT,
+    lost            INTEGER NOT NULL DEFAULT 0,
+    lease_until     TEXT,
+    due_at          TEXT,
+    created_at      TEXT NOT NULL,
+    started_at      TEXT,
+    finished_at     TEXT,
+    exit_code       INTEGER,
+    error           TEXT NOT NULL DEFAULT '',
+    output          TEXT NOT NULL DEFAULT '{}',
+    log_document_id TEXT
+);
+CREATE INDEX IF NOT EXISTS jobs_item ON jobs(item_id, created_at);
+CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, pool, created_at);
+CREATE TABLE IF NOT EXISTS workers (
+    name          TEXT PRIMARY KEY,
+    pools         TEXT NOT NULL DEFAULT '[]',
+    host          TEXT NOT NULL DEFAULT '',
+    version       TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL
+);
+-- What an item is waiting to hear: a message or a signal, for one state. The state is either the
+-- event itself, the action whose boundary event listens, or the event-based gate before the event.
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id         TEXT PRIMARY KEY,
+    item_id    TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    process_id TEXT NOT NULL,
+    visit_id   TEXT NOT NULL,
+    node_id    TEXT NOT NULL,
+    node_name  TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    key        TEXT NOT NULL DEFAULT '',
+    status     TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    closed_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS subscriptions_open ON subscriptions(status, kind, name);
+CREATE INDEX IF NOT EXISTS subscriptions_item ON subscriptions(item_id);
+-- Start events with a timer: when the process next creates an item by itself.
+CREATE TABLE IF NOT EXISTS schedules (
+    process_id TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+    node_id    TEXT NOT NULL,
+    spec       TEXT NOT NULL,
+    due_at     TEXT,
+    fired      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (process_id, node_id)
+);
+-- The events a start that needs several of them (a parallel multiple start event, an event-based
+-- gate of the parallel kind that creates the item) has had so far. The item is created when the
+-- last one comes.
+CREATE TABLE IF NOT EXISTS start_parts (
+    process_id TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+    group_id   TEXT NOT NULL,           -- the start event, or the event-based gate
+    part       TEXT NOT NULL,           -- the event after the gate, or the definition of the event
+    key        TEXT NOT NULL DEFAULT '',-- the correlation key of the message that came, if it had one
+    variables  TEXT NOT NULL DEFAULT '{}',
+    at         TEXT NOT NULL,
+    PRIMARY KEY (process_id, group_id, part, key)
+);
+-- Conditional start events the engine looks at by itself (data.check_every): when next, and
+-- whether the condition held when last looked at. An item is created when it turns true.
+CREATE TABLE IF NOT EXISTS start_conditions (
+    process_id TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+    node_id    TEXT NOT NULL,
+    part       INTEGER NOT NULL DEFAULT 0,
+    spec       TEXT NOT NULL,
+    due_at     TEXT NOT NULL,
+    held       INTEGER,
+    PRIMARY KEY (process_id, node_id, part)
+);
+-- Messages nobody was waiting for, kept for as long as their sender asked (ttl).
+CREATE TABLE IF NOT EXISTS messages (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    key        TEXT NOT NULL DEFAULT '',
+    variables  TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+-- DMN files that were imported: business-rule tasks name their decisions (data.decision_ref).
+CREATE TABLE IF NOT EXISTS decisions (
+    id         TEXT PRIMARY KEY,
+    key        TEXT NOT NULL,           -- the id of the DMN definitions; importing them again (same namespace) replaces them
+    name       TEXT NOT NULL,
+    version    INTEGER NOT NULL DEFAULT 1,
+    source     TEXT NOT NULL,           -- the DMN XML as it was imported
+    model      TEXT NOT NULL,           -- what was read from it (see crate::dmn)
+    decisions  TEXT NOT NULL DEFAULT '[]', -- [{id, name}] of the decisions in it
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    at         TEXT NOT NULL,
+    op         TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    actor      TEXT NOT NULL DEFAULT '',
+    process_id TEXT,
+    item_id    TEXT,
+    detail     TEXT NOT NULL DEFAULT '{}'
+);
+"#;
+
+pub struct App {
+    pub db: Mutex<Connection>,
+    pub data_dir: PathBuf,
+    /// How long a message nobody waits for is kept when its sender does not say (seconds).
+    /// Zero, the default: it is not kept.
+    pub message_ttl: f64,
+    /// Set for throwaway stores: the data directory is deleted when the store is dropped.
+    temporary: bool,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
+    }
+}
+
+impl App {
+    pub fn open(data_dir: &Path) -> anyhow::Result<App> {
+        std::fs::create_dir_all(data_dir.join("blobs"))?;
+        let conn = Connection::open(data_dir.join("tracegate.db"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Self::init(conn, data_dir.to_path_buf(), false)
+    }
+
+    /// Throwaway store for tests: in-memory database, blobs in a fresh temp directory.
+    pub fn temporary() -> anyhow::Result<App> {
+        let dir = std::env::temp_dir().join(format!("tracegate-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("blobs"))?;
+        Self::init(Connection::open_in_memory()?, dir, true)
+    }
+
+    fn init(conn: Connection, data_dir: PathBuf, temporary: bool) -> anyhow::Result<App> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        // Columns added after the first release: a store created by an older version gains them here.
+        let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> {
+            conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2", [table, column], |r| r.get::<_, i64>(0))
+                .map(|n| n > 0)
+        };
+        for (table, column, definition) in [
+            ("items", "variables", "TEXT NOT NULL DEFAULT '{}'"),
+            // Call activities: the item and state that sent this item through its process.
+            ("items", "parent_item_id", "TEXT"),
+            ("items", "parent_visit_id", "TEXT"),
+            // How a completed item ended when not by reaching its end: cancelled, error.
+            ("items", "outcome", "TEXT NOT NULL DEFAULT ''"),
+            // The sub-process, multi-instance or compensation state a state runs inside.
+            ("visits", "scope_id", "TEXT"),
+            ("visits", "meta", "TEXT NOT NULL DEFAULT '{}'"),
+        ] {
+            if !has_column(table, column)? {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;
+            }
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS visits_scope ON visits(scope_id); CREATE INDEX IF NOT EXISTS items_parent ON items(parent_item_id);")?;
+        // Sub-processes stored before their kind was executed carried a remark; they get the setting instead.
+        let stored: Vec<(String, String)> = {
+            let mut stmt = conn.prepare("SELECT id, graph FROM processes WHERE graph LIKE '%\"not_executed\"%'")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, text) in stored {
+            let Ok(mut graph) = serde_json::from_str::<crate::model::Graph>(&text) else { continue };
+            let mut changed = false;
+            for node in graph.nodes.iter_mut() {
+                changed |= node.migrate();
+            }
+            if changed {
+                conn.execute("UPDATE processes SET graph = ?2 WHERE id = ?1", params![id, serde_json::to_string(&graph)?])?;
+            }
+        }
+        // DMN files stored before the files they import were followed were read without their
+        // imports: they are read again from their XML, so that they need not be imported again.
+        let stored: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, source FROM decisions WHERE source LIKE '%import%' AND json_extract(model, '$.imports') IS NULL",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, source) in stored {
+            if let Ok((model, _)) = crate::dmn::import(&source)
+                && model.get("imports").is_some()
+            {
+                conn.execute("UPDATE decisions SET model = ?2 WHERE id = ?1", params![id, model.to_string()])?;
+            }
+        }
+        Ok(App { db: Mutex::new(conn), data_dir, message_ttl: 0.0, temporary })
+    }
+
+    pub fn blob_path(&self, document_id: &str) -> PathBuf {
+        self.data_dir.join("blobs").join(document_id)
+    }
+}
+
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn new_id(prefix: &str) -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{}", &hex[..12])
+}
+
+pub fn seconds_between(from: &str, to: &str) -> Option<f64> {
+    let a = chrono::DateTime::parse_from_rfc3339(from).ok()?;
+    let b = chrono::DateTime::parse_from_rfc3339(to).ok()?;
+    Some((b - a).num_milliseconds() as f64 / 1000.0)
+}
+
+// ---------------------------------------------------------------- processes
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Process {
+    pub id: String,
+    /// `process` or `template`.
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub version: i64,
+    /// The template or process this one was copied from.
+    pub source_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub graph: Graph,
+}
+
+const PROCESS_COLS: &str = "id, kind, name, description, version, source_id, created_at, updated_at, graph";
+
+fn process_from_row(r: &Row) -> rusqlite::Result<Process> {
+    let graph: String = r.get(8)?;
+    Ok(Process {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        name: r.get(2)?,
+        description: r.get(3)?,
+        version: r.get(4)?,
+        source_id: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        graph: serde_json::from_str(&graph).unwrap_or_default(),
+    })
+}
+
+pub fn load_process(tx: &Transaction, id: &str) -> Result<Process> {
+    tx.query_row(&format!("SELECT {PROCESS_COLS} FROM processes WHERE id = ?1"), [id], process_from_row)
+        .optional()?
+        .ok_or_else(|| AppError::not_found("process", id))
+}
+
+pub fn list_processes(tx: &Transaction, kind: Option<&str>) -> Result<Vec<Process>> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {PROCESS_COLS} FROM processes WHERE (?1 IS NULL OR kind = ?1) ORDER BY name COLLATE NOCASE, created_at"
+    ))?;
+    let rows = stmt.query_map([kind], process_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn insert_process(tx: &Transaction, p: &Process) -> Result<()> {
+    tx.execute(
+        "INSERT INTO processes (id, kind, name, description, graph, version, source_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            p.id,
+            p.kind,
+            p.name,
+            p.description,
+            serde_json::to_string(&p.graph)?,
+            p.version,
+            p.source_id,
+            p.created_at,
+            p.updated_at
+        ],
+    )?;
+    crate::engine::sync_schedules(tx, p)
+}
+
+/// Stores name, description and graph, and bumps the version.
+pub fn update_process(tx: &Transaction, p: &mut Process) -> Result<()> {
+    p.version += 1;
+    p.updated_at = now();
+    tx.execute(
+        "UPDATE processes SET name = ?2, description = ?3, graph = ?4, version = ?5, updated_at = ?6 WHERE id = ?1",
+        params![p.id, p.name, p.description, serde_json::to_string(&p.graph)?, p.version, p.updated_at],
+    )?;
+    crate::engine::sync_schedules(tx, p)
+}
+
+// -------------------------------------------------------------------- items
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Item {
+    pub id: String,
+    pub process_id: String,
+    pub name: String,
+    pub description: String,
+    /// Free-form pointer to the tracked thing, e.g. a repository URL.
+    pub external_ref: String,
+    pub metadata: Value,
+    /// What the process knows about the item: inputs given when it was registered, results of
+    /// the commands that ran (under the node's id) and values people set. Gate conditions read them.
+    pub variables: Value,
+    /// `not_started`, `in_progress` or `completed`.
+    pub status: String,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub updated_at: String,
+    /// Set when a call activity of another item sent this item through its process.
+    pub parent_item_id: Option<String>,
+    pub parent_visit_id: Option<String>,
+    /// Empty when the item ended by reaching its end. `cancelled`: the state that called it was
+    /// interrupted. `error:<code>`: it ended in an error end event nothing caught.
+    pub outcome: String,
+}
+
+const ITEM_COLS: &str = "id, process_id, name, description, external_ref, metadata, status, created_at, started_at, completed_at, updated_at, variables, \
+     parent_item_id, parent_visit_id, outcome";
+
+fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
+    let metadata: String = r.get(5)?;
+    Ok(Item {
+        id: r.get(0)?,
+        process_id: r.get(1)?,
+        name: r.get(2)?,
+        description: r.get(3)?,
+        external_ref: r.get(4)?,
+        metadata: serde_json::from_str(&metadata).unwrap_or(Value::Null),
+        status: r.get(6)?,
+        created_at: r.get(7)?,
+        started_at: r.get(8)?,
+        completed_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        variables: serde_json::from_str::<Value>(&r.get::<_, String>(11)?)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| Value::Object(Default::default())),
+        parent_item_id: r.get(12)?,
+        parent_visit_id: r.get(13)?,
+        outcome: r.get(14)?,
+    })
+}
+
+impl Item {
+    pub fn vars(&self) -> &serde_json::Map<String, Value> {
+        static EMPTY: std::sync::OnceLock<serde_json::Map<String, Value>> = std::sync::OnceLock::new();
+        self.variables.as_object().unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+    pub fn vars_mut(&mut self) -> &mut serde_json::Map<String, Value> {
+        if !self.variables.is_object() {
+            self.variables = Value::Object(Default::default());
+        }
+        self.variables.as_object_mut().expect("just made an object")
+    }
+}
+
+pub fn save_variables(tx: &Transaction, item: &Item) -> Result<()> {
+    tx.execute("UPDATE items SET variables = ?2 WHERE id = ?1", params![item.id, item.variables.to_string()])?;
+    Ok(())
+}
+
+pub fn load_item(tx: &Transaction, id: &str) -> Result<Item> {
+    tx.query_row(&format!("SELECT {ITEM_COLS} FROM items WHERE id = ?1"), [id], item_from_row)
+        .optional()?
+        .ok_or_else(|| AppError::not_found("item", id))
+}
+
+pub fn list_items(tx: &Transaction, process_id: Option<&str>, status: Option<&str>) -> Result<Vec<Item>> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {ITEM_COLS} FROM items WHERE (?1 IS NULL OR process_id = ?1) AND (?2 IS NULL OR status = ?2)
+         ORDER BY name COLLATE NOCASE, created_at"
+    ))?;
+    let rows = stmt.query_map(params![process_id, status], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+// ------------------------------------------------------------------- visits
+
+/// One stay of an item in one state. `pending` waits for a manual start,
+/// `waiting` waits at a parallel join, `active` is the current state, `closed` is history.
+#[derive(Debug, Clone, Serialize)]
+pub struct Visit {
+    pub id: String,
+    pub item_id: String,
+    pub seq: i64,
+    pub node_id: String,
+    pub node_name: String,
+    pub node_kind: String,
+    /// The edge the item arrived through.
+    pub via_edge_id: Option<String>,
+    pub from_visit_id: Option<String>,
+    pub status: String,
+    pub entered_at: String,
+    pub started_at: Option<String>,
+    pub closed_at: Option<String>,
+    /// `automatic` or `manual`.
+    pub started_by: Option<String>,
+    pub start_actor: String,
+    pub close_actor: String,
+    /// Ids of the edges taken when the state closed.
+    pub outcome: Vec<String>,
+    pub outcome_label: String,
+    pub duration_seconds: Option<f64>,
+    /// The state this one runs inside: a sub-process, a multi-instance action or a compensation.
+    pub scope_id: Option<String>,
+    /// Engine notes: `scope` (this state holds inner states: sub, multi, loop, compensation),
+    /// `instance` (one run of a multi-instance or loop: index, total, element), `ended`
+    /// (interrupted, terminated), `problem`, `child_item`, `result`, `compensated`.
+    pub meta: Value,
+}
+
+impl Visit {
+    pub fn meta_str(&self, key: &str) -> &str {
+        self.meta.get(key).and_then(Value::as_str).unwrap_or_default()
+    }
+    /// A state that only holds inner states: a running sub-process, multi-instance or loop
+    /// action, or a compensation in progress. It is not itself "where the item is".
+    pub fn holds_inner(&self) -> bool {
+        !self.meta_str("scope").is_empty()
+    }
+    pub fn is_instance(&self) -> bool {
+        self.meta.get("instance").is_some_and(Value::is_object)
+    }
+}
+
+pub fn save_meta(tx: &Transaction, visit: &Visit) -> Result<()> {
+    tx.execute("UPDATE visits SET meta = ?2 WHERE id = ?1", params![visit.id, visit.meta.to_string()])?;
+    Ok(())
+}
+
+/// States that are not closed, in the order they were entered.
+pub fn open_visits(tx: &Transaction, item_id: &str) -> Result<Vec<Visit>> {
+    let mut stmt =
+        tx.prepare(&format!("SELECT {VISIT_COLS} FROM visits WHERE item_id = ?1 AND status != 'closed' ORDER BY seq"))?;
+    let rows = stmt.query_map([item_id], visit_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+const VISIT_COLS: &str = "id, item_id, seq, node_id, node_name, node_kind, via_edge_id, from_visit_id, status, \
+     entered_at, started_at, closed_at, started_by, start_actor, close_actor, outcome, outcome_label, scope_id, meta";
+
+fn visit_from_row(r: &Row) -> rusqlite::Result<Visit> {
+    let outcome: String = r.get(15)?;
+    let started_at: Option<String> = r.get(10)?;
+    let closed_at: Option<String> = r.get(11)?;
+    let duration_seconds = match (&started_at, &closed_at) {
+        (Some(a), Some(b)) => seconds_between(a, b),
+        _ => None,
+    };
+    Ok(Visit {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        seq: r.get(2)?,
+        node_id: r.get(3)?,
+        node_name: r.get(4)?,
+        node_kind: r.get(5)?,
+        via_edge_id: r.get(6)?,
+        from_visit_id: r.get(7)?,
+        status: r.get(8)?,
+        entered_at: r.get(9)?,
+        started_at,
+        closed_at,
+        started_by: r.get(12)?,
+        start_actor: r.get(13)?,
+        close_actor: r.get(14)?,
+        outcome: serde_json::from_str(&outcome).unwrap_or_default(),
+        outcome_label: r.get(16)?,
+        duration_seconds,
+        scope_id: r.get(17)?,
+        meta: serde_json::from_str::<Value>(&r.get::<_, String>(18)?)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| Value::Object(Default::default())),
+    })
+}
+
+pub fn item_visits(tx: &Transaction, item_id: &str) -> Result<Vec<Visit>> {
+    let mut stmt = tx.prepare(&format!("SELECT {VISIT_COLS} FROM visits WHERE item_id = ?1 ORDER BY seq"))?;
+    let rows = stmt.query_map([item_id], visit_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn load_visit(tx: &Transaction, id: &str) -> Result<Visit> {
+    tx.query_row(&format!("SELECT {VISIT_COLS} FROM visits WHERE id = ?1"), [id], visit_from_row)
+        .optional()?
+        .ok_or_else(|| AppError::not_found("state (visit)", id))
+}
+
+// --------------------------------------------------------------------- jobs
+
+/// One piece of work for one state: a command a worker runs, or a timer.
+#[derive(Debug, Clone, Serialize)]
+pub struct Job {
+    pub id: String,
+    pub item_id: String,
+    pub process_id: String,
+    pub visit_id: String,
+    pub node_id: String,
+    pub node_name: String,
+    /// `command` (run by a worker) or `timer` (fired by the engine when due).
+    pub kind: String,
+    pub pool: String,
+    /// What is run, with `${...}` already filled in: command, dir, env, timeout_seconds, allow_failure.
+    pub spec: Value,
+    /// `queued`, `running`, `succeeded`, `failed` (a person has to look) or `cancelled`.
+    pub status: String,
+    /// How many times this action has run for the item, this one included.
+    pub run: i64,
+    /// Attempts started for this run.
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub worker: Option<String>,
+    /// A running job whose worker stops reporting is given to another worker after this time.
+    pub lease_until: Option<String>,
+    /// Timers: when it fires.
+    pub due_at: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i64>,
+    pub error: String,
+    /// What the command wrote to `$TG_OUTPUT`.
+    pub output: Value,
+    /// The captured output of the last attempt, attached to the state as a document.
+    pub log_document_id: Option<String>,
+}
+
+pub const JOB_COLS: &str = "id, item_id, process_id, visit_id, node_id, node_name, kind, pool, spec, status, run, attempt, \
+     max_attempts, worker, lease_until, due_at, created_at, started_at, finished_at, exit_code, error, output, log_document_id";
+
+pub fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
+    let json = |i: usize| -> rusqlite::Result<Value> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or(Value::Null)) };
+    Ok(Job {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        process_id: r.get(2)?,
+        visit_id: r.get(3)?,
+        node_id: r.get(4)?,
+        node_name: r.get(5)?,
+        kind: r.get(6)?,
+        pool: r.get(7)?,
+        spec: json(8)?,
+        status: r.get(9)?,
+        run: r.get(10)?,
+        attempt: r.get(11)?,
+        max_attempts: r.get(12)?,
+        worker: r.get(13)?,
+        lease_until: r.get(14)?,
+        due_at: r.get(15)?,
+        created_at: r.get(16)?,
+        started_at: r.get(17)?,
+        finished_at: r.get(18)?,
+        exit_code: r.get(19)?,
+        error: r.get(20)?,
+        output: json(21)?,
+        log_document_id: r.get(22)?,
+    })
+}
+
+pub fn load_job(tx: &Transaction, id: &str) -> Result<Job> {
+    tx.query_row(&format!("SELECT {JOB_COLS} FROM jobs WHERE id = ?1"), [id], job_from_row)
+        .optional()?
+        .ok_or_else(|| AppError::not_found("job", id))
+}
+
+/// Jobs matching a `WHERE` clause over one text parameter, oldest first.
+pub fn jobs_where(tx: &Transaction, clause: &str, param: &str) -> Result<Vec<Job>> {
+    let mut stmt = tx.prepare(&format!("SELECT {JOB_COLS} FROM jobs WHERE {clause} ORDER BY created_at, rowid"))?;
+    let rows = stmt.query_map([param], job_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// A worker that has not asked for work for this long counts as offline.
+pub const WORKER_ONLINE_SECONDS: f64 = 30.0;
+
+/// The pools served by each worker that is online.
+pub fn online_worker_pools(tx: &Transaction) -> Result<Vec<Vec<String>>> {
+    let mut stmt = tx.prepare("SELECT pools FROM workers WHERE last_seen_at >= ?1")?;
+    let rows =
+        stmt.query_map([after(-WORKER_ONLINE_SECONDS)], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.iter().map(|p| serde_json::from_str(p).unwrap_or_default()).collect())
+}
+
+/// A timestamp `seconds` from now, in the same format as `now()`.
+pub fn after(seconds: f64) -> String {
+    (chrono::Utc::now() + chrono::Duration::milliseconds((seconds * 1000.0) as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+// ---------------------------------------------------------------- decisions
+
+/// The model of the stored DMN file with that namespace. The one imported last wins.
+pub fn decision_model_in(tx: &Transaction, namespace: &str) -> Result<Option<Value>> {
+    let found: Option<String> = tx
+        .query_row(
+            "SELECT model FROM decisions WHERE json_extract(model, '$.namespace') = ?1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            [namespace],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match found {
+        Some(model) => Some(serde_json::from_str(&model)?),
+        None => None,
+    })
+}
+
+/// A stored model with the stored files it imports attached, and those they import: what
+/// `crate::dmn::evaluate` needs to follow the imports. It is put together when asked, so the
+/// files may be imported in any order and a newer version of one is the one used.
+pub fn linked_decision(tx: &Transaction, model: &Value) -> Value {
+    crate::dmn::link(model, &|namespace| decision_model_in(tx, namespace).ok().flatten())
+}
+
+/// The stored DMN model that holds the decision `reference` (its id, or else its name): the
+/// model's id and what was read from the file, with the files it imports (`linked_decision`).
+/// The one imported last wins.
+pub fn find_decision(tx: &Transaction, reference: &str) -> Result<Option<(String, Value)>> {
+    let found: Option<(String, String)> = tx
+        .query_row(
+            "SELECT d.id, d.model FROM decisions d, json_each(d.decisions) e
+             WHERE json_extract(e.value, '$.id') = ?1 OR json_extract(e.value, '$.name') = ?1
+             ORDER BY (json_extract(e.value, '$.id') = ?1) DESC, d.updated_at DESC LIMIT 1",
+            [reference],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match found {
+        Some((id, model)) => Some((id, linked_decision(tx, &serde_json::from_str(&model)?))),
+        None => None,
+    })
+}
+
+// ------------------------------------------------------------ subscriptions
+
+/// One thing an item waits to hear.
+#[derive(Debug, Clone, Serialize)]
+pub struct Subscription {
+    pub id: String,
+    pub item_id: String,
+    pub process_id: String,
+    /// The open state that is waiting.
+    pub visit_id: String,
+    /// The event that catches it: the state's own node, a boundary event on it, or an event after an event-based gate.
+    pub node_id: String,
+    pub node_name: String,
+    /// `message` or `signal`.
+    pub kind: String,
+    pub name: String,
+    /// Messages: the correlation key this state expects. Empty accepts any message of that name.
+    pub key: String,
+    /// `open`, `fired` or `cancelled`.
+    pub status: String,
+    pub created_at: String,
+    pub closed_at: Option<String>,
+}
+
+pub const SUBSCRIPTION_COLS: &str =
+    "id, item_id, process_id, visit_id, node_id, node_name, kind, name, key, status, created_at, closed_at";
+
+pub fn subscription_from_row(r: &Row) -> rusqlite::Result<Subscription> {
+    Ok(Subscription {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        process_id: r.get(2)?,
+        visit_id: r.get(3)?,
+        node_id: r.get(4)?,
+        node_name: r.get(5)?,
+        kind: r.get(6)?,
+        name: r.get(7)?,
+        key: r.get(8)?,
+        status: r.get(9)?,
+        created_at: r.get(10)?,
+        closed_at: r.get(11)?,
+    })
+}
+
+/// Subscriptions matching a `WHERE` clause over text parameters, oldest first.
+pub fn subscriptions_where(tx: &Transaction, clause: &str, values: &[&str]) -> Result<Vec<Subscription>> {
+    let mut stmt =
+        tx.prepare(&format!("SELECT {SUBSCRIPTION_COLS} FROM subscriptions WHERE {clause} ORDER BY created_at, rowid"))?;
+    let rows =
+        stmt.query_map(rusqlite::params_from_iter(values), subscription_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+// ------------------------------------------------------ notes and documents
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Note {
+    pub id: String,
+    /// `process`: guidance on the definition, shown for every item. `item`: about one item.
+    pub scope: String,
+    pub process_id: String,
+    pub item_id: Option<String>,
+    pub node_id: Option<String>,
+    pub visit_id: Option<String>,
+    pub body: String,
+    pub author: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub const NOTE_COLS: &str = "id, scope, process_id, item_id, node_id, visit_id, body, author, created_at, updated_at";
+
+pub fn note_from_row(r: &Row) -> rusqlite::Result<Note> {
+    Ok(Note {
+        id: r.get(0)?,
+        scope: r.get(1)?,
+        process_id: r.get(2)?,
+        item_id: r.get(3)?,
+        node_id: r.get(4)?,
+        visit_id: r.get(5)?,
+        body: r.get(6)?,
+        author: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Document {
+    pub id: String,
+    pub scope: String,
+    pub process_id: String,
+    pub item_id: Option<String>,
+    pub node_id: Option<String>,
+    pub visit_id: Option<String>,
+    pub name: String,
+    pub description: String,
+    /// `file` (content stored by Tracegate) or `link` (a URL).
+    pub kind: String,
+    pub url: Option<String>,
+    pub media_type: Option<String>,
+    pub size: Option<i64>,
+    pub sha256: Option<String>,
+    pub author: String,
+    pub created_at: String,
+}
+
+pub const DOCUMENT_COLS: &str = "id, scope, process_id, item_id, node_id, visit_id, name, description, kind, url, \
+     media_type, size, sha256, author, created_at";
+
+pub fn document_from_row(r: &Row) -> rusqlite::Result<Document> {
+    Ok(Document {
+        id: r.get(0)?,
+        scope: r.get(1)?,
+        process_id: r.get(2)?,
+        item_id: r.get(3)?,
+        node_id: r.get(4)?,
+        visit_id: r.get(5)?,
+        name: r.get(6)?,
+        description: r.get(7)?,
+        kind: r.get(8)?,
+        url: r.get(9)?,
+        media_type: r.get(10)?,
+        size: r.get(11)?,
+        sha256: r.get(12)?,
+        author: r.get(13)?,
+        created_at: r.get(14)?,
+    })
+}
+
+pub fn load_document(tx: &Transaction, id: &str) -> Result<Document> {
+    tx.query_row(&format!("SELECT {DOCUMENT_COLS} FROM documents WHERE id = ?1"), [id], document_from_row)
+        .optional()?
+        .ok_or_else(|| AppError::not_found("document", id))
+}
+
+/// Notes and documents per node: `(node_id, process_notes, process_documents, item_notes, item_documents)`.
+/// With `item_id` the item-level counts are for that item; without it they are zero.
+pub fn attachment_counts(
+    tx: &Transaction,
+    process_id: &str,
+    item_id: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, AttachmentCount>> {
+    let mut out: std::collections::BTreeMap<String, AttachmentCount> = Default::default();
+    for (table, is_note) in [("notes", true), ("documents", false)] {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT COALESCE(node_id, ''), scope, COUNT(*) FROM {table}
+             WHERE process_id = ?1 AND (scope = 'process' OR item_id = ?2) GROUP BY 1, 2"
+        ))?;
+        let rows = stmt.query_map(params![process_id, item_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (node, scope, n) = row?;
+            let c = out.entry(node).or_default();
+            match (is_note, scope.as_str()) {
+                (true, "process") => c.process_notes = n,
+                (true, _) => c.item_notes = n,
+                (false, "process") => c.process_documents = n,
+                (false, _) => c.item_documents = n,
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Keyed by node id; the empty key holds what is attached to the process or item as a whole.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AttachmentCount {
+    pub process_notes: i64,
+    pub process_documents: i64,
+    pub item_notes: i64,
+    pub item_documents: i64,
+}

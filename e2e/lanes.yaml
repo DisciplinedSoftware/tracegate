@@ -1,0 +1,20 @@
+# Used by rest.mjs: lanes, a data object, a data store, an annotation and a message flow.
+name: Build and test
+nodes:
+  - { id: lane_dev, kind: "bpmn:lane", name: Developer, position: { x: 40, y: 40 }, size: { width: 700, height: 200 } }
+  - { id: lane_qa, kind: "bpmn:lane", name: QA, position: { x: 40, y: 240 }, size: { width: 700, height: 200 } }
+  - { id: s, kind: "bpmn:startEvent", position: { x: 100, y: 122 } }
+  - { id: build, kind: "bpmn:task", name: Build, description: "Compile & package <all>.", position: { x: 200, y: 105 } }
+  - { id: test, kind: "bpmn:task", name: Test, position: { x: 400, y: 305 }, data: { task_type: service } }
+  - { id: e, kind: "bpmn:endEvent", position: { x: 620, y: 322 }, data: { event_type: terminate } }
+  - { id: spec, kind: "bpmn:dataObject", name: Spec, position: { x: 230, y: 50 } }
+  - { id: results, kind: "bpmn:dataStore", name: Results, position: { x: 560, y: 260 } }
+  - { id: remark, kind: "bpmn:textAnnotation", name: "Nightly only", position: { x: 420, y: 250 } }
+edges:
+  - { from: s, to: build }
+  - { from: build, to: test }
+  - { from: test, to: e }
+  - { from: spec, to: build, kind: "bpmn:association" }
+  - { from: remark, to: test, kind: "bpmn:association" }
+  - { from: test, to: results, kind: "bpmn:association" }
+  - { id: handover, from: build, to: test, kind: "bpmn:messageFlow", name: handover }

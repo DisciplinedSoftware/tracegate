@@ -1,0 +1,66 @@
+# A value stream map (VSM) with a BPMN gate in the middle: both notations in
+# one diagram. No positions are given, so Tracegate lays it out.
+name: Delivery value stream
+description: >-
+  Work from request to release, with planned cycle and wait times on each step
+  and a review gate that can send work back.
+nodes:
+  - id: requests
+    kind: vsm:supplier
+    name: Requests
+    description: Where the work comes from.
+  - id: backlog
+    kind: vsm:inventory
+    name: Backlog
+    description: Requests waiting to be picked up.
+    data: { quantity: 12, wait_time: 5d }
+  - id: develop
+    kind: vsm:process
+    name: Develop
+    description: Design and implement the change.
+    data: { cycle_time: 3d, operators: 2, uptime: "85%" }
+  - id: review_queue
+    kind: vsm:inventory
+    name: Awaiting review
+    data: { quantity: 4, wait_time: 2d }
+  - id: review
+    kind: vsm:process
+    name: Review
+    description: Peer review of the change.
+    trigger: manual
+    data: { cycle_time: 4h, operators: 1 }
+  - id: review_ok
+    kind: bpmn:exclusiveGateway
+    name: Review OK?
+    description: A BPMN gate inside the value stream.
+  - id: release_queue
+    kind: vsm:supermarket
+    name: Ready to release
+    data: { wait_time: 4d }
+  - id: release
+    kind: vsm:process
+    name: Release
+    data: { cycle_time: 1h, changeover_time: 30m }
+  - id: users
+    kind: vsm:customer
+    name: Users
+  - id: planning
+    kind: vsm:productionControl
+    name: Planning
+    description: Weekly prioritisation.
+  - id: automate_release
+    kind: vsm:kaizen
+    name: Automate release
+    description: "Improvement idea: cut the release wait with continuous delivery."
+edges:
+  - { from: requests, to: backlog, kind: "vsm:shipment" }
+  - { from: backlog, to: develop, kind: "vsm:pull" }
+  - { from: develop, to: review_queue, kind: "vsm:push" }
+  - { from: review_queue, to: review, kind: "vsm:pull" }
+  - { from: review, to: review_ok }
+  - { from: review_ok, to: release_queue, name: "yes" }
+  - { from: review_ok, to: develop, name: "no", description: Changes requested. }
+  - { from: release_queue, to: release, kind: "vsm:pull" }
+  - { from: release, to: users, kind: "vsm:shipment" }
+  - { from: planning, to: develop, kind: "vsm:electronicInfo", name: weekly plan }
+  - { from: automate_release, to: release_queue, kind: "bpmn:association" }

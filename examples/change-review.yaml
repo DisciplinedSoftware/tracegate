@@ -1,0 +1,213 @@
+# The rest of BPMN in one small executable process: a script run by a worker, a decision table,
+# an ad-hoc sub-process, a complex gate, a transaction with a cancel event, and event
+# sub-processes. The commands are harmless: they only print and write small files.
+#
+# Try it:  tracegate serve --seed --workers 1
+# Register an item whose name contains "solver" to take the deep lane; give it the variable
+# breaks = true to see the transaction cancelled and its work undone.
+name: Change review (example)
+description: >-
+  Executable example of event sub-processes, a transaction, an ad-hoc sub-process, a complex
+  gate, a script task and a business-rule task with a decision table.
+nodes:
+  - id: submitted
+    kind: bpmn:startEvent
+    name: Submitted
+  - id: measure
+    kind: bpmn:task
+    name: Measure change
+    description: >-
+      A script task. A worker runs the script with the interpreter of its language; the JSON
+      object it writes to $TG_OUTPUT becomes variables.
+    data:
+      task_type: script
+      script_format: sh
+      script: |
+        lines=$(( ${#TG_ITEM_NAME} * 40 ))
+        case "$TG_ITEM_NAME" in *solver*) solver=true ;; *) solver=false ;; esac
+        echo "measured $TG_ITEM_NAME: $lines lines, solver: $solver"
+        echo "{\"lines\": $lines, \"touches_solver\": $solver}" > "$TG_OUTPUT"
+  - id: route
+    kind: bpmn:task
+    name: Choose lane
+    description: A business-rule task. The engine evaluates the table; the first matching rule wins.
+    data:
+      task_type: businessRule
+      decision:
+        hit_policy: first
+        inputs: [touches_solver, lines]
+        outputs: [lane, approvals]
+        rules:
+          - { when: [true, ">= 400"], then: ["'deep'", 2] }
+          - { when: [true, "-"], then: ["'deep'", 1] }
+          - { when: ["-", "> 1000"], then: ["'deep'", 1] }
+          - { when: ["-", "-"], then: ["'light'", 0] }
+  - id: lane
+    kind: bpmn:exclusiveGateway
+    name: Deep review?
+  - id: investigate
+    kind: bpmn:subProcess
+    name: Investigate
+    description: >-
+      An ad-hoc sub-process. Its steps are started in any order, as often as needed. It is
+      complete once a step ends with investigated = true.
+    data: { ad_hoc: true, completion_condition: "investigated = true" }
+  - id: read_diff
+    kind: bpmn:task
+    name: Read the diff
+    parent: investigate
+  - id: run_cases
+    kind: bpmn:task
+    name: Run reference cases
+    parent: investigate
+    data: { task_type: service }
+    run:
+      command: |
+        echo "running the reference cases for $TG_ITEM_NAME"
+        echo "{\"cases\": 12}" > "$TG_OUTPUT"
+  - id: ask_author
+    kind: bpmn:task
+    name: Ask the author
+    parent: investigate
+  - id: ask
+    kind: bpmn:parallelGateway
+    name: Ask three
+  - id: review_a
+    kind: bpmn:task
+    name: Review (numerics)
+  - id: review_b
+    kind: bpmn:task
+    name: Review (performance)
+  - id: review_c
+    kind: bpmn:task
+    name: Review (interfaces)
+  - id: enough
+    kind: bpmn:complexGateway
+    name: Two of three
+    description: A complex gate. It fires when two reviews are in; the third is absorbed when it comes.
+    data: { activation_count: 2 }
+  - id: ready
+    kind: bpmn:exclusiveGateway
+    description: Both lanes meet here.
+  - id: apply
+    kind: bpmn:subProcess
+    name: Apply change
+    description: >-
+      A transaction. When verification fails, the cancel end event undoes the patch and the
+      item leaves by the cancel boundary event.
+    data: { transaction: true }
+  - id: patch
+    kind: bpmn:task
+    name: Patch
+    parent: apply
+    data: { task_type: service }
+    run: { command: 'echo "patch applied for $TG_ITEM_NAME"' }
+  - id: patch_undo
+    kind: bpmn:boundaryEvent
+    attached_to: patch
+    data: { event_type: compensation }
+  - id: revert
+    kind: bpmn:task
+    name: Revert patch
+    parent: apply
+    data: { task_type: service, for_compensation: true }
+    run: { command: 'echo "patch reverted for $TG_ITEM_NAME"' }
+  - id: verify
+    kind: bpmn:task
+    name: Verify
+    parent: apply
+    data: { task_type: service }
+    run:
+      command: 'echo "verifying"; test "$TG_VAR_BREAKS" != true'
+      allow_failure: true
+  - id: verified
+    kind: bpmn:exclusiveGateway
+    name: Verified?
+    parent: apply
+  - id: kept
+    kind: bpmn:endEvent
+    name: Kept
+    parent: apply
+  - id: undone
+    kind: bpmn:endEvent
+    name: Cancel
+    parent: apply
+    data: { event_type: cancel }
+  - id: cancelled
+    kind: bpmn:boundaryEvent
+    name: Cancelled
+    attached_to: apply
+    data: { event_type: cancel }
+  - id: tell
+    kind: bpmn:task
+    name: Tell the author
+    description: A manual action. The change was undone; someone explains why.
+  - id: merged
+    kind: bpmn:endEvent
+    name: Merged
+  - id: rejected
+    kind: bpmn:endEvent
+    name: Rejected
+  - id: on_withdrawn
+    kind: bpmn:subProcess
+    name: Withdrawn
+    description: >-
+      An event sub-process. While the item is under way, the message "withdrawn" with the
+      item's name as key stops everything else and runs this instead.
+    data: { triggered_by_event: true }
+  - id: w_start
+    kind: bpmn:startEvent
+    name: Withdrawn
+    parent: on_withdrawn
+    data: { event_type: message, message: withdrawn, correlation_key: "${item.name}" }
+  - id: w_note
+    kind: bpmn:task
+    name: Record withdrawal
+    parent: on_withdrawn
+    data: { task_type: script, set: { withdrawn: "true" } }
+  - id: w_end
+    kind: bpmn:endEvent
+    parent: on_withdrawn
+  - id: on_nudge
+    kind: bpmn:subProcess
+    name: Nudge
+    description: >-
+      An event sub-process that does not interrupt: every 5 seconds, twice, it records a nudge
+      beside whatever else is going on.
+    data: { triggered_by_event: true }
+  - id: n_start
+    kind: bpmn:startEvent
+    name: Every 5 s, twice
+    parent: on_nudge
+    data: { event_type: timer, cycle: R2/PT5S, interrupting: false }
+  - id: n_count
+    kind: bpmn:task
+    name: Record nudge
+    parent: on_nudge
+    data: { task_type: script, set: { nudged: "true" } }
+edges:
+  - { from: submitted, to: measure }
+  - { from: measure, to: route }
+  - { from: route, to: lane }
+  - { from: lane, to: investigate, name: deep, condition: "route.lane = 'deep'" }
+  - { from: lane, to: ready, name: light }
+  - { from: investigate, to: ask }
+  - { from: ask, to: review_a }
+  - { from: ask, to: review_b }
+  - { from: ask, to: review_c }
+  - { from: review_a, to: enough }
+  - { from: review_b, to: enough }
+  - { from: review_c, to: enough }
+  - { from: enough, to: ready }
+  - { from: ready, to: apply }
+  - { from: patch, to: verify }
+  - { from: verify, to: verified }
+  - { from: verified, to: kept, name: "yes", condition: verify.ok }
+  - { from: verified, to: undone, name: "no" }
+  - { from: patch_undo, to: revert, kind: bpmn:association }
+  - { from: apply, to: merged }
+  - { from: cancelled, to: tell }
+  - { from: tell, to: rejected }
+  - { from: w_start, to: w_note }
+  - { from: w_note, to: w_end }
+  - { from: n_start, to: n_count }

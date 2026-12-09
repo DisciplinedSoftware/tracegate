@@ -1,0 +1,264 @@
+//! Reporting: the status of every item, per-process statistics and the audit log.
+
+use std::collections::{BTreeMap, HashMap};
+
+use rusqlite::params;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Ctx, Op, op};
+use crate::db::{self, now, seconds_between};
+use crate::engine;
+use crate::error::Result;
+use crate::model::parse_duration_seconds;
+
+pub fn ops() -> Vec<Op> {
+    vec![
+        op(
+            "report_overview",
+            "GET",
+            "/reports/overview",
+            "Status report across all items (or one process): where each item is, since when, progress, rework loops taken, and counts per status.",
+            report_overview,
+        ),
+        op(
+            "report_process",
+            "GET",
+            "/reports/processes/{process_id}",
+            "Statistics for one process: per state the items currently there, entries, rework entries and average time spent; planned value-stream times; actual lead time.",
+            report_process,
+        ),
+        op(
+            "audit_list",
+            "GET",
+            "/audit",
+            "The audit log: every change made through the API, MCP or GUI, newest first.",
+            audit_list,
+        ),
+    ]
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OverviewInput {
+    /// Limit the report to one process.
+    process_id: Option<String>,
+}
+
+fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
+    let at = now();
+    let processes: HashMap<String, db::Process> =
+        db::list_processes(ctx.tx, Some("process"))?.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let mut rows = Vec::new();
+    let mut by_status: BTreeMap<String, i64> =
+        [("not_started", 0), ("in_progress", 0), ("completed", 0)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let mut total_rework = 0;
+    let mut needs_attention = 0;
+    for item in db::list_items(ctx.tx, input.process_id.as_deref(), None)? {
+        let Some(p) = processes.get(&item.process_id) else { continue };
+        let t = engine::tracking(ctx, &item, &p.graph)?;
+        *by_status.entry(item.status.clone()).or_default() += 1;
+        total_rework += t.rework_count;
+        if !t.problems.is_empty() {
+            needs_attention += 1;
+        }
+        let states = |visits: &[db::Visit]| -> Vec<Value> {
+            visits
+                .iter()
+                .map(|v| {
+                    let since = v.started_at.as_deref().unwrap_or(&v.entered_at);
+                    let action = t.actions.iter().find(|a| a.visit_id == v.id);
+                    json!({
+                        "visit_id": v.id, "node_id": v.node_id, "node_name": v.node_name, "status": v.status,
+                        "since": since, "seconds_in_state": seconds_between(since, &at),
+                        "performer": action.map(|a| a.performer.as_str()),
+                        "job_status": action.and_then(|a| a.job.as_ref()).map(|j| j.status.as_str()),
+                        // What an `event` state listens for, and the item a `process` state waits for.
+                        "listens_for": action.map(|a| a.listens.iter().map(|s| s.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
+                        "child": action.and_then(|a| a.child.as_ref()).map(|c| json!({ "item_id": c.item_id, "name": c.name })),
+                        "instance": action.and_then(|a| a.instance.clone()),
+                    })
+                })
+                .collect()
+        };
+        let counts = db::attachment_counts(ctx.tx, &p.id, Some(&item.id))?;
+        let lead = match (&item.started_at, &item.completed_at) {
+            (Some(s), Some(c)) => seconds_between(s, c),
+            (Some(s), None) => seconds_between(s, &at),
+            _ => None,
+        };
+        // An ad-hoc sub-process with nothing started inside is where the item is, waiting for a person.
+        let idle: Vec<db::Visit> = t
+            .inside
+            .iter()
+            .filter(|v| t.actions.iter().any(|a| a.visit_id == v.id && !a.steps.is_empty() && a.performer == "person"))
+            .cloned()
+            .collect();
+        let mut current = states(&t.current);
+        current.extend(states(&idle));
+        rows.push(json!({
+            "item_id": item.id,
+            "name": item.name,
+            "description": item.description,
+            "external_ref": item.external_ref,
+            "process_id": p.id,
+            "process_name": p.name,
+            "status": item.status,
+            "outcome": item.outcome,
+            "parent_item_id": item.parent_item_id,
+            "parent_name": item.parent_item_id.as_deref().and_then(|id| db::load_item(ctx.tx, id).ok()).map(|p| p.name),
+            "inside": t.inside.iter().map(|v| v.node_name.clone()).collect::<Vec<_>>(),
+            "current": current,
+            "pending": states(&t.pending),
+            "waiting": states(&t.waiting),
+            "progress": t.progress,
+            "rework_count": t.rework_count,
+            "problems": t.problems,
+            "created_at": item.created_at,
+            "started_at": item.started_at,
+            "completed_at": item.completed_at,
+            "last_activity_at": t.last_activity_at,
+            "elapsed_seconds": lead,
+            "notes": counts.values().map(|c| c.item_notes).sum::<i64>(),
+            "documents": counts.values().map(|c| c.item_documents).sum::<i64>(),
+        }));
+    }
+    Ok(json!({
+        "generated_at": at,
+        "summary": {
+            "items": rows.len(),
+            "by_status": by_status,
+            "processes": if input.process_id.is_some() { 1 } else { processes.len() },
+            "rework_loops": total_rework,
+            "needs_attention": needs_attention,
+        },
+        "items": rows,
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProcessInput {
+    process_id: String,
+}
+
+fn report_process(ctx: &Ctx, input: ProcessInput) -> Result<Value> {
+    let p = db::load_process(ctx.tx, &input.process_id)?;
+    let items = db::list_items(ctx.tx, Some(&p.id), None)?;
+    let names: HashMap<&str, &str> = items.iter().map(|i| (i.id.as_str(), i.name.as_str())).collect();
+
+    #[derive(Default)]
+    struct Stat {
+        here: Vec<Value>,
+        entries: i64,
+        per_item: HashMap<String, i64>,
+        closed: i64,
+        seconds: f64,
+    }
+    let mut stats: HashMap<String, Stat> = HashMap::new();
+    for item in &items {
+        for v in db::item_visits(ctx.tx, &item.id)? {
+            // The runs of a multi-instance or loop action are one entry of the action, not rework.
+            if v.is_instance() {
+                continue;
+            }
+            let s = stats.entry(v.node_id.clone()).or_default();
+            s.entries += 1;
+            *s.per_item.entry(item.id.clone()).or_default() += 1;
+            if v.status != "closed" && !v.holds_inner() {
+                s.here.push(json!({ "item_id": item.id, "item_name": names[item.id.as_str()], "status": v.status }));
+            }
+            if let Some(d) = v.duration_seconds {
+                s.closed += 1;
+                s.seconds += d;
+            }
+        }
+    }
+
+    let (mut value_added, mut waiting) = (0.0, 0.0);
+    let mut nodes = Vec::new();
+    for n in p.graph.flow_nodes() {
+        let planned_cycle = n.data.get("cycle_time").and_then(parse_duration_seconds);
+        let planned_wait = n.data.get("wait_time").and_then(parse_duration_seconds);
+        value_added += planned_cycle.unwrap_or(0.0);
+        waiting += planned_wait.unwrap_or(0.0);
+        let s = stats.remove(&n.id).unwrap_or_default();
+        let is_join = n.role() == crate::model::Role::GateParallel;
+        let rework: i64 = if is_join { 0 } else { s.per_item.values().map(|c| (c - 1).max(0)).sum() };
+        nodes.push(json!({
+            "node_id": n.id,
+            "name": n.label(),
+            "kind": n.kind,
+            "category": n.role().category(),
+            "items_here": s.here,
+            "entries": s.entries,
+            "rework_entries": rework,
+            "average_seconds": if s.closed > 0 { Some(s.seconds / s.closed as f64) } else { None },
+            "planned_cycle_seconds": planned_cycle,
+            "planned_wait_seconds": planned_wait,
+        }));
+    }
+
+    let at = now();
+    let completed: Vec<f64> =
+        items.iter().filter_map(|i| seconds_between(i.started_at.as_deref()?, i.completed_at.as_deref()?)).collect();
+    let count = |status: &str| items.iter().filter(|i| i.status == status).count();
+    let lead = value_added + waiting;
+    Ok(json!({
+        "generated_at": at,
+        "process": { "id": p.id, "name": p.name, "kind": p.kind, "version": p.version },
+        "items": {
+            "total": items.len(),
+            "not_started": count("not_started"),
+            "in_progress": count("in_progress"),
+            "completed": count("completed"),
+        },
+        "nodes": nodes,
+        // From the VSM data on the nodes (cycle_time = value added, wait_time = waiting).
+        "value_stream": {
+            "value_added_seconds": value_added,
+            "waiting_seconds": waiting,
+            "lead_time_seconds": lead,
+            "efficiency_percent": if lead > 0.0 { Some((value_added / lead * 1000.0).round() / 10.0) } else { None },
+        },
+        // Measured from the visit log.
+        "actual": {
+            "completed_items": completed.len(),
+            "average_lead_time_seconds": if completed.is_empty() { None } else { Some(completed.iter().sum::<f64>() / completed.len() as f64) },
+        },
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AuditInput {
+    process_id: Option<String>,
+    item_id: Option<String>,
+    /// Maximum number of entries, newest first. Default 100, at most 1000.
+    limit: Option<i64>,
+}
+
+fn audit_list(ctx: &Ctx, input: AuditInput) -> Result<Value> {
+    let limit = input.limit.unwrap_or(100).clamp(1, 1000);
+    let mut stmt = ctx.tx.prepare(
+        "SELECT id, at, op, source, actor, process_id, item_id, detail FROM audit_log
+         WHERE (?1 IS NULL OR process_id = ?1) AND (?2 IS NULL OR item_id = ?2) ORDER BY id DESC LIMIT ?3",
+    )?;
+    let entries = stmt
+        .query_map(params![input.process_id, input.item_id, limit], |r| {
+            let detail: String = r.get(7)?;
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "at": r.get::<_, String>(1)?,
+                "op": r.get::<_, String>(2)?,
+                "source": r.get::<_, String>(3)?,
+                "actor": r.get::<_, String>(4)?,
+                "process_id": r.get::<_, Option<String>>(5)?,
+                "item_id": r.get::<_, Option<String>>(6)?,
+                "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null),
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({ "entries": entries }))
+}
