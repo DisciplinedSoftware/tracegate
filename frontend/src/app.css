@@ -479,6 +479,9 @@ ol.visits li { display: flex; gap: 8px; }
 .label.frame-title { left: 13px; top: 9px; text-align: left; font-weight: 600; font-size: 12px; max-width: calc(100% - 26px); pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .label.frame-title .sub { font-weight: 400; pointer-events: auto; }
 .label.boundary-label { width: 96px; font-size: 10.5px; top: calc(100% + 2px); color: var(--muted); }
+/* A name with no room for all of it: one line each for the name and what stands under it, cut; pointing at it shows the rest. */
+.label.outside.cut, .label.outside.cut .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.label.outside.cut { pointer-events: auto; }
 .mode-edit .is-frame { cursor: grab; }
 .is-inert { opacity: 0.62; }
 .is-inert .shape { stroke-dasharray: 6 4; }

@@ -80,11 +80,50 @@ fn layer_scope(g: &Graph, scope: Option<&str>, sizes: &HashMap<String, Size>) ->
     for id in &flow {
         columns[layer[id]].push(id);
     }
+    // The parts of the process that no flow connects, each named after its first node: they are
+    // laid out one under the other, so that the flows of one do not run through another.
+    let mut part: HashMap<&str, usize> = flow.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let linked: Vec<(&str, &str)> = g
+        .edges
+        .iter()
+        .filter(|e| e.is_flow())
+        .map(|e| (anchor_of(g, &e.source), anchor_of(g, &e.target)))
+        .filter(|(s, t)| flow.contains(s) && flow.contains(t))
+        .collect();
+    loop {
+        let mut changed = false;
+        for (s, t) in &linked {
+            let least = part[s].min(part[t]);
+            changed |= part[s] != least || part[t] != least;
+            part.insert(s, least);
+            part.insert(t, least);
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A node that no flow leads to or from (the action that undoes another, say) has no flows
+    // to keep apart: it stays among the first part, where it finds a place beside the others.
+    let alone: Vec<&str> = flow.iter().copied().filter(|id| part.values().filter(|p| **p == part[id]).count() == 1).collect();
+    for id in alone {
+        part.insert(id, 0);
+    }
+    let mut parts: Vec<usize> = part.values().copied().collect();
+    parts.sort();
+    parts.dedup();
     let mut row: HashMap<&str, usize> = HashMap::new();
-    for column in columns.iter_mut() {
+    let within: Vec<(usize, &Vec<&str>)> =
+        parts.iter().flat_map(|this| columns.iter().map(move |column| (*this, column))).collect();
+    let (mut first_row, mut last_part) = (0, usize::MAX);
+    for (this, column) in within {
+        // A part starts under the last row of the parts before it.
+        if this != last_part {
+            (first_row, last_part) = (row.values().copied().max().map_or(0, |r| r + 1), this);
+        }
         // Order by the row of the predecessors, then by the order of the flows that lead here.
         let mut keyed: Vec<(f64, (bool, usize), usize, &str)> = column
             .iter()
+            .filter(|id| part[*id] == this)
             .enumerate()
             .map(|(i, id)| {
                 let preds: Vec<f64> =
@@ -97,7 +136,7 @@ fn layer_scope(g: &Graph, scope: Option<&str>, sizes: &HashMap<String, Size>) ->
         keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         // A node stays on the row of what leads to it (the upper one after a join), so a side path
         // keeps to its own row and the main path stays on one straight line.
-        let mut next = 0;
+        let mut next = first_row;
         for (key, _, _, id) in keyed.iter() {
             let wanted = if *key == f64::MAX { next } else { key.floor() as usize };
             let at = wanted.max(next);
@@ -165,7 +204,39 @@ fn scopes(g: &Graph) -> Vec<String> {
 
 /// Where a boundary event sits: on the bottom border of its action, from the right.
 fn on_border(host: Position, host_size: Size, nth: usize) -> Position {
-    Position { x: host.x + host_size.width - 50.0 - 44.0 * nth as f64, y: host.y + host_size.height - 18.0 }
+    Position { x: host.x + host_size.width - 50.0 - SEAT * nth as f64, y: host.y + host_size.height - 18.0 }
+}
+
+/// How far apart boundary events sit on a border at the least.
+const SEAT: f64 = 44.0;
+
+/// An action with more boundary events than its border holds is as wide as they need: an event
+/// that found no seat would hang in the air beside it.
+fn with_seats(g: &Graph, id: &str, size: Size) -> Size {
+    let events = g.nodes.iter().filter(|b| b.role() == Role::Boundary && b.attached_to.as_deref() == Some(id)).count();
+    let needed = 64.0 + SEAT * events.saturating_sub(1) as f64;
+    // The leftmost may hang over the corner a little, as the third does on an action of the usual width.
+    if events > 0 && needed > size.width + 22.0 { Size { width: needed, ..size } } else { size }
+}
+
+/// Where the boundary events of one action sit on its bottom border, from the right, as
+/// distances from its left edge. Each has a flow leaving downwards and its name beside that
+/// flow: on an action wide enough they sit as far apart as the names need, so that every name
+/// has room before the next flow.
+fn seats(host_width: f64, events: &[&Node]) -> Vec<f64> {
+    // What the name of each event but the rightmost wants between its flow and the next one.
+    let wanted: Vec<f64> =
+        events.iter().skip(1).map(|b| name_size(b, None).map(|(width, _)| width + 14.0).unwrap_or(SEAT).max(SEAT)).collect();
+    let (least, more): (f64, f64) = (SEAT * wanted.len() as f64, wanted.iter().map(|w| w - SEAT).sum());
+    // The leftmost stays on the border: what the action cannot give, every name gives up in part.
+    let share = if more > 0.0 { ((host_width - 64.0 - least) / more).clamp(0.0, 1.0) } else { 0.0 };
+    let mut at = host_width - 50.0;
+    let mut out = vec![at];
+    for w in wanted {
+        at -= (SEAT + (w - SEAT) * share).round();
+        out.push(at);
+    }
+    out
 }
 
 /// Positions for every flow node and artifact, and sizes for the sub-processes that hold inner steps.
@@ -173,7 +244,14 @@ fn layered(g: &Graph) -> (HashMap<String, Position>, HashMap<String, Size>) {
     // Inner steps first: a sub-process is as large as what it holds.
     let mut sizes: HashMap<String, Size> = HashMap::new();
     let mut inner: HashMap<String, HashMap<String, Position>> = HashMap::new();
-    for scope in scopes(g) {
+    let holders = scopes(g);
+    for n in g.nodes.iter().filter(|n| n.role() != Role::Boundary && !holders.contains(&n.id)) {
+        let wide = with_seats(g, &n.id, n.size());
+        if wide != n.size() {
+            sizes.insert(n.id.clone(), wide);
+        }
+    }
+    for scope in holders {
         let mut local = layer_scope(g, Some(&scope), &sizes);
         let size_of = |id: &str| {
             sizes.get(id).copied().unwrap_or_else(|| g.node(id).map(|n| n.size()).unwrap_or(Size { width: 130.0, height: 70.0 }))
@@ -210,7 +288,7 @@ fn layered(g: &Graph) -> (HashMap<String, Position>, HashMap<String, Size>) {
         for p in local.values_mut() {
             *p = Position { x: p.x - x0 + PAD, y: p.y - y0 + PAD_TOP };
         }
-        sizes.insert(scope.clone(), Size { width: x1 - x0 + 2.0 * PAD, height: y1 - y0 + PAD_TOP + PAD });
+        sizes.insert(scope.clone(), with_seats(g, &scope, Size { width: x1 - x0 + 2.0 * PAD, height: y1 - y0 + PAD_TOP + PAD }));
         inner.insert(scope, local);
     }
     let mut pos = layer_scope(g, None, &sizes);
@@ -233,13 +311,23 @@ fn layered(g: &Graph) -> (HashMap<String, Position>, HashMap<String, Size>) {
             pos.insert(id.clone(), Position { x: origin.x + p.x, y: origin.y + p.y });
         }
     }
-    let mut seats: HashMap<&str, usize> = HashMap::new();
-    for b in g.nodes.iter().filter(|n| n.role() == Role::Boundary) {
-        let Some(host) = b.attached_to.as_deref().and_then(|h| g.node(h)) else { continue };
-        let Some(at) = pos.get(&host.id).copied() else { continue };
-        let seat = seats.entry(host.id.as_str()).or_insert(0);
-        pos.insert(b.id.clone(), on_border(at, sizes.get(&host.id).copied().unwrap_or(host.size()), *seat));
-        *seat += 1;
+    for host in g.nodes.iter().filter(|n| n.role() != Role::Boundary) {
+        let mut events: Vec<&Node> =
+            g.nodes.iter().filter(|b| b.role() == Role::Boundary && b.attached_to.as_deref() == Some(host.id.as_str())).collect();
+        let Some(at) = pos.get(&host.id).copied().filter(|_| !events.is_empty()) else { continue };
+        let size = sizes.get(&host.id).copied().unwrap_or(host.size());
+        // Their flows leave downwards and turn to where they lead. The one that leads the least
+        // far to the right sits rightmost, and so on: so each turns before the next one's line
+        // and none crosses another. Those that lead elsewhere, or nowhere, sit to their left.
+        let leads_to = |b: &Node| {
+            let targets =
+                g.edges.iter().filter(|e| e.is_flow() && e.source == b.id).filter_map(|e| pos.get(anchor_of(g, &e.target)));
+            targets.map(|t| t.x).filter(|x| *x >= at.x + size.width).fold(f64::MAX, f64::min)
+        };
+        events.sort_by(|a, b| leads_to(a).partial_cmp(&leads_to(b)).unwrap());
+        for (b, x) in events.iter().zip(seats(size.width, &events)) {
+            pos.insert(b.id.clone(), Position { x: at.x + x, y: at.y + size.height - 18.0 });
+        }
     }
 
     // Artifacts sit below the flow, under the node they are attached to when there is one.
@@ -320,9 +408,13 @@ pub fn place_missing(g: &mut Graph) {
     if none_placed {
         let (pos, sizes) = layered(g);
         let mut lane_y = pos.values().map(|p| p.y).fold(0.0, f64::max) + 260.0;
+        let holders = scopes(g);
         for n in g.nodes.iter_mut() {
-            if let Some(size) = sizes.get(&n.id) {
-                n.size.get_or_insert(*size);
+            match sizes.get(&n.id) {
+                // A sub-process keeps the size it was given; an action is only ever made wider, for its boundary events.
+                Some(size) if holders.contains(&n.id) => drop(n.size.get_or_insert(*size)),
+                Some(size) => n.size = Some(*size),
+                None => {}
             }
         }
         for n in g.nodes.iter_mut().filter(|n| n.position.is_none()) {
@@ -562,7 +654,7 @@ fn walls(g: &Graph, e: &Edge, sides: &NameSides) -> Vec<Wall> {
     for n in obstacles(g, &e.source, &e.target) {
         let Some(p) = n.position else { continue };
         out.push(Wall { rect: rect(p, n.size()), kind: if hosts(g, e, n) { WallKind::Host } else { WallKind::Node } });
-        if let Some((_, name)) = name_on(g, n, sides.get(n.id.as_str()).copied().unwrap_or(name_sides(n)[0])) {
+        if let Some((_, name)) = name_on(g, n, sides.get(n.id.as_str()).copied().unwrap_or(Spot::on(name_sides(g, n)[0]))) {
             out.push(Wall::text(name));
         }
     }
@@ -570,19 +662,92 @@ fn walls(g: &Graph, e: &Edge, sides: &NameSides) -> Vec<Wall> {
     out
 }
 
-/// Where the badges of an event or a gate hang: such a node is too small to carry them on its
-/// corners, so they stand beside it, level with its upper and its lower edge, on both sides.
-/// A flow keeps out of these places where it has another way.
-fn wings(g: &Graph) -> Vec<Rect> {
-    const LONG: f64 = 46.0;
-    let mut out = Vec::new();
+/// The corners of a node its badges hang on.
+pub const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
+
+/// The rows of badges (node id, corner) that do not hang in their usual place, and where they
+/// hang instead: the number of the place among those `badge_places` gives.
+type Inward<'g> = BTreeMap<(&'g str, &'static str), usize>;
+
+/// How long a row of badges is taken to be, and how high.
+const WING: (f64, f64) = (46.0, 17.0);
+
+/// Where the badges of one corner of an event or a gate can hang, the usual place first: the
+/// box a row of them fills, and where the row starts, relative to the node's upper left corner.
+/// Such a node is too small to carry them on its corners, so they stand beside it, level with
+/// its upper or its lower edge. Where a flow has no way but through that place they hang
+/// somewhere else around the node, the nearest places first: over or under it from that corner
+/// inwards, beside it a row further out, and last on its other side. Empty for a node large
+/// enough to carry its badges.
+fn badge_places(n: &Node, corner: &str) -> Vec<(Rect, Place)> {
+    let small = matches!(n.role(), Role::Start | Role::End | Role::Event) || n.role().is_gate();
+    let Some(p) = n.position.filter(|_| small) else { return Vec::new() };
+    let (w, h) = (n.size().width, n.size().height);
+    let (top, right) = (corner.starts_with("top"), corner.ends_with("right"));
+    // Beside the node, on its right or its left, a row whose upper edge is at this height.
+    let beside = |right: bool, y: f64| {
+        if right {
+            ((p.x + w, y, p.x + w - 13.0 + WING.0, y + WING.1), Place::at(w - 13.0, y - p.y, "top-left"))
+        } else {
+            ((p.x + 13.0 - WING.0, y, p.x, y + WING.1), Place::at(13.0, y - p.y, "top-right"))
+        }
+    };
+    // Over or under the node, from this corner inwards, in the first row or the second.
+    let row = |over: bool, nth: f64| {
+        let out = 4.0 + nth * (WING.1 + 2.0);
+        let y = if over { p.y - out - WING.1 } else { p.y + h + out };
+        if right {
+            ((p.x + w - WING.0, y, p.x + w, y + WING.1), Place::at(w, y - p.y, "top-right"))
+        } else {
+            ((p.x, y, p.x + WING.0, y + WING.1), Place::at(0.0, y - p.y, "top-left"))
+        }
+    };
+    let (upper, lower) = (p.y - 7.0 - WING.1 - 2.0, p.y + h + 5.0 + 2.0);
+    let (level, further, opposite) = if top { (p.y - 7.0, upper, lower) } else { (p.y + h - 12.0, lower, upper) };
+    vec![
+        beside(right, level),
+        row(top, 0.0),
+        row(top, 1.0),
+        beside(right, further),
+        row(!top, 0.0),
+        row(!top, 1.0),
+        beside(right, opposite),
+        beside(!right, further),
+        beside(!right, opposite),
+    ]
+}
+
+/// Where the badges of one corner hang, given which rows were moved.
+fn wing(n: &Node, corner: &'static str, inward: &Inward) -> Option<Rect> {
+    let nth = inward.get(&(n.id.as_str(), corner)).copied().unwrap_or(0);
+    badge_places(n, corner).get(nth).map(|(r, _)| *r)
+}
+
+/// Where the badges of every event and gate hang. A flow keeps out of these places where it has another way.
+fn wings(g: &Graph, inward: &Inward) -> Vec<Rect> {
+    g.nodes.iter().flat_map(|n| CORNERS.iter().filter_map(move |corner| wing(n, corner, inward))).collect()
+}
+
+/// Which rows of badges hang elsewhere than usual: those that did already, and those a flow
+/// now runs through, moved on to the next place that is free of lines, of other nodes and of
+/// the node's other rows. A row only ever moves on, so that lines and badges settle.
+fn hang_inward<'g>(g: &'g Graph, lines: &[(usize, Vec<(f64, f64)>)], inward: &Inward<'g>) -> Inward<'g> {
+    let flows: Vec<&Vec<(f64, f64)>> = lines.iter().filter(|(i, _)| g.edges[*i].is_flow()).map(|(_, l)| l).collect();
+    let crossed = |r: Rect| flows.iter().any(|l| through(l, r));
+    let mut out = inward.clone();
     for n in &g.nodes {
-        let small = matches!(n.role(), Role::Start | Role::End | Role::Event) || n.role().is_gate();
-        let Some(p) = n.position.filter(|_| small) else { continue };
-        let s = n.size();
-        for (top, bottom) in [(p.y - 7.0, p.y + 10.0), (p.y + s.height - 12.0, p.y + s.height + 5.0)] {
-            out.push((p.x + s.width, top, p.x + s.width - 13.0 + LONG, bottom));
-            out.push((p.x + 13.0 - LONG, top, p.x, bottom));
+        for corner in CORNERS {
+            let places = badge_places(n, corner);
+            let now = out.get(&(n.id.as_str(), corner)).copied().unwrap_or(0);
+            if places.get(now).is_none_or(|(r, _)| !crossed(*r)) {
+                continue;
+            }
+            let others = node_boxes(g, &[n.id.as_str()], Some(&n.id));
+            let rows: Vec<Rect> = CORNERS.iter().filter(|c| **c != corner).filter_map(|c| wing(n, c, &out)).collect();
+            let free = |r: Rect| !crossed(r) && !others.iter().chain(&rows).any(|b| overlap(*b, r));
+            if let Some(next) = (now + 1..places.len()).find(|nth| free(places[*nth].0)) {
+                out.insert((n.id.as_str(), corner), next);
+            }
         }
     }
     out
@@ -636,6 +801,17 @@ const OTHER_SIDES: &[(&str, &str)] = &[
     ("top", "top"),
 ];
 
+/// The side by which a flow leaves a boundary event: the one that points away from the action
+/// the event sits on, so that the flow does not run along that action's border and leaves the
+/// room beside it to the event's name. None for any other flow: it may leave by any side.
+fn outward(g: &Graph, e: &Edge) -> Option<&'static str> {
+    let event = g.node(&e.source).filter(|n| n.role() == Role::Boundary && n.position.is_some())?;
+    let host = event.attached_to.as_deref().and_then(|h| g.node(h))?;
+    let (c, p, s) = (event.center(), host.position?, host.size());
+    let borders = [("bottom", p.y + s.height - c.y), ("top", c.y - p.y), ("right", p.x + s.width - c.x), ("left", c.x - p.x)];
+    borders.into_iter().min_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).map(|(side, _)| side)
+}
+
 /// Room between a line that runs around a node and that node.
 const CLEAR: f64 = 30.0;
 
@@ -678,14 +854,18 @@ fn clear_sides(g: &Graph, e: &Edge, usual: (&'static str, &'static str)) -> ((&'
         }
         best.0 == 0
     };
+    let leaves = outward(g, e);
     // First another pair of sides, then a line that runs around what lies in between.
-    for other in OTHER_SIDES.iter().filter(|o| **o != usual) {
+    for other in OTHER_SIDES.iter().filter(|o| **o != usual && leaves.is_none_or(|side| side == o.0)) {
         let (a, b) = (side_point(s.0, s.1, other.0), side_point(t.0, t.1, other.1));
         if faces(a, b, *other) && consider(*other, None) {
             return (best.1, best.2);
         }
     }
     for (sides, below) in [(("bottom", "bottom"), true), (("top", "top"), false)] {
+        if leaves.is_some_and(|side| side != sides.0) {
+            continue;
+        }
         for detour in detours(s, t, below, &walls) {
             if consider(sides, Some(detour)) {
                 return (best.1, best.2);
@@ -987,7 +1167,7 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
     let sides = sides_of(e);
     let flow = e.is_flow();
     let walls = if flow { walls(g, e, names) } else { Vec::new() };
-    let wings = if flow { wings(g) } else { Vec::new() };
+    let wings = if flow { wings(g, &names.inward) } else { Vec::new() };
     let laid: Vec<Laid> = drawn
         .iter()
         .filter(|_| flow)
@@ -1078,14 +1258,14 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
 
 /// The line of every edge. Each flow alone first; then, the shortest first, every flow that
 /// would run along another or cross one is led past those that are already drawn.
-fn all_lines(g: &Graph, names: &NameSides) -> Vec<(usize, Vec<(f64, f64)>)> {
+fn all_lines(g: &Graph, names: &NameSides, again: usize) -> Vec<(usize, Vec<(f64, f64)>)> {
     let mut lines: Vec<(usize, Vec<(f64, f64)>)> =
         g.edges.iter().enumerate().filter_map(|(i, e)| line_for(g, e, names, &[]).map(|l| (i, l))).collect();
     let length = |line: &[(f64, f64)]| line.windows(2).map(|w| (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs()).sum::<f64>();
     let mut order: Vec<usize> = (0..lines.len()).filter(|n| g.edges[lines[*n].0].is_flow()).collect();
     order.sort_by(|p, q| length(&lines[*p].1).partial_cmp(&length(&lines[*q].1)).unwrap().then(p.cmp(q)));
     let mut drawn: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
-    for n in order {
+    for n in order.iter().copied() {
         let (i, line) = &lines[n];
         let clash = drawn.iter().any(|(_, other)| {
             let (shared, crossing) = conflicts(line, other);
@@ -1096,8 +1276,88 @@ fn all_lines(g: &Graph, names: &NameSides) -> Vec<(usize, Vec<(f64, f64)>)> {
         }
         drawn.push(lines[n].clone());
     }
+    // A flow drawn early knew nothing of those drawn after it. Each that still crosses another
+    // is led once more, past all the others as they are now, and keeps the new line when that
+    // crosses fewer.
+    let trouble = |line: &[(f64, f64)], others: &[(usize, Vec<(f64, f64)>)]| {
+        others.iter().fold((0, 0), |(shared, crossing), (_, other)| {
+            let (s, c) = conflicts(line, other);
+            (shared + s.len(), crossing + c.len())
+        })
+    };
+    let add = |a: (usize, usize), b: (usize, usize)| (a.0 + b.0, a.1 + b.1);
+    // What a line runs through that it should keep out of. A line that was led past everything
+    // may be the one that runs through the least, where there was no clear way: it is not better
+    // for crossing fewer flows.
+    let edge_of: Vec<usize> = lines.iter().map(|(i, _)| *i).collect();
+    let through = |n: usize, line: &[(f64, f64)]| {
+        let e = &g.edges[edge_of[n]];
+        let Some((s, t)) = ends(g, e) else { return 0 };
+        walls(g, e, names).iter().filter(|w| w.hit(line)).count()
+            + wings(g, &names.inward).iter().filter(|r| through(line, **r)).count()
+            + [s, t].iter().filter(|(p, size)| passes_through(line, *p, *size)).count()
+    };
+    for _ in 0..again {
+        let mut better = false;
+        for n in order.iter().copied() {
+            let others: Vec<(usize, Vec<(f64, f64)>)> = order.iter().filter(|m| **m != n).map(|m| lines[*m].clone()).collect();
+            let now = trouble(&lines[n].1, &others);
+            if now.1 == 0 {
+                continue;
+            }
+            let found = line_for(g, &g.edges[lines[n].0], names, &others)
+                .filter(|line| trouble(line, &others) < now && through(n, line) <= through(n, &lines[n].1));
+            if let Some(line) = found {
+                lines[n].1 = line;
+                better = true;
+                continue;
+            }
+            // Two flows out of one node, or into one, that cross may only have to change places,
+            // which neither can do while the other stays where it is: one is led as if the other
+            // were not there, then the other past it.
+            let meets = |m: usize| {
+                let (a, b) = (&g.edges[lines[n].0], &g.edges[lines[m].0]);
+                anchor_of(g, &a.source) == anchor_of(g, &b.source) || a.target == b.target
+            };
+            let crossed: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|m| *m != n && meets(*m) && !conflicts(&lines[n].1, &lines[*m].1).1.is_empty())
+                .collect();
+            'pairs: for m in crossed {
+                let rest: Vec<(usize, Vec<(f64, f64)>)> =
+                    order.iter().filter(|k| **k != n && **k != m).map(|k| lines[*k].clone()).collect();
+                let both = |first: &(usize, Vec<(f64, f64)>), second: &[(f64, f64)]| {
+                    let mut with = rest.clone();
+                    with.push(first.clone());
+                    add(trouble(&first.1, &rest), trouble(second, &with))
+                };
+                let before = both(&lines[n], &lines[m].1);
+                for (first, second) in [(m, n), (n, m)] {
+                    let Some(a) = line_for(g, &g.edges[lines[first].0], names, &rest) else { continue };
+                    let mut with = rest.clone();
+                    with.push((lines[first].0, a));
+                    let Some(b) = line_for(g, &g.edges[lines[second].0], names, &with) else { continue };
+                    let a = with.pop().unwrap();
+                    let clear = through(first, &a.1) <= through(first, &lines[first].1)
+                        && through(second, &b) <= through(second, &lines[second].1);
+                    if clear && both(&a, &b) < before {
+                        (lines[first].1, lines[second].1) = (a.1, b);
+                        better = true;
+                        break 'pairs;
+                    }
+                }
+            }
+        }
+        if !better {
+            break;
+        }
+    }
     lines
 }
+
+/// How many times the flows that cross others are led again past all the others.
+const AGAIN: usize = 1;
 
 // ------------------------------------------------------------------ names
 //
@@ -1130,7 +1390,7 @@ pub struct Place {
     /// The label of an edge: which of its texts this is (`name`, `condition`, or `both`, one over the other).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show: Option<&'static str>,
-    /// The label of an edge: the room it has, in pixels; longer text is cut.
+    /// The room the text has, in pixels, when there is none for all of it: longer text is cut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<f64>,
 }
@@ -1159,12 +1419,47 @@ impl Place {
     }
 }
 
-/// The side of its shape the name of each node is written on, by node id; the usual one when absent.
-type NameSides<'g> = HashMap<&'g str, &'static str>;
+/// Where the name of a node is written: the side of its shape, and the room it is cut to when
+/// there is none for all of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    side: &'static str,
+    room: Option<f64>,
+}
+
+impl Spot {
+    fn on(side: &'static str) -> Spot {
+        Spot { side, room: None }
+    }
+}
+
+/// What the drawing picks beside the lines: where the name of each node is written, by node id
+/// (on the usual side when absent), and which badges hang over or under their node.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct NameSides<'g> {
+    spots: HashMap<&'g str, Spot>,
+    inward: Inward<'g>,
+}
+
+impl<'g> NameSides<'g> {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn get(&self, id: &str) -> Option<&Spot> {
+        self.spots.get(id)
+    }
+    fn insert(&mut self, id: &'g str, spot: Spot) {
+        self.spots.insert(id, spot);
+    }
+}
 
 /// The sides the name of a node can be written on, the usual one first.
-fn name_sides(n: &Node) -> &'static [&'static str] {
+fn name_sides(g: &Graph, n: &Node) -> &'static [&'static str] {
+    // A boundary event among others on one action has a neighbour's flow on either side: its
+    // name goes beside its own flow first, where the automatic layout left room for it.
+    let crowded = |n: &Node| g.nodes.iter().any(|b| b.role() == Role::Boundary && b.attached_to == n.attached_to && b.id != n.id);
     match n.role() {
+        Role::Boundary if crowded(n) => &["bottom-right", "bottom-left", "bottom", "right", "left"],
         Role::Boundary => &["bottom", "bottom-right", "bottom-left", "right", "left"],
         r if r.is_gate() => &["top", "bottom", "top-right", "top-left", "bottom-right", "bottom-left", "right", "left"],
         _ => &["bottom", "top", "bottom-right", "bottom-left", "top-right", "top-left", "right", "left"],
@@ -1212,8 +1507,9 @@ fn note_length(n: &Node) -> usize {
 }
 
 /// Width and height of the name of an event or a gate as the diagram writes it beside the shape.
-/// None for a node that carries its name inside, or has nothing to say.
-fn name_size(n: &Node) -> Option<(f64, f64)> {
+/// None for a node that carries its name inside, or has nothing to say. Cut to a room, the name
+/// and what stands under it take one line each, as much of it as fits.
+fn name_size(n: &Node, cut: Option<f64>) -> Option<(f64, f64)> {
     let event = matches!(n.role(), Role::Start | Role::End | Role::Event | Role::Boundary);
     if !event && !n.role().is_gate() && !named_beside(n) {
         return None;
@@ -1227,6 +1523,10 @@ fn name_size(n: &Node) -> Option<(f64, f64)> {
     if name == 0.0 && note == 0.0 {
         return None;
     }
+    if let Some(cut) = cut {
+        let height = if name > 0.0 { line } else { 0.0 } + if note > 0.0 { NOTE_LINE } else { 0.0 };
+        return Some((cut.min(name.max(note) + 2.0), height));
+    }
     let (lines, note_lines) = ((name / room).ceil(), (note / room).ceil());
     let width = if lines > 1.0 || note_lines > 1.0 { room } else { name.max(note) + 2.0 };
     Some((width, lines * line + note_lines * NOTE_LINE))
@@ -1234,8 +1534,9 @@ fn name_size(n: &Node) -> Option<(f64, f64)> {
 
 /// Where the name of a node is written when it sits on `side` of its shape: relative to the
 /// upper left corner of the node, and the box it takes on the diagram.
-fn name_on(g: &Graph, n: &Node, side: &str) -> Option<(Place, Rect)> {
-    let size = name_size(n)?;
+fn name_on(g: &Graph, n: &Node, spot: Spot) -> Option<(Place, Rect)> {
+    let size = name_size(n, spot.room)?;
+    let side = spot.side;
     let (p, s) = (n.position?, n.size());
     let (w, h) = (s.width, s.height);
     let boundary = n.role() == Role::Boundary;
@@ -1249,20 +1550,49 @@ fn name_on(g: &Graph, n: &Node, side: &str) -> Option<(Place, Rect)> {
         "bottom-left" => Place::at(w / 2.0 - 8.0, h + 1.0, "top-right"),
         "top-right" => Place::at(w / 2.0 + 8.0, -1.0, "bottom-left"),
         "top-left" => Place::at(w / 2.0 - 8.0, -1.0, "bottom-right"),
-        _ if boundary => {
-            // Boundary events on one action sit close together: their names step down so that they stay readable.
-            let before = g
+        "steps" => {
+            // Boundary events on one action sit close together: their names step down so that
+            // they stay readable, each under the names of the events to its left.
+            let before: f64 = g
                 .nodes
                 .iter()
                 .filter(|b| b.role() == Role::Boundary && b.attached_to == n.attached_to && b.id != n.id)
                 .filter(|b| b.position.is_some_and(|q| q.x < p.x))
-                .count();
-            Place::at(w / 2.0, h + 2.0 + 25.0 * before as f64, "top")
+                .filter_map(|b| name_size(b, None))
+                .map(|(_, height)| height + 2.0)
+                .sum();
+            Place::at(w / 2.0, h + 2.0 + before, "top")
         }
+        _ if boundary => Place::at(w / 2.0, h + 2.0, "top"),
         _ => Place::at(w / 2.0, h + 5.0, "top"),
     };
+    let place = Place { room: spot.room.map(f64::floor), ..place };
     let on_diagram = Place { x: p.x + place.x, y: p.y + place.y, ..place.clone() };
     Some((place, on_diagram.rect(size)))
+}
+
+/// The least of a name that is worth writing, in pixels.
+const LEAST_NAME: f64 = 30.0;
+
+/// Boundary events crowd on the border of one action, each with a flow leaving downwards: where
+/// the name of one has no room on any side, it is cut to the room there is beside its own flow
+/// (the diagram shows the rest when it is pointed at). The wider of the two sides.
+fn cut_name(n: &Node, fits: &dyn Fn(Spot) -> bool) -> Option<Spot> {
+    if n.role() != Role::Boundary {
+        return None;
+    }
+    let (full, _) = name_size(n, None)?;
+    let cut = |side: &'static str| {
+        (1..)
+            .map(|k| (full - 4.0 * k as f64).floor())
+            .take_while(|room| *room >= LEAST_NAME)
+            .map(|room| Spot { side, room: Some(room) })
+            .find(|spot| fits(*spot))
+    };
+    match (cut("bottom-right"), cut("bottom-left")) {
+        (Some(right), Some(left)) => Some(if left.room > right.room { left } else { right }),
+        (right, left) => right.or(left),
+    }
 }
 
 /// Title of a sub-process drawn as a frame: 12px semi-bold in its upper left corner, on one line,
@@ -1402,6 +1732,16 @@ pub struct Drawing {
     /// Where the name of each event and gate is written, by node id, relative to the upper left
     /// corner of the node: on another side of the shape when a line runs through the usual one.
     pub names: BTreeMap<String, Place>,
+    /// By node id and corner (`top-left`, `top-right`, `bottom-left`, `bottom-right`), where the
+    /// badges of an event or a gate hang when not in their usual place beside it, because a
+    /// flow has no way but through that place: somewhere else around the node, relative to its
+    /// upper left corner. A row of badges starts at that point and grows away from its anchor.
+    pub badges: BTreeMap<String, BTreeMap<&'static str, Place>>,
+    /// By edge id, the points where the line of a flow hops over another flow it crosses, so
+    /// that a crossing is not taken for two flows that meet: the diagram draws a small arch
+    /// there. Of two flows that cross, the one that runs level at that point hops. The points
+    /// lie on the line (`lines`); the line itself is the same with or without them.
+    pub hops: BTreeMap<String, Vec<[f64; 2]>>,
     /// The boxes the texts are taken to fill (left, top, right, bottom), for whoever checks the picture.
     #[serde(skip)]
     pub boxes: Vec<(String, Rect)>,
@@ -1413,6 +1753,11 @@ pub struct Drawing {
     pub label_boxes: BTreeMap<String, Rect>,
 }
 
+/// The places over and under their nodes that badges were moved to.
+fn badges_inward(g: &Graph, inward: &Inward) -> Vec<Rect> {
+    inward.keys().filter_map(|(id, corner)| g.node(id).and_then(|n| wing(n, corner, inward))).collect()
+}
+
 /// Works out the picture of a graph: a clear line for every flow, and texts that sit on no line.
 /// Nothing is moved and nothing is stored.
 pub fn drawing(g: &Graph) -> Drawing {
@@ -1420,32 +1765,44 @@ pub fn drawing(g: &Graph) -> Drawing {
     let titles: Vec<Rect> = title_boxes(g).into_iter().map(|(_, r)| r).collect();
     // The lines keep out of the names and the names out of the lines: until neither moves.
     let mut names = NameSides::new();
-    let mut lines = all_lines(g, &names);
+    let mut lines = all_lines(g, &names, AGAIN);
     for _ in 0..4 {
         let usual_labels: Vec<Rect> = lines.iter().flat_map(|(i, l)| usual_label(g, &g.edges[*i], l)).map(|(_, r)| r).collect();
-        let mut taken: Vec<Rect> = Vec::new();
-        let mut picked = NameSides::new();
-        for n in g.nodes.iter().filter(|n| n.position.is_some() && name_size(n).is_some()) {
+        let mut picked = NameSides { inward: hang_inward(g, &lines, &names.inward), ..NameSides::new() };
+        // A name is not written where badges were moved to.
+        let mut taken: Vec<Rect> = badges_inward(g, &picked.inward);
+        for n in g.nodes.iter().filter(|n| n.position.is_some() && name_size(n, None).is_some()) {
             let boxes = node_boxes(g, &[n.id.as_str()], Some(&n.id));
             let free = |r: Rect| {
                 !lines.iter().any(|(_, l)| through(l, r))
                     && !boxes.iter().chain(&taken).chain(&usual_labels).chain(&titles).any(|b| overlap(*b, r))
             };
-            let sides = name_sides(n);
-            let side = sides.iter().copied().find(|s| name_on(g, n, s).is_some_and(|(_, r)| free(r))).unwrap_or(sides[0]);
-            taken.extend(name_on(g, n, side).map(|(_, r)| r));
-            picked.insert(n.id.as_str(), side);
+            let sides = name_sides(g, n);
+            let fits = |spot: Spot| name_on(g, n, spot).is_some_and(|(_, r)| free(r));
+            // A boundary event among others, with no room on any side: its name is cut to the
+            // room there is beside its flow; with none at all, it steps down under the names
+            // of the events to its left.
+            let steps = Some(Spot::on("steps")).filter(|_| n.role() == Role::Boundary);
+            let spot = sides
+                .iter()
+                .map(|s| Spot::on(s))
+                .find(|s| fits(*s))
+                .or_else(|| cut_name(n, &fits))
+                .or(steps)
+                .unwrap_or(Spot::on(sides[0]));
+            taken.extend(name_on(g, n, spot).map(|(_, r)| r));
+            picked.insert(n.id.as_str(), spot);
         }
         let settled = picked == names;
         names = picked;
         if settled {
             break;
         }
-        lines = all_lines(g, &names);
+        lines = all_lines(g, &names, AGAIN);
     }
     let mut name_boxes: Vec<Rect> = Vec::new();
     for n in &g.nodes {
-        if let Some((place, r)) = names.get(n.id.as_str()).and_then(|side| name_on(g, n, side)) {
+        if let Some((place, r)) = names.get(n.id.as_str()).and_then(|spot| name_on(g, n, *spot)) {
             out.names.insert(n.id.clone(), place);
             out.boxes.push((format!("the name of '{}'", n.id), r));
             out.name_boxes.insert(n.id.clone(), r);
@@ -1455,7 +1812,22 @@ pub fn drawing(g: &Graph) -> Drawing {
     for (id, r) in title_boxes(g) {
         out.boxes.push((format!("the title of '{id}'"), r));
     }
-    let mut taken: Vec<Rect> = Vec::new();
+    let flows: Vec<&(usize, Vec<(f64, f64)>)> = lines.iter().filter(|(i, _)| g.edges[*i].is_flow()).collect();
+    for (n, (i, a)) in flows.iter().enumerate() {
+        for (j, b) in flows.iter().skip(n + 1) {
+            for p in conflicts(a, b).1 {
+                let runs_level = |line: &[(f64, f64)]| stretches(line).iter().any(|s| level(s) && on_stretch(p, s));
+                let over = if runs_level(a) { *i } else { *j };
+                out.hops.entry(g.edges[over].id.clone()).or_default().push([p.0.round(), p.1.round()]);
+            }
+        }
+    }
+    for ((id, corner), nth) in &names.inward {
+        let Some((r, place)) = g.node(id).and_then(|n| badge_places(n, corner).get(*nth).cloned()) else { continue };
+        out.badges.entry(id.to_string()).or_default().insert(corner, place);
+        out.boxes.push((format!("the badges of '{id}'"), r));
+    }
+    let mut taken: Vec<Rect> = badges_inward(g, &names.inward);
     for (i, line) in &lines {
         let e = &g.edges[*i];
         out.lines.insert(e.id.clone(), line.iter().map(|p| [p.0.round(), p.1.round()]).collect());
@@ -1730,6 +2102,8 @@ pub fn assign_handles(g: &mut Graph, force: bool) {
         } else {
             ("bottom", "bottom")
         };
+        // What leaves a boundary event leaves it away from its action.
+        let usual = outward(g, e).map_or(usual, |side| (side, usual.1));
         // Only a flow whose two sides are both free to choose is led around what is in its way;
         // an association to a note may cross what it likes.
         let free = force || (e.source_handle.is_none() && e.target_handle.is_none());
@@ -1761,7 +2135,7 @@ pub fn assign_handles(g: &mut Graph, force: bool) {
             None => {}
         }
     }
-    untangle(g, &free);
+    untangle(g, &free, AGAIN);
 }
 
 /// What is wrong with one line among the others: how many times it runs through something or
@@ -1812,19 +2186,20 @@ const UNTANGLED: usize = 16;
 /// Where the lines of the flows whose sides were just picked get in each other's way, or cannot
 /// be led clear of a node, tries their other sides and keeps what leaves less wrong: first
 /// fewer lines through something or along each other, then fewer crossings.
-fn untangle(g: &mut Graph, free: &[usize]) {
+fn untangle(g: &mut Graph, free: &[usize], again: usize) {
     if free.is_empty() {
         return;
     }
     let names = NameSides::new();
     let flows = |g: &Graph| -> Vec<(usize, Vec<(f64, f64)>)> {
-        all_lines(g, &names).into_iter().filter(|(i, _)| g.edges[*i].is_flow()).collect()
+        all_lines(g, &names, again).into_iter().filter(|(i, _)| g.edges[*i].is_flow()).collect()
     };
     let mut lines = flows(g);
     let (mut now, part) = trouble(g, &names, &lines);
+    let mut changed: Vec<(usize, Edge)> = Vec::new();
     for i in free.iter().copied().filter(|i| part.contains(i)).take(UNTANGLED) {
         if now == (0, 0) {
-            return;
+            break;
         }
         if g.edges[i].source == g.edges[i].target {
             continue;
@@ -1835,8 +2210,10 @@ fn untangle(g: &mut Graph, free: &[usize]) {
         let kept = g.edges[i].clone();
         // Each other pair of sides, with the line led past the others as they are drawn now.
         let mut best = (trouble_of(g, &names, i, &line, &others), None);
+        let leaves = outward(g, &kept);
         for sides in [("right", "left")].iter().chain(OTHER_SIDES) {
             if (Some(sides.0), Some(sides.1)) == (kept.source_handle.as_deref(), kept.target_handle.as_deref())
+                || leaves.is_some_and(|side| side != sides.0)
                 || !faces(side_point(s.0, s.1, sides.0), side_point(t.0, t.1, sides.1), *sides)
             {
                 continue;
@@ -1861,8 +2238,21 @@ fn untangle(g: &mut Graph, free: &[usize]) {
         let (found, _) = trouble(g, &names, &again);
         if found < now {
             (now, lines) = (found, again);
+            changed.push((i, kept));
         } else {
             g.edges[i] = kept;
+        }
+    }
+    // A flow that gave way to another which then went elsewhere itself has no reason left to:
+    // it gets its usual sides back where the picture is no worse for it.
+    for (i, usual) in changed {
+        let other = std::mem::replace(&mut g.edges[i], usual);
+        let again = flows(g);
+        let (found, _) = trouble(g, &names, &again);
+        if found <= now {
+            now = found;
+        } else {
+            g.edges[i] = other;
         }
     }
 }

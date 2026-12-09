@@ -244,7 +244,7 @@ export interface Place {
   anchor: string;
   /** Labels of edges: which of its texts this is. */
   show?: "name" | "condition" | "both";
-  /** Labels of edges: the room the text has, in pixels. */
+  /** The room the text has, in pixels, when there is none for all of it: it is cut to that. */
   room?: number;
 }
 
@@ -256,6 +256,10 @@ export interface Drawing {
   labels: Record<string, Place[]>;
   /** Node id: where the name of an event or a gate is written, relative to the node's upper left corner. */
   names: Record<string, Place>;
+  /** Node id, then corner (`bottom-left`, ...): where a row of badges of an event or a gate hangs when not in its usual place, relative to the node's upper left corner. */
+  badges?: Record<string, Record<string, Place>>;
+  /** Edge id: the points of its line where it hops over a flow it crosses. */
+  hops?: Record<string, [number, number][]>;
 }
 
 export interface Process {

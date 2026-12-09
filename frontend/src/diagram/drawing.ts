@@ -55,14 +55,39 @@ export function fitLine(line: Point[] | undefined, sx: number, sy: number, tx: n
   return pts;
 }
 
-/** An SVG path through the corner points, with the corners rounded. */
-export function pathThrough(pts: Point[], radius = 7): string {
+/** How high the arch is by which a flow hops over another, in pixels. */
+const HOP = 5;
+
+/**
+ * An SVG path through the corner points, with the corners rounded. At each of the `hops` that
+ * lies on a level stretch, clear of its corners, the line rises in a small arch: there it crosses
+ * another flow, which it has nothing to do with.
+ */
+export function pathThrough(pts: Point[], radius = 7, hops: Point[] = []): string {
+  // The arches on the stretch from a to b, in the order the line meets them.
+  const arches = (a: Point, b: Point): string => {
+    if (Math.abs(a[1] - b[1]) > 0.6) return "";
+    const [lo, hi] = [Math.min(a[0], b[0]) + radius + HOP, Math.max(a[0], b[0]) - radius - HOP];
+    const forward = b[0] > a[0];
+    const on = hops.filter((h) => Math.abs(h[1] - a[1]) < 1.5 && h[0] >= lo - 0.5 && h[0] <= hi + 0.5).map((h) => h[0]);
+    on.sort((p, q) => (forward ? p - q : q - p));
+    let out = "";
+    let last = Infinity;
+    for (const x of on) {
+      if (Math.abs(x - last) < 2 * HOP + 1) continue; // two crossings side by side: one arch does not fit beside the other
+      const [from, to] = forward ? [x - HOP, x + HOP] : [x + HOP, x - HOP];
+      out += `L${from} ${a[1]}A${HOP} ${HOP} 0 0 ${forward ? 1 : 0} ${to} ${a[1]}`;
+      last = x;
+    }
+    return out;
+  };
   let d = `M${pts[0][0]} ${pts[0][1]}`;
   for (let i = 1; i < pts.length - 1; i++) {
     const [p, c, n] = [pts[i - 1], pts[i], pts[i + 1]];
     const before = Math.hypot(c[0] - p[0], c[1] - p[1]);
     const after = Math.hypot(n[0] - c[0], n[1] - c[1]);
     const r = Math.min(radius, before / 2, after / 2);
+    d += arches(p, c);
     if (r < 0.5) {
       d += `L${c[0]} ${c[1]}`;
       continue;
@@ -72,7 +97,7 @@ export function pathThrough(pts: Point[], radius = 7): string {
     d += `L${from[0]} ${from[1]}Q${c[0]} ${c[1]} ${to[0]} ${to[1]}`;
   }
   const last = pts[pts.length - 1];
-  return `${d}L${last[0]} ${last[1]}`;
+  return `${d}${arches(pts[pts.length - 2], last)}L${last[0]} ${last[1]}`;
 }
 
 /** How a text box is hung on its point: `bottom-left` puts its lower left corner there, `top` the middle of its upper edge. */
@@ -85,5 +110,7 @@ export function hang(anchor: string): { shift: string; align: CSSProperties["tex
 /** The style that writes the name of a node where the backend placed it (relative to the node's corner). */
 export function nameStyle(place: Place): CSSProperties {
   const { shift, align } = hang(place.anchor);
-  return { left: place.x, top: place.y, bottom: "auto", marginTop: 0, transform: `translate(${shift})`, textAlign: align };
+  // A name with no room for all of it is cut to the room it has (see `.label.cut`).
+  const cut = place.room ? { width: place.room } : {};
+  return { left: place.x, top: place.y, bottom: "auto", marginTop: 0, transform: `translate(${shift})`, textAlign: align, ...cut };
 }

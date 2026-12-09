@@ -1,7 +1,7 @@
-import { memo, type ReactNode } from "react";
+import { memo, type CSSProperties, type ReactNode } from "react";
 import { Handle, NodeResizer, Position, type Node, type NodeProps } from "@xyflow/react";
 import type { GNode, Job, NodeKind, NodeTrack, Occupant, Performer, Place, Resolved } from "../api";
-import { nameStyle } from "./drawing";
+import { hang, nameStyle } from "./drawing";
 import { Icon, Spinner } from "../util";
 import { eventType, isMultiple, listensFor, scriptOf, severalText, subFlavour, throws, timerText } from "./performer";
 
@@ -39,6 +39,8 @@ export type TgNodeData = {
   stagger: number;
   /** Where the backend put the name of an event or a gate; until that is known it sits in the usual place. */
   namePlace?: Place;
+  /** By corner, where the backend hung a row of badges over or under the node, because a flow runs where it usually hangs. */
+  badgesInward?: Record<string, Place>;
 };
 
 export type TgNode = Node<TgNodeData, "tg">;
@@ -440,8 +442,9 @@ function Label({ kind, node, data, performer, expanded, stagger, place }: { kind
       const note = eventNote(node);
       return (
         <div
-          className={`label outside ${place ? "placed" : "below"}${kind === "bpmn:boundaryEvent" ? " boundary-label" : ""}`}
+          className={`label outside ${place ? "placed" : "below"}${kind === "bpmn:boundaryEvent" ? " boundary-label" : ""}${place?.room ? " cut" : ""}`}
           style={place ? nameStyle(place) : stagger ? { marginTop: stagger * 25 } : undefined}
+          title={place?.room ? [name, note].filter(Boolean).join(" · ") : undefined}
         >
           {name}
           {note && <span className="sub">{note}</span>}
@@ -599,6 +602,12 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
   const manual = isFlow && resolved?.trigger === "manual";
   const attached = data.notes + data.documents;
 
+  // A row of badges hangs on its corner, or where the backend moved it to.
+  const moved = (corner: string): CSSProperties | undefined => {
+    const place = data.badgesInward?.[corner];
+    if (!place) return undefined;
+    return { left: place.x, top: place.y, right: "auto", bottom: "auto", transform: `translate(${hang(place.anchor).shift})` };
+  };
   return (
     <div className={classes} style={{ width: w, height: h }} title={node.description || undefined}>
       {(isLane || expanded) && mode === "edit" && <NodeResizer isVisible={selected} minWidth={isLane ? 200 : 160} minHeight={100} />}
@@ -608,7 +617,7 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
       </svg>
       <Label kind={node.kind} node={node} data={nodeData} performer={performer} expanded={expanded} stagger={data.stagger} place={data.namePlace} />
 
-      <div className="badges top-right">
+      <div className="badges top-right" style={moved("top-right")}>
         {data.notes > 0 && (
           <Badge className="attach" title={`${data.notes} note${data.notes > 1 ? "s" : ""}`}>
             <Icon name="note" size={11} />
@@ -622,7 +631,7 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
           </Badge>
         )}
       </div>
-      <div className="badges top-left">
+      <div className="badges top-left" style={moved("top-left")}>
         {here && !stuck && (jobState === "" || jobState === "succeeded") && (
           <Badge className="state-active" title="The item is here now">
             <Icon name="play" size={10} />
@@ -691,7 +700,7 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
           </Badge>
         )}
       </div>
-      <div className="badges bottom-left">
+      <div className="badges bottom-left" style={moved("bottom-left")}>
         {manual && (
           <Badge className="manual" title="Manual start: waits until someone starts it">
             <Icon name="hand" size={11} />
@@ -732,7 +741,7 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
           </Badge>
         )}
       </div>
-      <div className="badges bottom-right">
+      <div className="badges bottom-right" style={moved("bottom-right")}>
         {mode === "track" && data.runs > 1 && (
           <Badge className="runs" title={`${data.runs} runs of this action are open`}>
             ×{data.runs}

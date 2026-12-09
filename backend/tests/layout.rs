@@ -218,11 +218,10 @@ fn a_name_moves_to_another_side_when_a_flow_takes_its_place() {
     let drawn = drawing(&g);
     assert_eq!(drawn.names["wait"].anchor, "top", "a name stays under its event when nothing is in the way");
     assert!(drawn.names["wait"].y > 36.0);
-    assert_eq!(
-        (drawn.names["nudge"].anchor, drawn.names["nudge"].y),
-        ("top", 38.0),
-        "two short lines fit over the flow that runs under the action"
-    );
+    // What leaves a boundary event leaves it away from its action: its name is written beside that flow.
+    let down = line(&g, "nudge", "noted");
+    assert_eq!(down[0].0, down[1].0, "the flow of the boundary event leaves it downwards: {down:?}");
+    assert_eq!((drawn.names["nudge"].anchor, drawn.names["nudge"].y), ("top-left", 37.0), "{:?}", drawn.names["nudge"]);
     // With more to say under its name ("every 0 0 9 ? * MON-FRI" takes three lines) the name
     // would reach down into the flow from the action to the end, which runs under both.
     let g = laid_out(&SEVERAL.replace("duration: 1h", r#"cycle: "0 0 9 ? * MON-FRI""#));
@@ -426,12 +425,25 @@ fn flows_are_not_drawn_as_one_line() {
 #[test]
 fn flows_cross_only_where_they_must() {
     for (name, yaml) in everything() {
-        assert_eq!(crossings(&laid_out(&yaml)), Vec::<String>::new(), "{name}");
+        let g = laid_out(&yaml);
+        assert_eq!(crossings(&g), Vec::<String>::new(), "{name}");
+        assert!(drawing(&g).hops.is_empty(), "{name}: no flow hops over another");
     }
     // Four actions, each of the two on the left sending to both on the right, by sides set by
     // hand: one crossing is all there is, and no line runs along another.
     let g = hard("swap");
     assert_eq!(crossings(&g).len(), 1, "{:?}", crossings(&g));
+    // Where they cross, the one that runs level hops over the other: the diagram draws an arch
+    // there, so that the crossing is not taken for a place where the two meet.
+    let drawn = drawing(&g);
+    let hops: Vec<(&String, &Vec<[f64; 2]>)> = drawn.hops.iter().collect();
+    assert_eq!(hops.len(), 1, "{hops:?}");
+    let (edge, at) = (hops[0].0, hops[0].1[0]);
+    assert!(crossings(&g)[0].ends_with(&format!("at {}, {}", at[0], at[1])), "{:?} {at:?}", crossings(&g));
+    let level = drawn.lines[edge]
+        .windows(2)
+        .any(|w| w[0][1] == at[1] && w[1][1] == at[1] && w[0][0].min(w[1][0]) < at[0] && at[0] < w[0][0].max(w[1][0]));
+    assert!(level, "the flow that hops runs level there: {:?} {at:?}", drawn.lines[edge]);
     // An action in the middle of a fan sending to the end: its flow has to leave the fan, which
     // it does at one place.
     let g = hard("merge");
@@ -663,4 +675,160 @@ edges:
     let upright: Vec<f64> = line.windows(2).filter(|w| w[0][0] == w[1][0]).map(|w| w[0][0]).collect();
     assert!(upright.iter().all(|x| *x <= gate.0 + 13.0 - 46.0), "{line:?}");
     assert_eq!(*line.last().unwrap(), [gate.0, (gate.1 + gate.3) / 2.0]);
+}
+
+/// Five boundary events on one task, each with a name and a flow of its own.
+const CROWD: &str = r#"
+name: Crowd
+nodes:
+  - { id: begin, kind: "bpmn:startEvent" }
+  - { id: work, kind: "bpmn:task", name: Work }
+  - { id: done, kind: "bpmn:endEvent" }
+  - { id: late, kind: "bpmn:boundaryEvent", name: Too late, attached_to: work, data: { event_type: timer, duration: 90m } }
+  - { id: broke, kind: "bpmn:boundaryEvent", name: Broke, attached_to: work, data: { event_type: error, error: BROKEN } }
+  - { id: heads_up, kind: "bpmn:boundaryEvent", name: Heads up, attached_to: work, data: { event_type: escalation, escalation: LATE, interrupting: false } }
+  - { id: remark, kind: "bpmn:boundaryEvent", name: Remark, attached_to: work, data: { event_type: message, message: remark, interrupting: false } }
+  - { id: stock, kind: "bpmn:boundaryEvent", name: Running low, attached_to: work, data: { event_type: conditional, condition: "stock < 0", interrupting: false } }
+  - { id: tell, kind: "bpmn:task", name: Tell }
+  - { id: stop, kind: "bpmn:endEvent", name: Stop }
+edges:
+  - { from: begin, to: work }
+  - { from: work, to: done }
+  - { from: late, to: stop }
+  - { from: broke, to: stop }
+  - { from: heads_up, to: tell }
+  - { from: remark, to: tell }
+  - { from: stock, to: tell }
+  - { from: tell, to: stop }
+"#;
+
+/// Whether two boxes (left, top, right, bottom) lie on each other.
+fn on_each_other(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+/// More boundary events than the border of a task holds: the task is made wide enough to seat
+/// them all, and their names, which have no room between the flows that leave them, are cut to
+/// the room there is. No name lies on another, and no flow runs through one.
+#[test]
+fn a_task_seats_all_its_boundary_events_and_their_names_keep_apart() {
+    let g = laid_out(CROWD);
+    let events = ["late", "broke", "heads_up", "remark", "stock"];
+    let work = frame(&g, "work");
+    assert!(work.2 - work.0 > 130.0, "the task is wider than usual: {work:?}");
+    for other in ["begin", "done", "tell", "stop"] {
+        assert_eq!(g.node(other).unwrap().size, None, "'{other}' keeps the size of its kind");
+    }
+    assert_eq!(line(&g, "work", "done").len(), 2, "the flow to the end is a straight line");
+    let mut seats: Vec<(f64, f64, f64, f64)> = events.iter().map(|id| frame(&g, id)).collect();
+    for seat in &seats {
+        assert!(seat.0 >= work.0 && seat.2 <= work.2, "the event sits on the border of its task: {seat:?} on {work:?}");
+        assert_eq!((seat.1 + seat.3) / 2.0, work.3, "on its lower border");
+    }
+    seats.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    assert!(seats.windows(2).all(|w| w[1].0 >= w[0].2), "no event sits on another: {seats:?}");
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    let drawn = drawing(&g);
+    for (i, a) in events.iter().enumerate() {
+        let flow = g.edges.iter().find(|e| e.source == *a).unwrap();
+        let line = &drawn.lines[&flow.id];
+        assert_eq!(line[0][0], line[1][0], "what leaves '{a}' leaves it downwards, away from the task: {line:?}");
+        for b in &events[i + 1..] {
+            assert!(!on_each_other(drawn.name_boxes[*a], drawn.name_boxes[*b]), "the names of '{a}' and '{b}' keep apart");
+        }
+    }
+    let cut: Vec<f64> = events.iter().filter_map(|id| drawn.names[*id].room).collect();
+    assert!(!cut.is_empty() && cut.iter().all(|room| *room >= 30.0), "names are cut, to no less than is readable: {cut:?}");
+    // The same again gives the same: the task is not widened a second time.
+    let mut again = g.clone();
+    auto_layout(&mut again);
+    assert_eq!(again, g);
+}
+
+/// On a sub-process, which is wide, the boundary events sit as far apart as their names need:
+/// every name is written in full beside the flow of its event.
+#[test]
+fn boundary_events_on_a_wide_frame_sit_as_far_apart_as_their_names_need() {
+    let g = laid_out(
+        &CROWD
+            .replace(r#"- { id: work, kind: "bpmn:task", name: Work }"#, &{
+                let inner = (1..=5)
+                    .map(|i| format!(r#"  - {{ id: step{i}, kind: "bpmn:task", name: Step {i}, parent: work }}"#))
+                    .collect::<Vec<_>>();
+                format!("- {{ id: work, kind: \"bpmn:subProcess\", name: Work }}\n{}", inner.join("\n"))
+            })
+            .replace("edges:", &{
+                let inner = (1..5).map(|i| format!("  - {{ from: step{i}, to: step{} }}", i + 1)).collect::<Vec<_>>();
+                format!("edges:\n{}", inner.join("\n"))
+            }),
+    );
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    let drawn = drawing(&g);
+    let events = ["late", "broke", "heads_up", "remark", "stock"];
+    for (i, a) in events.iter().enumerate() {
+        assert_eq!(drawn.names[*a].room, None, "the name of '{a}' is written in full: {:?}", drawn.names[*a]);
+        assert!(
+            drawn.names[*a].anchor.starts_with("top-"),
+            "beside the flow of its event, under the border: {:?}",
+            drawn.names[*a]
+        );
+        for b in &events[i + 1..] {
+            assert!(!on_each_other(drawn.name_boxes[*a], drawn.name_boxes[*b]), "the names of '{a}' and '{b}' keep apart");
+        }
+    }
+}
+
+/// A gate placed 20 pixels beside a frame: the flow from the frame's lower half has no way to
+/// the gate but through the place where the gate's lower left badges hang. The drawing says
+/// that those hang under the gate instead, and no name is written where they hang.
+#[test]
+fn badges_give_way_to_a_flow_that_has_no_other_way() {
+    let source = r#"
+name: Close
+nodes:
+  - { id: sub, kind: "bpmn:subProcess", name: Sub, position: { x: 190, y: 143 }, size: { width: 520, height: 290 } }
+  - { id: inner, kind: "bpmn:task", name: Inner, parent: sub, position: { x: 230, y: 200 } }
+  - { id: answer, kind: "bpmn:eventBasedGateway", name: "Answer?", position: { x: 730, y: 190 } }
+  - { id: yes, kind: "bpmn:intermediateEvent", name: Accepted, position: { x: 860, y: 137 }, data: { event_type: message, message: accepted } }
+  - { id: week, kind: "bpmn:intermediateEvent", name: A week, position: { x: 860, y: 257 }, data: { event_type: timer, duration: 7d } }
+edges:
+  - { from: sub, to: answer, source_handle: right, target_handle: left }
+  - { from: answer, to: yes }
+  - { from: answer, to: week }
+"#;
+    let g = laid_out(source);
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    let drawn = drawing(&g);
+    let gate = frame(&g, "answer");
+    let line = drawn_line(&g, "sub", "answer");
+    // The line turns in the 20 pixels between the two: through where badges hang beside the gate, low on its left.
+    assert!(line.iter().any(|p| p[0] > 710.0 && p[0] < gate.0 && p[1] > gate.3 - 12.0), "{line:?}");
+    // Its own flows leave the gate upwards and downwards, and the frame is close on its left:
+    // they hang on its right, under where the badges of its lower right corner hang.
+    let moved = &drawn.badges["answer"];
+    assert_eq!(moved.keys().copied().collect::<Vec<_>>(), ["bottom-left"], "only that row is moved: {moved:?}");
+    let place = &moved["bottom-left"];
+    assert_eq!((place.anchor, place.x, place.y), ("top-left", 37.0, 57.0), "a row that grows to the right from there");
+    let row = (gate.0 + place.x, gate.1 + place.y, gate.0 + place.x + 46.0, gate.1 + place.y + 17.0);
+    for other in ["sub", "yes", "week"] {
+        assert!(!on_each_other(frame(&g, other), row), "the badges hang on '{other}'");
+    }
+    for e in g.edges.iter().filter(|e| e.is_flow()) {
+        let line = &drawn.lines[&e.id];
+        let through = line.windows(2).any(|w| {
+            w[0][0].min(w[1][0]) < row.2
+                && w[0][0].max(w[1][0]) > row.0
+                && w[0][1].min(w[1][1]) < row.3
+                && w[0][1].max(w[1][1]) > row.1
+        });
+        assert!(!through, "{} -> {} runs through where the badges hang now: {line:?}", e.source, e.target);
+    }
+    for (what, text) in drawn.boxes.iter().filter(|(what, _)| !what.starts_with("the badges")) {
+        assert!(!on_each_other(*text, row), "{what} is written where the badges hang");
+    }
+    // With room between the two, the line turns before the badges, and they stay where they are.
+    let g = laid_out(&source.replace("x: 730", "x: 800").replace("x: 860", "x: 930"));
+    assert_eq!(drawing(&g).badges.get("answer"), None);
+    // Nothing of this is stored: the same graph gives the same picture.
+    assert_eq!(drawing(&laid_out(source)), drawn);
 }

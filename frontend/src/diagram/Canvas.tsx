@@ -231,6 +231,7 @@ function Inner(props: Props) {
             armed,
             listener: startsEventSub(graph, n),
             namePlace: drawing?.names[n.id],
+            badgesInward: drawing?.badges?.[n.id],
             // Boundary events on one action sit close together: their labels step down so they stay readable.
             stagger: isBoundary(n)
               ? graph.nodes.filter((b) => b.attached_to === n.attached_to && isBoundary(b) && (b.position?.x ?? 0) < (n.position?.x ?? 0)).length
@@ -253,6 +254,7 @@ function Inner(props: Props) {
           isDefault: who.defaults.has(e.id),
           onSelect: () => select({ type: "edge", id: e.id }),
           line: drawing?.lines[e.id],
+          hops: drawing?.hops?.[e.id],
           places: drawing?.labels[e.id],
         };
         const color = edgeColor(data, selected);

@@ -233,6 +233,35 @@ edges:
   - { from: undo, to: shipped }
 "#;
 
+/// One of each element, 56 flows, many of them to the same two nodes: the automatic layout
+/// draws it tidily (no flow through a node, a name or a title, no two as one line, no name on
+/// another), and what flows still cross are few and each marked by a hop.
+#[test]
+fn the_process_with_everything_is_drawn_tidily() {
+    use tracegate::layout::{crossings, drawing, untidy};
+    use tracegate::model::{Graph, ProcessSource};
+    let source: ProcessSource = serde_yaml_ng::from_str(EVERYTHING).unwrap();
+    let mut g = Graph { nodes: source.nodes, edges: source.edges };
+    g.normalize().unwrap();
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    let crossed = crossings(&g);
+    // Tell lies within the ring that the gate 'Paid in time?', its event Released, Stop and the
+    // main path draw around it, and the two boundary events of Build that send to Tell lie
+    // outside: each of their flows has to cross that ring once. Each crosses a second flow
+    // because the one from 'Two weeks' to Stop passes under Tell, where they arrive: the way over
+    // Tell would cost a crossing elsewhere. Four crossings, where there were fourteen.
+    assert_eq!(crossed.len(), 4, "{crossed:#?}");
+    for c in &crossed {
+        assert!(c.starts_with("heads_up -> tell crosses ") || c.starts_with("remark -> tell crosses "), "{c}");
+    }
+    let drawn = drawing(&g);
+    assert_eq!(drawn.hops.values().map(Vec::len).sum::<usize>(), crossed.len(), "every crossing has its hop");
+    // The names of the four boundary events of Build stand side by side, none cut.
+    for id in ["late", "broke", "heads_up", "remark"] {
+        assert_eq!(drawn.names[id].room, None, "the name of '{id}' is written in full: {:?}", drawn.names[id]);
+    }
+}
+
 #[test]
 fn every_executable_element_survives_export_and_import() {
     let app = App::temporary().unwrap();

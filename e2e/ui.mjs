@@ -307,11 +307,11 @@ nodes:
   - { id: prepared, kind: "bpmn:endEvent", name: Prepared, parent: sub, position: { x: 580, y: 187 } }
   - { id: extra, kind: "bpmn:task", name: Extra, position: { x: 130, y: 470 } }
   - { id: late, kind: "bpmn:boundaryEvent", name: Late, attached_to: extra, position: { x: 210, y: 522 }, data: { event_type: timer, duration: 2h } }
-  - { id: answer, kind: "bpmn:eventBasedGateway", name: "Answer?", position: { x: 800, y: 190 } }
-  - { id: accepted, kind: "bpmn:intermediateEvent", name: Accepted, position: { x: 930, y: 137 }, data: { event_type: message, message: accepted, correlation_key: "\${item.name}" } }
-  - { id: week, kind: "bpmn:intermediateEvent", name: A week, position: { x: 930, y: 257 }, data: { event_type: timer, duration: 7d } }
-  - { id: done, kind: "bpmn:endEvent", name: Done, position: { x: 1050, y: 137 } }
-  - { id: dropped, kind: "bpmn:endEvent", name: Dropped, position: { x: 1050, y: 257 } }
+  - { id: answer, kind: "bpmn:eventBasedGateway", name: "Answer?", position: { x: 730, y: 190 } }
+  - { id: accepted, kind: "bpmn:intermediateEvent", name: Accepted, position: { x: 860, y: 137 }, data: { event_type: message, message: accepted, correlation_key: "\${item.name}" } }
+  - { id: week, kind: "bpmn:intermediateEvent", name: A week, position: { x: 860, y: 257 }, data: { event_type: timer, duration: 7d } }
+  - { id: done, kind: "bpmn:endEvent", name: Done, position: { x: 980, y: 137 } }
+  - { id: dropped, kind: "bpmn:endEvent", name: Dropped, position: { x: 980, y: 257 } }
 edges:
   - { from: begin, to: sub }
   - { from: s, to: draft }
@@ -1363,6 +1363,11 @@ edges:
 `);
 assert.deepEqual(await untidy(page, tangled), []);
 assert.equal((await crossings(page, tangled)).length, 1, "one crossing is all there is");
+// There the flow that runs level hops over the other in a small arch, so that the two are not taken to meet.
+const arches = await page.evaluate(() =>
+  [...document.querySelectorAll(".react-flow__edge-path")].filter((p) => /A5 5 0 0 [01] /.test(p.getAttribute("d") ?? "")).length,
+);
+assert.equal(arches, 1, "one flow hops over the other where they cross");
 await shot("68-one-crossing");
 // An action in the middle of a fan that also sends to the end: its flow leaves the fan at one place.
 tangled = await hard("UI fan", `

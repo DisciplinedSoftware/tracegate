@@ -17,6 +17,8 @@ export type TgEdgeData = {
   isDefault: boolean;
   /** The line the backend worked out for the edge: its corner points. */
   line?: [number, number][];
+  /** Where the backend lets this flow hop over another it crosses: points on `line`. */
+  hops?: [number, number][];
   /** Where the backend put the name and the condition of the edge. */
   places?: Place[];
   /** Selects this edge; lets a click on the label do what a click on the line does. */
@@ -112,7 +114,8 @@ export const TgEdgeView = memo(function TgEdgeView(props: EdgeProps<TgEdge>) {
     borderRadius: 7,
     offset,
   });
-  const path = drawn ? pathThrough(drawn) : stepped;
+  const hops = (data.hops ?? []).map(([x, y]): [number, number] => [x + shift[0], y + shift[1]]);
+  const path = drawn ? pathThrough(drawn, 7, hops) : stepped;
   const color = edgeColor(data, !!selected);
   const traversed = mode === "track" && count > 0;
   const kindClass = edge.kind.replace(":", "-");

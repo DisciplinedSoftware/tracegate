@@ -52,7 +52,12 @@ export async function measure(page) {
       for (let text = texts.nextNode(); text; text = texts.nextNode()) {
         const range = document.createRange();
         range.selectNodeContents(text);
-        for (const r of range.getClientRects()) if (r.width > 0.5 && r.height > 0.5) out.push({ id, box: box(r) });
+        // A name cut to the room it has is painted no wider than its element, whatever its text would take.
+        const room = label.classList.contains("cut") ? label.getBoundingClientRect() : null;
+        for (const r of range.getClientRects()) {
+          const [left, right] = room ? [Math.max(r.left, room.left), Math.min(r.right, room.right)] : [r.left, r.right];
+          if (right - left > 0.5 && r.height > 0.5) out.push({ id, box: [left, r.top, right, r.bottom] });
+        }
       }
       return out;
     });
