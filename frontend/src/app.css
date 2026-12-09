@@ -235,8 +235,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 .action-buttons { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 100%; }
 .btn.outcome { border-color: var(--accent); color: var(--accent); }
 .check { display: flex; align-items: center; gap: 5px; flex: 1 1 100%; }
-.visits { list-style: none; padding: 0; margin: 6px 0 12px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
-.visits li { display: flex; gap: 8px; }
+ol.visits { list-style: none; padding: 0; margin: 6px 0 12px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+ol.visits li { display: flex; gap: 8px; }
 .visit-n { color: var(--muted); font-variant-numeric: tabular-nums; }
 .outcome-tag { margin-left: 6px; background: var(--accent-soft); color: var(--accent); border-radius: 4px; padding: 0 5px; font-weight: 600; }
 .timeline { list-style: none; margin: 10px 0 0; padding: 0; }

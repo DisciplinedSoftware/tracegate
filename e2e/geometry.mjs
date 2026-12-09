@@ -116,6 +116,8 @@ export async function untidy(page, process, { wait = true } = {}) {
       if (line.pts.some((p) => inside(p, text.box, 0.5))) out.push(`${name(e)} runs through the name of '${text.id}'`);
     }
     for (const label of m.labels) {
+      // How often an item took a flow without a name ("×2") is written on the line itself.
+      if (label.id === e.id && /^×\d+$/.test(label.text)) continue;
       if (line.pts.some((p) => inside(p, label.box, 1))) out.push(`${name(e)} runs through the label '${label.text}'`);
     }
     for (const title of m.titles) {
@@ -174,7 +176,8 @@ function meet(m, g, flows) {
         }
       });
       for (const r of runs) {
-        const long = (r.length - 1) * 1.5 > 4 * near;
+        // A point every 1.5px of the diagram: so many pixels of the page apart.
+        const long = (r.length - 1) * 1.5 * m.zoom > 4 * near;
         const fromAnEnd = ends.some((end) => far(r[0], end) < 2 * near || far(r.at(-1), end) < 2 * near);
         if (long && !fromAnEnd) out.together.push(name);
         // A short run away from the ends: the lines meet there, at a crossing or a touch.

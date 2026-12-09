@@ -307,11 +307,11 @@ nodes:
   - { id: prepared, kind: "bpmn:endEvent", name: Prepared, parent: sub, position: { x: 580, y: 187 } }
   - { id: extra, kind: "bpmn:task", name: Extra, position: { x: 130, y: 470 } }
   - { id: late, kind: "bpmn:boundaryEvent", name: Late, attached_to: extra, position: { x: 210, y: 522 }, data: { event_type: timer, duration: 2h } }
-  - { id: answer, kind: "bpmn:eventBasedGateway", name: "Answer?", position: { x: 730, y: 190 } }
-  - { id: accepted, kind: "bpmn:intermediateEvent", name: Accepted, position: { x: 860, y: 137 }, data: { event_type: message, message: accepted, correlation_key: "\${item.name}" } }
-  - { id: week, kind: "bpmn:intermediateEvent", name: A week, position: { x: 860, y: 257 }, data: { event_type: timer, duration: 7d } }
-  - { id: done, kind: "bpmn:endEvent", name: Done, position: { x: 980, y: 137 } }
-  - { id: dropped, kind: "bpmn:endEvent", name: Dropped, position: { x: 980, y: 257 } }
+  - { id: answer, kind: "bpmn:eventBasedGateway", name: "Answer?", position: { x: 800, y: 190 } }
+  - { id: accepted, kind: "bpmn:intermediateEvent", name: Accepted, position: { x: 930, y: 137 }, data: { event_type: message, message: accepted, correlation_key: "\${item.name}" } }
+  - { id: week, kind: "bpmn:intermediateEvent", name: A week, position: { x: 930, y: 257 }, data: { event_type: timer, duration: 7d } }
+  - { id: done, kind: "bpmn:endEvent", name: Done, position: { x: 1050, y: 137 } }
+  - { id: dropped, kind: "bpmn:endEvent", name: Dropped, position: { x: 1050, y: 257 } }
 edges:
   - { from: begin, to: sub }
   - { from: s, to: draft }

@@ -625,3 +625,42 @@ edges:
 "#,
     ),
 ];
+
+/// A line that has to pass where the texts of another flow stand: no other place has room for
+/// them, so the text in its way is cut to the room it has.
+#[test]
+fn a_label_with_a_line_in_its_way_is_cut_to_the_room_it_has() {
+    let mut g = laid_out(&example("change-review"));
+    let e = g.edges.iter_mut().find(|e| e.source == "lane" && e.target == "ready").unwrap();
+    e.target_handle = Some("top".into());
+    e.data.remove("detour");
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    let picture = drawing(&g);
+    let beside = g.edges.iter().find(|e| e.source == "lane" && e.target == "investigate").unwrap();
+    let condition = picture.labels[&beside.id].iter().find(|p| p.show == Some("condition")).unwrap();
+    let up = drawn_line(&g, "lane", "ready")[2][0];
+    assert!(condition.x + condition.room.unwrap() < up, "{condition:?} ends before the line at {up}");
+}
+
+/// What is pinned on an event or a gate stands beside it, level with its upper and lower edge.
+/// A flow that turns towards such a node turns before those places when there is room.
+#[test]
+fn a_flow_turns_before_the_places_where_the_badges_of_a_gate_hang() {
+    let g = laid_out(
+        r#"
+name: Wings
+nodes:
+  - { id: work, kind: "bpmn:task", name: Work, position: { x: 100, y: 300 } }
+  - { id: which, kind: "bpmn:exclusiveGateway", name: "Which?", position: { x: 290, y: 100 } }
+edges:
+  - { from: work, to: which, source_handle: right, target_handle: left }
+"#,
+    );
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    let line = drawn_line(&g, "work", "which");
+    let gate = frame(&g, "which");
+    // The usual line would go up halfway, 30px before the gate, through where its lower left badge hangs.
+    let upright: Vec<f64> = line.windows(2).filter(|w| w[0][0] == w[1][0]).map(|w| w[0][0]).collect();
+    assert!(upright.iter().all(|x| *x <= gate.0 + 13.0 - 46.0), "{line:?}");
+    assert_eq!(*line.last().unwrap(), [gate.0, (gate.1 + gate.3) / 2.0]);
+}

@@ -570,6 +570,24 @@ fn walls(g: &Graph, e: &Edge, sides: &NameSides) -> Vec<Wall> {
     out
 }
 
+/// Where the badges of an event or a gate hang: such a node is too small to carry them on its
+/// corners, so they stand beside it, level with its upper and its lower edge, on both sides.
+/// A flow keeps out of these places where it has another way.
+fn wings(g: &Graph) -> Vec<Rect> {
+    const LONG: f64 = 46.0;
+    let mut out = Vec::new();
+    for n in &g.nodes {
+        let small = matches!(n.role(), Role::Start | Role::End | Role::Event) || n.role().is_gate();
+        let Some(p) = n.position.filter(|_| small) else { continue };
+        let s = n.size();
+        for (top, bottom) in [(p.y - 7.0, p.y + 10.0), (p.y + s.height - 12.0, p.y + s.height + 5.0)] {
+            out.push((p.x + s.width, top, p.x + s.width - 13.0 + LONG, bottom));
+            out.push((p.x + 13.0 - LONG, top, p.x, bottom));
+        }
+    }
+    out
+}
+
 /// Whether a boundary event at one end of the edge sits on this node: the line starts on its border.
 fn hosts(g: &Graph, e: &Edge, n: &Node) -> bool {
     [&e.source, &e.target].iter().any(|end| g.node(end).is_some_and(|b| b.attached_to.as_deref() == Some(n.id.as_str())))
@@ -698,6 +716,8 @@ struct Laid<'a> {
 /// What a line is asked to keep to.
 struct Ask<'a> {
     walls: &'a [Wall],
+    /// Where badges hang: dear, never forbidden.
+    wings: &'a [Rect],
     laid: &'a [Laid<'a>],
     room: Room,
     /// Running along another line is dear instead of forbidden.
@@ -746,6 +766,7 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask) -> Option<Vec<
     } else {
         ask.walls.iter().filter(|w| w.kind == WallKind::Node).map(|w| grow(w.rect, BAND)).collect()
     };
+    let dear_places: Vec<Rect> = bands.iter().chain(ask.wings).copied().collect();
     let inside = |p: (f64, f64)| boxes.iter().any(|(w, _)| p.0 > w.0 && p.0 < w.2 && p.1 > w.1 && p.1 < w.3);
     if !ask.soft && (inside(a1) || inside(b1)) {
         return None;
@@ -760,6 +781,10 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask) -> Option<Vec<
     for r in &bands {
         xs.extend([r.0 - 8.0, r.2 + 8.0]);
         ys.extend([r.1 - 8.0, r.3 + 8.0]);
+    }
+    for r in ask.wings {
+        xs.extend([r.0 - 4.0, r.2 + 4.0]);
+        ys.extend([r.1 - 4.0, r.3 + 4.0]);
     }
     for (stretch, _) in ask.laid.iter().flat_map(|l| &l.stretches) {
         if level(stretch) {
@@ -805,7 +830,7 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask) -> Option<Vec<
             }
         }
     }
-    for w in &bands {
+    for w in &dear_places {
         for iy in within(&ys, w.1, w.3) {
             for ix in steps(&xs, w.0, w.2) {
                 dear(&mut level_cost[ix * ny + iy], ((xs[ix + 1].min(w.2) - xs[ix].max(w.0)) * 40.0) as u64);
@@ -944,9 +969,10 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask) -> Option<Vec<
 
 /// Whether a line of the usual shape between these sides is one to draw: it leaves and arrives
 /// the way its sides face, keeps out of every wall and runs through neither of its own two nodes.
-fn tidy_line(line: &[(f64, f64)], s: Block, t: Block, sides: (&str, &str), walls: &[Wall]) -> bool {
+fn tidy_line(line: &[(f64, f64)], s: Block, t: Block, sides: (&str, &str), walls: &[Wall], wings: &[Rect]) -> bool {
     faces(line[0], line[line.len() - 1], sides)
         && !walls.iter().any(|w| w.hit(line))
+        && !wings.iter().any(|r| through(line, *r))
         && ![s, t].iter().any(|(p, size)| passes_through(line, *p, *size))
 }
 
@@ -961,6 +987,7 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
     let sides = sides_of(e);
     let flow = e.is_flow();
     let walls = if flow { walls(g, e, names) } else { Vec::new() };
+    let wings = if flow { wings(g) } else { Vec::new() };
     let laid: Vec<Laid> = drawn
         .iter()
         .filter(|_| flow)
@@ -1010,13 +1037,13 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
     if e.source != e.target {
         for detour in [kept, None] {
             let line = usual(detour);
-            if tidy_line(&line, s, t, sides, &walls) && apart(&line) {
+            if tidy_line(&line, s, t, sides, &walls, &wings) && apart(&line) {
                 return Some(line);
             }
         }
         if flow && sides.0 == sides.1 && matches!(sides.0, "bottom" | "top") {
             let further = detours(s, t, sides.0 == "bottom", &walls).into_iter().map(|d| usual(Some(d)));
-            if let Some(line) = further.into_iter().find(|line| tidy_line(line, s, t, sides, &walls) && apart(line)) {
+            if let Some(line) = further.into_iter().find(|line| tidy_line(line, s, t, sides, &walls, &wings) && apart(line)) {
                 return Some(line);
             }
         }
@@ -1031,7 +1058,7 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
         }
         for (room, stubs) in rooms {
             for stub in stubs {
-                let ask = Ask { walls: &walls, laid: &laid, room, shares, soft: false, stub: *stub };
+                let ask = Ask { walls: &walls, wings: &wings, laid: &laid, room, shares, soft: false, stub: *stub };
                 if let Some(line) = way_around(s, t, sides, &ask) {
                     return Some(line);
                 }
@@ -1042,7 +1069,7 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
     // another runs through less.
     let through = |line: &[(f64, f64)]| walls.iter().filter(|w| w.hit(line)).count();
     let plain = usual(kept);
-    let ask = Ask { walls: &walls, laid: &laid, room: Room::None, shares: true, soft: true, stub: 3.0 };
+    let ask = Ask { walls: &walls, wings: &wings, laid: &laid, room: Room::None, shares: true, soft: true, stub: 3.0 };
     match way_around(s, t, sides, &ask) {
         Some(line) if through(&line) < through(&plain) => Some(line),
         _ => Some(plain),
@@ -1302,6 +1329,10 @@ fn stretches(line: &[(f64, f64)]) -> Vec<((f64, f64), (f64, f64))> {
     out
 }
 
+/// How far from a gate the texts of a flow that leaves it sideways begin: beyond the badges that
+/// hang off the corners of a gate (how many items are there, how often one came by).
+const BESIDE_GATE: f64 = 20.0;
+
 /// Where the name and the condition of an edge are written when nothing is in the way.
 /// Leaving a gate: beside the gate, the name over the line and the condition under it (or both
 /// beside a line that leaves upwards or downwards). Elsewhere: beside the middle of the longest
@@ -1323,11 +1354,11 @@ fn usual_label(g: &Graph, e: &Edge, line: &[(f64, f64)]) -> Vec<(Place, Rect)> {
     match source_side {
         "right" | "left" => {
             // A level flow leaves little room before the next node: the condition is cut to it.
-            let room = if source_side != target_side { ((b.0 - a.0).abs() - 10.0).max(54.0) } else { 170.0 };
+            let room = if source_side != target_side { ((b.0 - a.0).abs() - BESIDE_GATE - 1.0).max(54.0) } else { 170.0 };
             let (x, upper, lower) = if source_side == "right" {
-                (a.0 + 9.0, "bottom-left", "top-left")
+                (a.0 + BESIDE_GATE, "bottom-left", "top-left")
             } else {
-                (a.0 - 9.0, "bottom-right", "top-right")
+                (a.0 - BESIDE_GATE, "bottom-right", "top-right")
             };
             let mut out = Vec::new();
             if name > 8.0 {
@@ -1447,6 +1478,18 @@ pub fn drawing(g: &Graph) -> Drawing {
             if let Some(place) = found {
                 let r = place.rect(size);
                 places = vec![(place, r)];
+            } else {
+                // Nowhere is there room for all of it: each text is cut to the room it has where
+                // it stands (the diagram shows the rest when it is pointed at).
+                for (place, r) in places.iter_mut().filter(|(_, r)| !free(*r)) {
+                    let (width, height) = (r.2 - r.0, r.3 - r.1);
+                    let cut =
+                        (1..).map(|n| width - 4.0 * n as f64).take_while(|w| *w >= 30.0).find(|w| free(place.rect((*w, height))));
+                    if let Some(width) = cut {
+                        place.room = Some(width.floor());
+                        *r = place.rect((width, height));
+                    }
+                }
             }
         }
         for (_, r) in &places {
