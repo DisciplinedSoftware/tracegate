@@ -5,7 +5,7 @@
 import { chromium } from "playwright-core";
 import fs from "node:fs";
 import assert from "node:assert/strict";
-import { drawn, measure, untidy } from "./geometry.mjs";
+import { crossings, drawn, measure, untidy } from "./geometry.mjs";
 const base = process.env.TRACEGATE_URL ?? "http://127.0.0.1:8791";
 const dir = process.env.E2E_DIR ?? ".";
 const out = `${dir}/shots/`;
@@ -1322,6 +1322,127 @@ turnedEdge = reviewNow.graph.edges.find((e) => e.id === around2.id);
 assert.deepEqual([turnedEdge.target, turnedEdge.target_handle, turnedEdge.data?.detour], [next.target, "bottom", undefined], "the flow now ends at the other node, without a detour");
 assert.deepEqual(await untidy(page, reviewNow), [], "the reconnected line is clear");
 await shot("59-reconnected");
+
+// --- lines among lines: no two flows drawn as one, crossings only where there is no way around
+for (const t of (await api("/templates")).templates) {
+  assert.deepEqual(await crossings(page, await openDiagram(t.id)), [], `no flows cross in '${t.name}'`);
+}
+const hard = async (name, source) => openDiagram((await post("/processes", { source: `name: ${name}\n${source}` })).id);
+// Three rework loops under one path, two of them out of the same action: each on a level of its own.
+let tangled = await hard("UI loops", `
+nodes:
+  - { id: a, kind: "bpmn:task", name: A }
+  - { id: b, kind: "bpmn:task", name: B }
+  - { id: c, kind: "bpmn:task", name: C }
+  - { id: d, kind: "bpmn:task", name: D }
+  - { id: e, kind: "bpmn:task", name: E }
+edges:
+  - { from: a, to: b }
+  - { from: b, to: c }
+  - { from: c, to: d }
+  - { from: d, to: e }
+  - { from: c, to: a, name: again }
+  - { from: d, to: b, name: redo }
+  - { from: e, to: a, name: from scratch }
+  - { from: d, to: a }
+`);
+assert.deepEqual([await untidy(page, tangled), await crossings(page, tangled)], [[], []]);
+await shot("67-loops-apart");
+// Sides set by hand so that two flows have to cross: they cross once, and none runs along another.
+tangled = await hard("UI swap", `
+nodes:
+  - { id: a, kind: "bpmn:task", name: A, position: { x: 100, y: 100 } }
+  - { id: b, kind: "bpmn:task", name: B, position: { x: 100, y: 300 } }
+  - { id: c, kind: "bpmn:task", name: C, position: { x: 500, y: 100 } }
+  - { id: d, kind: "bpmn:task", name: D, position: { x: 500, y: 300 } }
+edges:
+  - { from: a, to: d, source_handle: right, target_handle: left }
+  - { from: b, to: c, source_handle: right, target_handle: left }
+  - { from: a, to: c, source_handle: right, target_handle: left }
+  - { from: b, to: d, source_handle: right, target_handle: left }
+`);
+assert.deepEqual(await untidy(page, tangled), []);
+assert.equal((await crossings(page, tangled)).length, 1, "one crossing is all there is");
+await shot("68-one-crossing");
+// An action in the middle of a fan that also sends to the end: its flow leaves the fan at one place.
+tangled = await hard("UI fan", `
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: split, kind: "bpmn:parallelGateway" }
+  - { id: a, kind: "bpmn:task", name: A }
+  - { id: b, kind: "bpmn:task", name: B }
+  - { id: c, kind: "bpmn:task", name: C }
+  - { id: d, kind: "bpmn:task", name: D }
+  - { id: join, kind: "bpmn:parallelGateway" }
+  - { id: after, kind: "bpmn:task", name: After }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: split }
+  - { from: split, to: a }
+  - { from: split, to: b }
+  - { from: split, to: c }
+  - { from: split, to: d }
+  - { from: a, to: join }
+  - { from: b, to: join }
+  - { from: c, to: join }
+  - { from: d, to: join }
+  - { from: join, to: after }
+  - { from: after, to: end }
+  - { from: after, to: a, name: once more }
+  - { from: b, to: end, name: enough }
+`);
+assert.deepEqual(await untidy(page, tangled), []);
+const fanCrossings = await crossings(page, tangled);
+assert.ok(fanCrossings.length <= 2 && fanCrossings.every((c) => c.includes("b -> end")), `only the flow that leaves the fan crosses: ${fanCrossings}`);
+await shot("69-fan");
+
+// --- a data object in the way, a node close over the line, a title over a start event: the line keeps clear
+tangled = await hard("UI border", `
+nodes:
+  - { id: a, kind: "bpmn:task", name: A, position: { x: 100, y: 100 } }
+  - { id: over, kind: "bpmn:task", name: Over, position: { x: 300, y: 58 } }
+  - { id: memo, kind: "bpmn:dataObject", name: Memo, position: { x: 480, y: 110 } }
+  - { id: b, kind: "bpmn:task", name: B, position: { x: 600, y: 100 } }
+edges:
+  - { from: a, to: b, source_handle: right, target_handle: left }
+`);
+assert.deepEqual(await untidy(page, tangled), []);
+await shot("70-around-a-data-object");
+tangled = await hard("UI title", `
+nodes:
+  - { id: sub, kind: "bpmn:subProcess", name: A long title for this frame, position: { x: 100, y: 100 }, size: { width: 520, height: 240 } }
+  - { id: s, kind: "bpmn:startEvent", parent: sub, position: { x: 130, y: 130 } }
+  - { id: w, kind: "bpmn:task", name: Work, parent: sub, position: { x: 420, y: 220 } }
+  - { id: v, kind: "bpmn:task", name: Verify, parent: sub, position: { x: 150, y: 240 } }
+edges:
+  - { from: s, to: w, source_handle: top, target_handle: top, name: go }
+  - { from: v, to: w, source_handle: top, target_handle: top }
+`);
+assert.deepEqual(await untidy(page, tangled), []);
+await shot("71-under-the-title");
+// A side with another node 6px in front of it: the line leaves by that side, through the gap, and around.
+tangled = await hard("UI walled", `
+nodes:
+  - { id: a, kind: "bpmn:task", name: A, position: { x: 100, y: 100 } }
+  - { id: wall, kind: "bpmn:task", name: Wall, position: { x: 236, y: 60 }, size: { width: 130, height: 150 } }
+  - { id: b, kind: "bpmn:task", name: B, position: { x: 500, y: 100 } }
+  - { id: near, kind: "bpmn:task", name: Near, position: { x: 100, y: 400 } }
+  - { id: next, kind: "bpmn:task", name: Next, position: { x: 252, y: 400 } }
+edges:
+  - { from: a, to: b, source_handle: right, target_handle: left }
+  - { from: near, to: next, source_handle: bottom, target_handle: top }
+`);
+assert.deepEqual(await untidy(page, tangled), [], "no line runs through a node");
+await shot("72-through-the-gap");
+
+// --- the item pages draw the same lines, with what is pinned on the nodes: where the item is, how often it came by
+for (const id of [i1, i2, autoItem, stuckItem, structItem, flItem, risky, letter, bigOne, unclear, handItem, booking, dug]) {
+  const it = await api(`/items/${id}`);
+  await page.goto(`${base}/items/${id}`); await page.waitForSelector(".tg-node");
+  const shown = await api(`/processes/${it.process_id}`);
+  assert.deepEqual(await untidy(page, shown), [], `the page of item '${it.name}' is drawn tidily`);
+  assert.ok((await measure(page)).badges.length > 0, `the page of item '${it.name}' shows badges`);
+}
 
 // --- what a state decides for itself, variables of its own, what is carried: set in the editor
 const ownWays = await post("/processes", {

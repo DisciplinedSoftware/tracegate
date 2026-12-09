@@ -1,6 +1,6 @@
 //! Automatic layout: a flow is not drawn through a node it has nothing to do with.
 
-use tracegate::layout::{auto_layout, crossed, drawing, route, untidy};
+use tracegate::layout::{auto_layout, crossed, crossings, drawing, route, untidy};
 use tracegate::model::{Graph, ProcessSource};
 
 fn laid_out(yaml: &str) -> Graph {
@@ -189,6 +189,10 @@ fn every_example_is_drawn_tidily() {
         let mut again = g.clone();
         auto_layout(&mut again);
         assert_eq!(untidy(&again), Vec::<String>::new(), "{name}, laid out again");
+        assert_eq!(crossings(&again), Vec::<String>::new(), "{name}, laid out again");
+        let mut twice = again.clone();
+        auto_layout(&mut twice);
+        assert!(twice == again, "{name}: laying out twice gives the same as once");
     }
 }
 
@@ -294,13 +298,13 @@ fn what_cannot_be_drawn_tidily_is_reported() {
     move_to(&mut g, "finish", noted.0 + 40.0, noted.1 + 15.0);
     let found = untidy(&g);
     assert!(found.iter().any(|f| f == "work -> finish runs through 'noted'"), "{found:?}");
-    // Two events on the same spot: wherever the names go, the flow between the two runs through one.
+    // Two events on the same spot: wherever the names go, they sit on each other.
     let mut g = laid_out(SEVERAL);
     let wait = g.node("wait").unwrap().position.unwrap();
     g.nodes.iter_mut().find(|n| n.id == "begin").unwrap().name = "Begin".into();
     move_to(&mut g, "begin", wait.x, wait.y);
     let found = untidy(&g);
-    assert!(found.iter().any(|f| f == "begin -> wait runs through the name of 'wait'"), "{found:?}");
+    assert!(found.iter().any(|f| f == "the name of 'begin' sits on the name of 'wait'"), "{found:?}");
 }
 
 /// The operation gives the picture of a stored process, or of a graph as it is handed in.
@@ -392,3 +396,232 @@ edges:
     }
     assert_eq!(untidy(&g), Vec::<String>::new());
 }
+
+fn hard(name: &str) -> Graph {
+    laid_out(HARD.iter().find(|(hard, _)| *hard == name).unwrap().1)
+}
+
+fn drawn_line(g: &Graph, from: &str, to: &str) -> Vec<[f64; 2]> {
+    let e = g.edges.iter().find(|e| e.source == from && e.target == to).unwrap();
+    drawing(g).lines[&e.id].clone()
+}
+
+/// Two flows are not drawn as one line: where their usual lines would run along each other,
+/// one of them is led beside the other. They leave a node by one side, and arrive by one, as one line.
+#[test]
+fn flows_are_not_drawn_as_one_line() {
+    for name in ["loops", "swap", "merge"] {
+        assert_eq!(untidy(&hard(name)), Vec::<String>::new(), "{name}");
+    }
+    // Three rework loops under one path, two of them leaving the same action: each on its own level.
+    let g = hard("loops");
+    let level = |from: &str, to: &str| drawn_line(&g, from, to)[1][1];
+    let mut levels = vec![level("d", "b"), level("d", "a"), level("e", "a")];
+    levels.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert!(levels.windows(2).all(|w| w[1] - w[0] >= 8.0), "{levels:?}");
+    assert_eq!(crossings(&g), Vec::<String>::new());
+}
+
+/// Flows cross only where there is no way around.
+#[test]
+fn flows_cross_only_where_they_must() {
+    for (name, yaml) in everything() {
+        assert_eq!(crossings(&laid_out(&yaml)), Vec::<String>::new(), "{name}");
+    }
+    // Four actions, each of the two on the left sending to both on the right, by sides set by
+    // hand: one crossing is all there is, and no line runs along another.
+    let g = hard("swap");
+    assert_eq!(crossings(&g).len(), 1, "{:?}", crossings(&g));
+    // An action in the middle of a fan sending to the end: its flow has to leave the fan, which
+    // it does at one place.
+    let g = hard("merge");
+    let found = crossings(&g);
+    assert!(found.len() <= 2 && found.iter().all(|c| c.contains("b -> end") && c.ends_with("at 830, 345")), "{found:?}");
+}
+
+/// A flow keeps clear of a data object in its way, and of the border of a node it passes,
+/// where what is pinned on a node hangs over.
+#[test]
+fn a_flow_keeps_clear_of_artifacts_and_of_the_borders_of_nodes() {
+    let g = hard("border");
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    let line = drawn_line(&g, "a", "b");
+    let (over, memo) = (frame(&g, "over"), frame(&g, "memo"));
+    assert!(line.len() > 2, "the line goes around: {line:?}");
+    for w in line.windows(2) {
+        let (x0, x1, y0, y1) = (w[0][0].min(w[1][0]), w[0][0].max(w[1][0]), w[0][1].min(w[1][1]), w[0][1].max(w[1][1]));
+        for (name, r, room) in [("over", over, 11.0), ("memo", memo, 11.0)] {
+            let clear = x1 <= r.0 - room || x0 >= r.2 + room || y1 <= r.1 - room || y0 >= r.3 + room;
+            assert!(clear, "{:?} keeps {room}px from '{name}' {r:?}", w);
+        }
+    }
+}
+
+/// A flow inside a sub-process does not run through the title of its frame.
+#[test]
+fn a_flow_keeps_clear_of_the_title_of_a_frame() {
+    let g = hard("title");
+    assert_eq!(untidy(&g), Vec::<String>::new());
+    // The start event sits right under the title and its flow leaves upwards: it turns before the title.
+    let line = drawn_line(&g, "s", "w");
+    assert!(line[1][1] > 125.0, "{line:?}");
+}
+
+/// A side with another node right in front of it: the line leaves by that side all the same,
+/// through the gap, and around. Only where the two touch does it run through, and that is reported.
+#[test]
+fn a_walled_in_side_is_left_through_the_gap() {
+    let mut g = hard("walled");
+    let through: Vec<String> = untidy(&g).into_iter().filter(|u| u.contains("runs through")).collect();
+    assert_eq!(through, Vec::<String>::new());
+    let line = drawn_line(&g, "a", "b");
+    assert!(line[1][0] > 230.0 && line[1][0] < 236.0, "it turns in the gap of 6px: {line:?}");
+    assert_eq!(untidy(&g), vec!["a -> b runs along the border of 'wall'".to_string()]);
+    // Two nodes right behind each other, joined from the bottom of one to the top of the other.
+    let line = drawn_line(&g, "near", "next");
+    assert_eq!((line[0], *line.last().unwrap()), ([165.0, 470.0], [317.0, 400.0]));
+    // No gap at all: the usual line, and the report says what it runs through.
+    move_to(&mut g, "wall", 230.0, 60.0);
+    assert_eq!(drawn_line(&g, "a", "b"), vec![[230.0, 135.0], [500.0, 135.0]]);
+    assert_eq!(untidy(&g), vec!["a -> b runs through 'wall'".to_string()]);
+}
+
+/// Sides set by hand so that one flow arrives where another leaves: drawn, and reported.
+#[test]
+fn a_flow_arriving_where_another_leaves_is_reported() {
+    let found = untidy(&hard("inout"));
+    assert!(found.contains(&"a -> b and b -> c are drawn as one line".to_string()), "{found:?}");
+    // The layout itself does not pick such sides.
+    let mut g = hard("inout");
+    auto_layout(&mut g);
+    assert_eq!(untidy(&g), Vec::<String>::new());
+}
+
+/// Pictures that used to come out untidy: flows that had to share a line or cross, a line along
+/// the border of a node, through a data object or the title of a frame, a side that is walled in.
+const HARD: [(&str, &str); 7] = [
+    (
+        "loops",
+        r#"
+name: Loops
+nodes:
+  - { id: a, kind: "bpmn:task", name: A }
+  - { id: b, kind: "bpmn:task", name: B }
+  - { id: c, kind: "bpmn:task", name: C }
+  - { id: d, kind: "bpmn:task", name: D }
+  - { id: e, kind: "bpmn:task", name: E }
+edges:
+  - { from: a, to: b }
+  - { from: b, to: c }
+  - { from: c, to: d }
+  - { from: d, to: e }
+  - { from: c, to: a, name: again }
+  - { from: d, to: b, name: redo }
+  - { from: e, to: a, name: from scratch }
+  - { from: d, to: a }
+"#,
+    ),
+    (
+        "swap",
+        r#"
+name: Swap
+nodes:
+  - { id: a, kind: "bpmn:task", name: A, position: { x: 100, y: 100 } }
+  - { id: b, kind: "bpmn:task", name: B, position: { x: 100, y: 300 } }
+  - { id: c, kind: "bpmn:task", name: C, position: { x: 500, y: 100 } }
+  - { id: d, kind: "bpmn:task", name: D, position: { x: 500, y: 300 } }
+edges:
+  - { from: a, to: d, source_handle: right, target_handle: left }
+  - { from: b, to: c, source_handle: right, target_handle: left }
+  - { from: a, to: c, source_handle: right, target_handle: left }
+  - { from: b, to: d, source_handle: right, target_handle: left }
+"#,
+    ),
+    (
+        "walled",
+        r#"
+name: Walled
+nodes:
+  - { id: a, kind: "bpmn:task", name: A, position: { x: 100, y: 100 } }
+  - { id: wall, kind: "bpmn:task", name: Wall, position: { x: 236, y: 60 }, size: { width: 130, height: 150 } }
+  - { id: b, kind: "bpmn:task", name: B, position: { x: 500, y: 100 } }
+  - { id: near, kind: "bpmn:task", name: Near, position: { x: 100, y: 400 } }
+  - { id: next, kind: "bpmn:task", name: Next, position: { x: 252, y: 400 } }
+edges:
+  - { from: a, to: b, source_handle: right, target_handle: left }
+  - { from: near, to: next, source_handle: bottom, target_handle: top }
+"#,
+    ),
+    (
+        "border",
+        r#"
+name: Border
+nodes:
+  - { id: a, kind: "bpmn:task", name: A, position: { x: 100, y: 100 } }
+  - { id: over, kind: "bpmn:task", name: Over, position: { x: 300, y: 58 } }
+  - { id: memo, kind: "bpmn:dataObject", name: Memo, position: { x: 480, y: 110 } }
+  - { id: b, kind: "bpmn:task", name: B, position: { x: 600, y: 100 } }
+edges:
+  - { from: a, to: b, source_handle: right, target_handle: left }
+"#,
+    ),
+    (
+        "title",
+        r#"
+name: Title
+nodes:
+  - { id: sub, kind: "bpmn:subProcess", name: A long title for this frame, position: { x: 100, y: 100 }, size: { width: 520, height: 240 } }
+  - { id: s, kind: "bpmn:startEvent", parent: sub, position: { x: 130, y: 130 } }
+  - { id: w, kind: "bpmn:task", name: Work, parent: sub, position: { x: 420, y: 220 } }
+  - { id: v, kind: "bpmn:task", name: Verify, parent: sub, position: { x: 150, y: 240 } }
+edges:
+  - { from: s, to: w, source_handle: top, target_handle: top, name: go }
+  - { from: v, to: w, source_handle: top, target_handle: top }
+"#,
+    ),
+    (
+        "merge",
+        r#"
+name: Merge
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: split, kind: "bpmn:parallelGateway" }
+  - { id: a, kind: "bpmn:task", name: A }
+  - { id: b, kind: "bpmn:task", name: B }
+  - { id: c, kind: "bpmn:task", name: C }
+  - { id: d, kind: "bpmn:task", name: D }
+  - { id: join, kind: "bpmn:parallelGateway" }
+  - { id: after, kind: "bpmn:task", name: After }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: split }
+  - { from: split, to: a }
+  - { from: split, to: b }
+  - { from: split, to: c }
+  - { from: split, to: d }
+  - { from: a, to: join }
+  - { from: b, to: join }
+  - { from: c, to: join }
+  - { from: d, to: join }
+  - { from: join, to: after }
+  - { from: after, to: end }
+  - { from: after, to: a, name: once more }
+  - { from: b, to: end, name: enough }
+"#,
+    ),
+    (
+        "inout",
+        r#"
+name: In and out
+nodes:
+  - { id: a, kind: "bpmn:task", name: A, position: { x: 100, y: 100 } }
+  - { id: b, kind: "bpmn:task", name: B, position: { x: 400, y: 100 } }
+  - { id: c, kind: "bpmn:task", name: C, position: { x: 400, y: 320 } }
+  - { id: d, kind: "bpmn:task", name: D, position: { x: 100, y: 320 } }
+edges:
+  - { from: a, to: b, source_handle: bottom, target_handle: bottom }
+  - { from: b, to: c, source_handle: bottom, target_handle: top }
+  - { from: d, to: b, source_handle: right, target_handle: bottom }
+"#,
+    ),
+];

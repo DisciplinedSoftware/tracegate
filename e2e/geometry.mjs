@@ -1,7 +1,9 @@
 // What the browser really drew, measured from the DOM: the line of every edge, the box of every
-// node, and the boxes of the texts beside them. `untidy` lists what is wrong with the picture:
-// a flow drawn through a node it has nothing to do with, a flow drawn through a text, texts on
-// each other. It shares no code with the backend's layout, which says where things go.
+// node, and the boxes of the texts beside them, of the titles of the frames and of the badges
+// pinned on the nodes. `untidy` lists what is wrong with the picture: a flow drawn through a node
+// or an artifact it has nothing to do with, a flow drawn through a text, a title or a badge,
+// texts on each other, two flows drawn as one line. `crossings` lists the flows that cross.
+// It shares no code with the backend's layout, which says where things go.
 
 /** Waits until the canvas shows the lines the backend worked out for the graph as it is now. */
 export async function drawn(page) {
@@ -48,8 +50,22 @@ export async function measure(page) {
       text: l.innerText.replace(/\s+/g, " "),
       box: box(l.getBoundingClientRect()),
     }));
+    // The text of a title as painted, and every badge that is shown.
+    const painted = (el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5);
+    };
+    const titles = [...document.querySelectorAll(".react-flow__node .label.frame-title")].flatMap((title) => {
+      const id = title.closest(".react-flow__node").getAttribute("data-id");
+      const clip = title.getBoundingClientRect();
+      return painted(title).map((r) => ({ id, box: [r.left, r.top, Math.min(r.right, clip.right), r.bottom] }));
+    });
+    const badges = [...document.querySelectorAll(".react-flow__node .badge")]
+      .map((b) => ({ id: b.closest(".react-flow__node").getAttribute("data-id"), text: b.innerText.trim(), box: box(b.getBoundingClientRect()) }))
+      .filter((b) => b.box[2] - b.box[0] > 0.5);
     const zoom = new DOMMatrix(getComputedStyle(document.querySelector(".react-flow__viewport")).transform).a;
-    return { lines, nodes, names, labels, zoom };
+    return { lines, nodes, names, labels, titles, badges, zoom };
   });
 }
 
@@ -70,7 +86,8 @@ export async function untidy(page, process, { wait = true } = {}) {
     for (let at = node[id]?.parent; at && out.length < 50; at = node[at]?.parent) out.push(at);
     return out;
   };
-  const flowNode = (n) => !["artifact", "container"].includes(process.resolved[n.id]?.category);
+  // Lanes and pools lie under everything; all else is in the way of a flow, data objects and notes too.
+  const flowNode = (n) => process.resolved[n.id]?.category !== "container";
   const flows = new Set(g.edges.filter((e) => (e.kind ?? "bpmn:sequenceFlow") === "bpmn:sequenceFlow" || e.kind.startsWith("vsm:")).map((e) => e.id));
   const name = (e) => `${e.source} -> ${e.target}`;
   const out = [];
@@ -101,7 +118,14 @@ export async function untidy(page, process, { wait = true } = {}) {
     for (const label of m.labels) {
       if (line.pts.some((p) => inside(p, label.box, 1))) out.push(`${name(e)} runs through the label '${label.text}'`);
     }
+    for (const title of m.titles) {
+      if (line.pts.some((p) => inside(p, title.box, 0.5))) out.push(`${name(e)} runs through the title of '${title.id}'`);
+    }
+    for (const badge of m.badges) {
+      if (line.pts.some((p) => inside(p, badge.box, 0.5))) out.push(`${name(e)} runs through the badge '${badge.text}' of '${badge.id}'`);
+    }
   }
+  for (const pair of together(m, g, flows)) out.push(`${pair} are drawn as one line`);
   m.labels.forEach((a, i) => {
     for (const b of m.labels.slice(i + 1)) if (overlap(a.box, b.box, 1)) out.push(`the labels '${a.text}' and '${b.text}' overlap`);
     for (const b of m.names) if (overlap(a.box, b.box, 1)) out.push(`the label '${a.text}' sits on the name of '${b.id}'`);
@@ -109,5 +133,70 @@ export async function untidy(page, process, { wait = true } = {}) {
   m.names.forEach((a, i) => {
     for (const b of m.names.slice(i + 1)) if (a.id !== b.id && overlap(a.box, b.box, 1)) out.push(`the names of '${a.id}' and '${b.id}' overlap`);
   });
+  for (const title of m.titles) {
+    for (const a of m.labels) if (overlap(a.box, title.box, 1)) out.push(`the label '${a.text}' sits on the title of '${title.id}'`);
+    for (const a of m.names) if (overlap(a.box, title.box, 1)) out.push(`the name of '${a.id}' sits on the title of '${title.id}'`);
+  }
+  for (const badge of m.badges) {
+    for (const a of m.labels) if (overlap(a.box, badge.box, 1)) out.push(`the label '${a.text}' sits on the badge '${badge.text}' of '${badge.id}'`);
+  }
   return [...new Set(out)];
+}
+
+// Two lines as the browser drew them, point by point (a point every 1.5px along each).
+// They run as one where a stretch of one lies on the other; they cross where one passes from one
+// side of the other to the other side. Flows that leave a node by the same side, or arrive at one
+// by the same side, are one line from there on: that is how a split and a merge are drawn.
+// What carries the work from one node to the next. The information flows of a value stream, like
+// associations and message flows, may cross what they like.
+const CARRIES = new Set(["bpmn:sequenceFlow", "vsm:push", "vsm:pull", "vsm:shipment"]);
+
+function meet(m, g, flows) {
+  const lines = g.edges.filter((e) => flows.has(e.id) && CARRIES.has(e.kind ?? "bpmn:sequenceFlow")).map((e) => ({ e, pts: m.lines.find((l) => l.id === e.id)?.pts })).filter((l) => l.pts);
+  const near = 3 * m.zoom;
+  const far = (p, q) => Math.max(Math.abs(p[0] - q[0]), Math.abs(p[1] - q[1]));
+  const out = { together: [], crossings: [] };
+  lines.forEach((a, i) => {
+    for (const b of lines.slice(i + 1)) {
+      const name = `${a.e.source} -> ${a.e.target} and ${b.e.source} -> ${b.e.target}`;
+      const ends = [];
+      if (far(a.pts[0], b.pts[0]) < near) ends.push(a.pts[0]);
+      if (far(a.pts.at(-1), b.pts.at(-1)) < near) ends.push(a.pts.at(-1));
+      // The runs of points of `a` that lie on `b`.
+      const on = a.pts.map((p) => b.pts.some((q) => far(p, q) < near));
+      let run = [];
+      const runs = [];
+      a.pts.forEach((p, k) => {
+        if (on[k]) run.push(p);
+        if ((!on[k] || k === a.pts.length - 1) && run.length) {
+          runs.push(run);
+          run = [];
+        }
+      });
+      for (const r of runs) {
+        const long = (r.length - 1) * 1.5 > 4 * near;
+        const fromAnEnd = ends.some((end) => far(r[0], end) < 2 * near || far(r.at(-1), end) < 2 * near);
+        if (long && !fromAnEnd) out.together.push(name);
+        // A short run away from the ends: the lines meet there, at a crossing or a touch.
+        if (!long && !ends.some((end) => far(r[0], end) < 4 * near)) {
+          const mid = r[Math.floor(r.length / 2)];
+          out.crossings.push(`${a.e.source} -> ${a.e.target} crosses ${b.e.source} -> ${b.e.target} at ${Math.round(mid[0])}, ${Math.round(mid[1])}`);
+        }
+      }
+    }
+  });
+  return out;
+}
+
+function together(m, g, flows) {
+  return [...new Set(meet(m, g, flows).together)];
+}
+
+/** The flows that cross on the page, in words: none where the layout found a way around. */
+export async function crossings(page, process) {
+  await drawn(page);
+  const m = await measure(page);
+  const g = process.graph;
+  const flows = new Set(g.edges.filter((e) => (e.kind ?? "bpmn:sequenceFlow") === "bpmn:sequenceFlow" || e.kind.startsWith("vsm:")).map((e) => e.id));
+  return meet(m, g, flows).crossings;
 }

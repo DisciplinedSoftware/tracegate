@@ -467,14 +467,65 @@ fn through(line: &[(f64, f64)], r: Rect) -> bool {
 
 /// Whether a right-angled line passes through the inside of a node (touching its border does not count).
 fn passes_through(line: &[(f64, f64)], p: Position, s: Size) -> bool {
-    const INSET: f64 = 3.0;
-    through(line, (p.x + INSET, p.y + INSET, p.x + s.width - INSET, p.y + s.height - INSET))
+    through(line, grow(rect(p, s), -INSET))
 }
 
 type Block = (Position, Size);
 
-fn block(r: Rect) -> Block {
-    (Position { x: r.0, y: r.1 }, Size { width: r.2 - r.0, height: r.3 - r.1 })
+const INSET: f64 = 3.0;
+
+fn grow(r: Rect, by: f64) -> Rect {
+    (r.0 - by, r.1 - by, r.2 + by, r.3 + by)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WallKind {
+    /// A node the flow has nothing to do with.
+    Node,
+    /// The action a boundary event at one end of the flow sits on: the line starts on its border.
+    Host,
+    /// A name or a title. Its box is a generous guess, so a line may cut its corner.
+    Text,
+}
+
+/// How much room a line leaves around what it is led past: all of it, just enough not to touch
+/// (where there is no way with all of it), or none to speak of (through a gap between two nodes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Room {
+    All,
+    Little,
+    None,
+}
+
+/// Something a flow keeps out of, and the room it leaves around it.
+#[derive(Clone, Copy, Debug)]
+struct Wall {
+    rect: Rect,
+    kind: WallKind,
+}
+
+impl Wall {
+    fn text(rect: Rect) -> Wall {
+        Wall { rect, kind: WallKind::Text }
+    }
+    /// Whether a line comes closer than it should: through the thing, or through the band
+    /// around a node where its badges hang.
+    fn hit(&self, line: &[(f64, f64)]) -> bool {
+        through(line, grow(self.rect, if self.kind == WallKind::Node { BAND - 0.5 } else { -INSET }))
+    }
+    /// The room a line led around it leaves, and how far beside it such a line passes.
+    fn room(&self, room: Room) -> (f64, f64) {
+        match (self.kind, room) {
+            (WallKind::Node, Room::All) => (BAND, 20.0),
+            (WallKind::Node, Room::Little) => (4.0, 8.0),
+            (WallKind::Node, Room::None) => (1.5, 3.0),
+            (WallKind::Host, Room::None) => (0.0, 3.0),
+            (WallKind::Host, _) => (0.0, 8.0),
+            (WallKind::Text, Room::All) => (6.0, 10.0),
+            (WallKind::Text, Room::Little) => (0.0, 4.0),
+            (WallKind::Text, Room::None) => (0.0, 2.0),
+        }
+    }
 }
 
 fn ancestors(g: &Graph, id: &str) -> Vec<String> {
@@ -490,31 +541,38 @@ fn ancestors(g: &Graph, id: &str) -> Vec<String> {
     out
 }
 
-/// The nodes a flow between `source` and `target` should keep out of: every placed flow node except
-/// the two ends, what they sit inside, what sits inside them, and the boundary events on them.
+/// The nodes a flow between `source` and `target` should keep out of: every placed node (lanes
+/// and pools apart) except the two ends, what they sit inside, what sits inside them, and the
+/// boundary events on them.
 fn obstacles<'g>(g: &'g Graph, source: &str, target: &str) -> Vec<&'g Node> {
     let around: Vec<String> = [source, target].iter().flat_map(|id| ancestors(g, id)).collect();
     g.nodes
         .iter()
-        .filter(|n| n.role().is_flow() && n.position.is_some())
+        .filter(|n| n.role() != Role::Container && n.position.is_some())
         .filter(|n| n.id != source && n.id != target && !around.contains(&n.id))
         .filter(|n| !ancestors(g, &n.id).iter().any(|a| a == source || a == target))
         .filter(|n| !n.attached_to.as_deref().is_some_and(|host| host == source || host == target))
         .collect()
 }
 
-/// What a flow between `source` and `target` keeps out of: the nodes it has nothing to do with,
-/// and their names where those are written beside the shape (on the sides given, else the usual one).
-fn blocks(g: &Graph, source: &str, target: &str, sides: &NameSides) -> Vec<Block> {
+/// What a flow keeps out of: the nodes it has nothing to do with, their names where those are
+/// written beside the shape (on the sides given, else the usual one), and the titles of the frames.
+fn walls(g: &Graph, e: &Edge, sides: &NameSides) -> Vec<Wall> {
     let mut out = Vec::new();
-    for n in obstacles(g, source, target) {
+    for n in obstacles(g, &e.source, &e.target) {
         let Some(p) = n.position else { continue };
-        out.push((p, n.size()));
+        out.push(Wall { rect: rect(p, n.size()), kind: if hosts(g, e, n) { WallKind::Host } else { WallKind::Node } });
         if let Some((_, name)) = name_on(g, n, sides.get(n.id.as_str()).copied().unwrap_or(name_sides(n)[0])) {
-            out.push(block(name));
+            out.push(Wall::text(name));
         }
     }
+    out.extend(title_boxes(g).into_iter().map(|(_, r)| Wall::text(r)));
     out
+}
+
+/// Whether a boundary event at one end of the edge sits on this node: the line starts on its border.
+fn hosts(g: &Graph, e: &Edge, n: &Node) -> bool {
+    [&e.source, &e.target].iter().any(|end| g.node(end).is_some_and(|b| b.attached_to.as_deref() == Some(n.id.as_str())))
 }
 
 fn ends(g: &Graph, e: &Edge) -> Option<(Block, Block)> {
@@ -564,15 +622,15 @@ const OTHER_SIDES: &[(&str, &str)] = &[
 const CLEAR: f64 = 30.0;
 
 /// How far out a line under (`below`) or over the two ends could run to pass just beyond each of
-/// the nodes that lie between them, nearest first.
-fn detours(s: Block, t: Block, below: bool, blocks: &[Block]) -> Vec<f64> {
+/// the things that lie between them, nearest first.
+fn detours(s: Block, t: Block, below: bool, walls: &[Wall]) -> Vec<f64> {
     let side = if below { "bottom" } else { "top" };
     let (a, b) = (side_point(s.0, s.1, side), side_point(t.0, t.1, side));
     let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
-    let mut out: Vec<f64> = blocks
+    let mut out: Vec<f64> = walls
         .iter()
-        .filter(|(p, size)| p.x < x1 && p.x + size.width > x0)
-        .map(|(p, size)| if below { p.y + size.height + CLEAR - a.1.max(b.1) } else { a.1.min(b.1) - (p.y - CLEAR) })
+        .filter(|w| w.rect.0 < x1 && w.rect.2 > x0)
+        .map(|w| if below { w.rect.3 + CLEAR - a.1.max(b.1) } else { a.1.min(b.1) - (w.rect.1 - CLEAR) })
         .filter(|d| *d > usual_detour(a, b))
         .map(f64::round)
         .collect();
@@ -583,13 +641,13 @@ fn detours(s: Block, t: Block, below: bool, blocks: &[Block]) -> Vec<f64> {
 }
 
 /// The sides, and for a line around something how far out it runs, that take a flow from one
-/// node to the other through as few other nodes as possible. The usual sides win when they are clear.
+/// node to the other past as few other nodes as possible. The usual sides win when they are clear.
 fn clear_sides(g: &Graph, e: &Edge, usual: (&'static str, &'static str)) -> ((&'static str, &'static str), Option<f64>) {
     let Some((s, t)) = ends(g, e) else { return (usual, None) };
-    let blocks = blocks(g, &e.source, &e.target, &NameSides::new());
+    let walls = walls(g, e, &NameSides::new());
     let through = |sides: (&str, &str), detour: Option<f64>| {
         let line = route(s, t, sides.0, sides.1, detour);
-        blocks.iter().filter(|(p, size)| passes_through(&line, *p, *size)).count()
+        walls.iter().filter(|w| w.hit(&line)).count()
     };
     let mut best = (through(usual, None), usual, None);
     if best.0 == 0 {
@@ -610,7 +668,7 @@ fn clear_sides(g: &Graph, e: &Edge, usual: (&'static str, &'static str)) -> ((&'
         }
     }
     for (sides, below) in [(("bottom", "bottom"), true), (("top", "top"), false)] {
-        for detour in detours(s, t, below, &blocks) {
+        for detour in detours(s, t, below, &walls) {
             if consider(sides, Some(detour)) {
                 return (best.1, best.2);
             }
@@ -630,29 +688,85 @@ fn normal(side: &str) -> (f64, f64) {
     }
 }
 
-/// A right-angled line from one node side to another that keeps `margin` away from every block and
-/// from the two nodes themselves, with as few corners and as little length as that allows: the
-/// shortest way over the grid of lines that pass `pass` beside each box. None when there is no
+/// A line that is already drawn, as the flow being led past it sees it: its stretches, and
+/// whether the flow may run along each (out of a common start, or into a common end).
+struct Laid<'a> {
+    line: &'a [(f64, f64)],
+    stretches: Vec<(Stretch, bool)>,
+}
+
+/// What a line is asked to keep to.
+struct Ask<'a> {
+    walls: &'a [Wall],
+    laid: &'a [Laid<'a>],
+    room: Room,
+    /// Running along another line is dear instead of forbidden.
+    shares: bool,
+    /// Running through a node is dear instead of forbidden: for a side that is walled in.
+    soft: bool,
+    /// How far the line runs straight out of a node, and into one, before it may turn.
+    stub: f64,
+}
+
+const BEND: u64 = 500;
+/// Crossing another flow: worth a way around of some bends and a few hundred pixels, not more.
+const CROSS: u64 = 2_500;
+const SHARE: u64 = 30_000;
+const NO_WAY: u64 = u64::MAX / 8;
+/// How far beside a line that is already drawn another one runs.
+const BESIDE: f64 = 12.0;
+
+/// A right-angled line from one node side to another that keeps out of every wall and off the
+/// two nodes themselves, does not run along a line that is already drawn and crosses as few of
+/// them as it can, with as few corners and as little length as that allows: the cheapest way
+/// over the grid of lines that pass beside each box and each drawn line. None when there is no
 /// such way (a side that is walled in).
-fn way_around(s: Block, t: Block, sides: (&str, &str), blocks: &[Block], margin: f64, pass: f64) -> Option<Vec<(f64, f64)>> {
+fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask) -> Option<Vec<(f64, f64)>> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
-    const STUB: f64 = 20.0;
-    const BEND: u64 = 500;
     let (a, b) = (side_point(s.0, s.1, sides.0), side_point(t.0, t.1, sides.1));
     let (da, db) = (normal(sides.0), normal(sides.1));
-    let a1 = (a.0 + da.0 * STUB, a.1 + da.1 * STUB);
-    let b1 = (b.0 + db.0 * STUB, b.1 + db.1 * STUB);
-    let boxes: Vec<Rect> = blocks.iter().chain([&s, &t]).map(|(p, size)| rect(*p, *size)).collect();
-    let walls: Vec<Rect> = boxes.iter().map(|r| (r.0 - margin, r.1 - margin, r.2 + margin, r.3 + margin)).collect();
-    let inside = |p: (f64, f64)| walls.iter().any(|w| p.0 > w.0 && p.0 < w.2 && p.1 > w.1 && p.1 < w.3);
-    if inside(a1) || inside(b1) {
+    let a1 = (a.0 + da.0 * ask.stub, a.1 + da.1 * ask.stub);
+    let b1 = (b.0 + db.0 * ask.stub, b.1 + db.1 * ask.stub);
+    let own = [s, t].map(|(p, size)| Wall { rect: rect(p, size), kind: WallKind::Node });
+    // Each wall as wide as the room around it, and how far beside the thing a line passes.
+    let boxes: Vec<(Rect, f64)> = ask
+        .walls
+        .iter()
+        .chain(&own)
+        .map(|w| {
+            let (margin, pass) = w.room(ask.room);
+            (grow(w.rect, margin), pass - margin)
+        })
+        .collect();
+    // Where the line has to squeeze past a node it still keeps its distance wherever it can:
+    // the band around each node is dear, and the grid has the lines that pass well clear of it.
+    let bands: Vec<Rect> = if ask.room == Room::All {
+        Vec::new()
+    } else {
+        ask.walls.iter().filter(|w| w.kind == WallKind::Node).map(|w| grow(w.rect, BAND)).collect()
+    };
+    let inside = |p: (f64, f64)| boxes.iter().any(|(w, _)| p.0 > w.0 && p.0 < w.2 && p.1 > w.1 && p.1 < w.3);
+    if !ask.soft && (inside(a1) || inside(b1)) {
         return None;
     }
-    let (mut xs, mut ys) = (vec![a1.0, b1.0], vec![a1.1, b1.1]);
-    for r in &boxes {
-        xs.extend([r.0 - pass, r.2 + pass]);
-        ys.extend([r.1 - pass, r.3 + pass]);
+    // The grid: the two ends, halfway between them (where the usual line turns), beside every
+    // box, and beside every line that is already drawn.
+    let (mut xs, mut ys) = (vec![a1.0, b1.0, (a.0 + b.0) / 2.0], vec![a1.1, b1.1, (a.1 + b.1) / 2.0]);
+    for (r, beyond) in &boxes {
+        xs.extend([r.0 - beyond, r.2 + beyond]);
+        ys.extend([r.1 - beyond, r.3 + beyond]);
+    }
+    for r in &bands {
+        xs.extend([r.0 - 8.0, r.2 + 8.0]);
+        ys.extend([r.1 - 8.0, r.3 + 8.0]);
+    }
+    for (stretch, _) in ask.laid.iter().flat_map(|l| &l.stretches) {
+        if level(stretch) {
+            ys.extend([stretch.0.1 - BESIDE, stretch.0.1 + BESIDE]);
+        } else {
+            xs.extend([stretch.0.0 - BESIDE, stretch.0.0 + BESIDE]);
+        }
     }
     for v in [&mut xs, &mut ys] {
         v.sort_by(|p, q| p.partial_cmp(q).unwrap());
@@ -662,10 +776,86 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), blocks: &[Block], margin:
     let (nx, ny) = (xs.len(), ys.len());
     let start = (index(&xs, a1.0)?, index(&ys, a1.1)?);
     let goal = (index(&xs, b1.0)?, index(&ys, b1.1)?);
-    let blocked = |p: (f64, f64), q: (f64, f64)| {
-        let (x0, x1, y0, y1) = (p.0.min(q.0), p.0.max(q.0), p.1.min(q.1), p.1.max(q.1));
-        walls.iter().any(|w| x0 < w.2 && x1 > w.0 && y0 < w.3 && y1 > w.1)
+
+    // What each step of the grid costs beyond its length: `level[ix * ny + iy]` for the step from
+    // column ix to the next in row iy, `upright[ix * ny + iy]` for the step from row iy to the next.
+    let mut level_cost = vec![0u64; nx * ny];
+    let mut upright_cost = vec![0u64; nx * ny];
+    // The steps of one direction that overlap a span: those from index `from` up to `to`.
+    let steps = |v: &[f64], low: f64, high: f64| {
+        let from = v.partition_point(|x| *x <= low).saturating_sub(1);
+        let to = v.partition_point(|x| *x < high).min(v.len().saturating_sub(1));
+        from..to
     };
+    // The grid lines strictly within a span.
+    let within =
+        |v: &[f64], low: f64, high: f64| v.partition_point(|x| *x <= low + 0.25)..v.partition_point(|x| *x < high - 0.25);
+    let dear = |cost: &mut u64, by: u64| *cost = cost.saturating_add(by).min(NO_WAY);
+    for (w, _) in &boxes {
+        for iy in within(&ys, w.1, w.3) {
+            for ix in steps(&xs, w.0, w.2) {
+                let inside = xs[ix + 1].min(w.2) - xs[ix].max(w.0);
+                dear(&mut level_cost[ix * ny + iy], if ask.soft { (inside * 500.0) as u64 } else { NO_WAY });
+            }
+        }
+        for ix in within(&xs, w.0, w.2) {
+            for iy in steps(&ys, w.1, w.3) {
+                let inside = ys[iy + 1].min(w.3) - ys[iy].max(w.1);
+                dear(&mut upright_cost[ix * ny + iy], if ask.soft { (inside * 500.0) as u64 } else { NO_WAY });
+            }
+        }
+    }
+    for w in &bands {
+        for iy in within(&ys, w.1, w.3) {
+            for ix in steps(&xs, w.0, w.2) {
+                dear(&mut level_cost[ix * ny + iy], ((xs[ix + 1].min(w.2) - xs[ix].max(w.0)) * 40.0) as u64);
+            }
+        }
+        for ix in within(&xs, w.0, w.2) {
+            for iy in steps(&ys, w.1, w.3) {
+                dear(&mut upright_cost[ix * ny + iy], ((ys[iy + 1].min(w.3) - ys[iy].max(w.1)) * 40.0) as u64);
+            }
+        }
+    }
+    let along = if ask.shares { SHARE } else { NO_WAY };
+    for (stretch, free) in ask.laid.iter().flat_map(|l| &l.stretches) {
+        let (x0, x1) = (stretch.0.0.min(stretch.1.0), stretch.0.0.max(stretch.1.0));
+        let (y0, y1) = (stretch.0.1.min(stretch.1.1), stretch.0.1.max(stretch.1.1));
+        if *free {
+            continue;
+        }
+        if level(stretch) {
+            for iy in within(&ys, y0 - NEAR, y0 + NEAR) {
+                for ix in steps(&xs, x0, x1) {
+                    if xs[ix + 1].min(x1) - xs[ix].max(x0) > 1.0 {
+                        dear(&mut level_cost[ix * ny + iy], along);
+                    }
+                }
+            }
+            // The step that takes a line across: the one that ends on it or passes over it.
+            let above = ys.partition_point(|y| *y < y0);
+            if above >= 1 && above < ny {
+                for ix in xs.partition_point(|x| *x < x0 - 0.5)..xs.partition_point(|x| *x <= x1 + 0.5) {
+                    dear(&mut upright_cost[ix * ny + above - 1], CROSS);
+                }
+            }
+        } else {
+            for ix in within(&xs, x0 - NEAR, x0 + NEAR) {
+                for iy in steps(&ys, y0, y1) {
+                    if ys[iy + 1].min(y1) - ys[iy].max(y0) > 1.0 {
+                        dear(&mut upright_cost[ix * ny + iy], along);
+                    }
+                }
+            }
+            let before = xs.partition_point(|x| *x < x0);
+            if before >= 1 && before < nx {
+                for iy in ys.partition_point(|y| *y < y0 - 0.5)..ys.partition_point(|y| *y <= y1 + 0.5) {
+                    dear(&mut level_cost[(before - 1) * ny + iy], CROSS);
+                }
+            }
+        }
+    }
+
     // Directions: right, down, left, up.
     const STEP: [(i64, i64); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
     let dir_of = |d: (f64, f64)| STEP.iter().position(|s| (s.0 as f64, s.1 as f64) == d).unwrap_or(0);
@@ -674,11 +864,13 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), blocks: &[Block], margin:
     let mut from = vec![usize::MAX; nx * ny * 4];
     let first = state(start.0, start.1, dir_of(da));
     best[first] = 0;
-    let mut heap = BinaryHeap::from([Reverse((0u64, first))]);
+    // The straight way to the goal is the least any way from here still costs: looked at first.
+    let least = |ix: usize, iy: usize| (((xs[ix] - b1.0).abs() + (ys[iy] - b1.1).abs()) * 10.0).floor() as u64;
+    let mut heap = BinaryHeap::from([Reverse((least(start.0, start.1), 0u64, first))]);
     // The line arrives against the way the target side faces.
     let arriving = (dir_of(db) + 2) % 4;
     let mut end = None;
-    while let Some(Reverse((cost, at))) = heap.pop() {
+    while let Some(Reverse((_, cost, at))) = heap.pop() {
         if cost > best[at] {
             continue;
         }
@@ -699,7 +891,7 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), blocks: &[Block], margin:
                 if cost + turn < best[to] {
                     best[to] = cost + turn;
                     from[to] = at;
-                    heap.push(Reverse((cost + turn, to)));
+                    heap.push(Reverse((cost + turn, cost + turn, to)));
                 }
                 continue;
             }
@@ -708,16 +900,18 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), blocks: &[Block], margin:
                 continue;
             }
             let (jx, jy) = (jx as usize, jy as usize);
-            let (p, q) = ((xs[ix], ys[iy]), (xs[jx], ys[jy]));
-            if blocked(p, q) {
+            let extra = if jy == iy { level_cost[ix.min(jx) * ny + iy] } else { upright_cost[ix * ny + iy.min(jy)] };
+            if extra >= NO_WAY {
                 continue;
             }
+            let (p, q) = ((xs[ix], ys[iy]), (xs[jx], ys[jy]));
             let length = (((q.0 - p.0).abs() + (q.1 - p.1).abs()) * 10.0).round() as u64;
             let to = state(jx, jy, next);
-            if cost + length + turn < best[to] {
-                best[to] = cost + length + turn;
+            let reached = cost + length + turn + extra;
+            if reached < best[to] {
+                best[to] = reached;
                 from[to] = at;
-                heap.push(Reverse((cost + length + turn, to)));
+                heap.push(Reverse((reached + least(jx, jy), reached, to)));
             }
         }
     }
@@ -749,40 +943,133 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), blocks: &[Block], margin:
 }
 
 /// Whether a line of the usual shape between these sides is one to draw: it leaves and arrives
-/// the way its sides face and runs through neither a block nor its own two nodes.
-fn tidy_line(line: &[(f64, f64)], s: Block, t: Block, sides: (&str, &str), blocks: &[Block]) -> bool {
-    faces(line[0], line[line.len() - 1], sides) && !blocks.iter().chain([&s, &t]).any(|(p, size)| passes_through(line, *p, *size))
+/// the way its sides face, keeps out of every wall and runs through neither of its own two nodes.
+fn tidy_line(line: &[(f64, f64)], s: Block, t: Block, sides: (&str, &str), walls: &[Wall]) -> bool {
+    faces(line[0], line[line.len() - 1], sides)
+        && !walls.iter().any(|w| w.hit(line))
+        && ![s, t].iter().any(|(p, size)| passes_through(line, *p, *size))
 }
 
 /// The line of one edge, keeping its two sides: of the usual shape where that is clear of the
-/// nodes the edge has nothing to do with (with the detour the edge keeps, if that is clear), else
-/// further out, else around whatever is in the way. Connections that are not flows (message flows,
-/// associations) may cross what they like, but get a line around their own two nodes when their
-/// sides do not face each other.
-fn line_for(g: &Graph, e: &Edge, names: &NameSides) -> Option<Vec<(f64, f64)>> {
+/// nodes the edge has nothing to do with and of the flows already drawn (`drawn`; with the detour
+/// the edge keeps, if that is clear), else further out, else around whatever is in the way.
+/// Where there is no clear way at all (a side that is walled in), the way that runs through the
+/// least. Connections that are not flows (message flows, associations) may cross what they like,
+/// but get a line around their own two nodes when their sides do not face each other.
+fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f64)>)]) -> Option<Vec<(f64, f64)>> {
     let (s, t) = ends(g, e)?;
     let sides = sides_of(e);
     let flow = e.is_flow();
-    let blocks = if flow { blocks(g, &e.source, &e.target, names) } else { Vec::new() };
+    let walls = if flow { walls(g, e, names) } else { Vec::new() };
+    let laid: Vec<Laid> = drawn
+        .iter()
+        .filter(|_| flow)
+        .map(|(i, line)| {
+            let other = &g.edges[*i];
+            let mut stretches: Vec<(Stretch, bool)> = line.windows(2).map(|w| ((w[0], w[1]), false)).collect();
+            let last = stretches.len().saturating_sub(1);
+            // Flows that leave a node by the same side run out of it as one line, and flows that
+            // arrive by the same side run into it as one.
+            if other.source == e.source && sides_of(other).0 == sides.0 {
+                stretches[0].1 = true;
+            }
+            if other.target == e.target && sides_of(other).1 == sides.1 {
+                stretches[last].1 = true;
+            }
+            // A flow that arrives where another leaves (the sides were set so by hand) cannot but
+            // run along it for the first steps.
+            let short = |from: (f64, f64), to: (f64, f64)| {
+                let length = (to.0 - from.0).abs() + (to.1 - from.1).abs();
+                let part = (20.0 / length.max(1.0)).min(1.0);
+                (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part)
+            };
+            if other.source == e.target && sides_of(other).0 == sides.1 && !stretches[0].1 {
+                let (from, to) = stretches[0].0;
+                let cut = short(from, to);
+                stretches[0].0 = (cut, to);
+                stretches.insert(0, ((from, cut), true));
+            }
+            let last = stretches.len() - 1;
+            if other.target == e.source && sides_of(other).1 == sides.0 && !stretches[last].1 {
+                let (from, to) = stretches[last].0;
+                let cut = short(to, from);
+                stretches[last].0 = (from, cut);
+                stretches.push(((cut, to), true));
+            }
+            Laid { line, stretches }
+        })
+        .collect();
+    let apart = |line: &[(f64, f64)]| {
+        laid.iter().all(|other| {
+            let (shared, crossing) = conflicts(line, other.line);
+            shared.is_empty() && crossing.is_empty()
+        })
+    };
     let kept = e.data.get(DETOUR).and_then(Value::as_f64).filter(|d| *d > 0.0);
     let usual = |detour: Option<f64>| route(s, t, sides.0, sides.1, detour);
     if e.source != e.target {
         for detour in [kept, None] {
             let line = usual(detour);
-            if tidy_line(&line, s, t, sides, &blocks) {
+            if tidy_line(&line, s, t, sides, &walls) && apart(&line) {
                 return Some(line);
             }
         }
         if flow && sides.0 == sides.1 && matches!(sides.0, "bottom" | "top") {
-            let further = detours(s, t, sides.0 == "bottom", &blocks).into_iter().map(|d| usual(Some(d)));
-            if let Some(line) = further.into_iter().find(|line| tidy_line(line, s, t, sides, &blocks)) {
+            let further = detours(s, t, sides.0 == "bottom", &walls).into_iter().map(|d| usual(Some(d)));
+            if let Some(line) = further.into_iter().find(|line| tidy_line(line, s, t, sides, &walls) && apart(line)) {
                 return Some(line);
             }
         }
     }
-    way_around(s, t, sides, &blocks, 12.0, 20.0)
-        .or_else(|| way_around(s, t, sides, &blocks, 4.0, 8.0))
-        .or_else(|| Some(usual(kept)))
+    // With all the room, then with little, then through the gap two nodes leave; then the same
+    // along another line if it must be: each with a shorter way out of the node where the usual
+    // one is shut.
+    let rooms: [(Room, &[f64]); 3] = [(Room::All, &[20.0]), (Room::Little, &[20.0, 8.0]), (Room::None, &[8.0, 3.0])];
+    for shares in [false, true] {
+        if shares && laid.is_empty() {
+            break; // nothing to run along: the same question as before
+        }
+        for (room, stubs) in rooms {
+            for stub in stubs {
+                let ask = Ask { walls: &walls, laid: &laid, room, shares, soft: false, stub: *stub };
+                if let Some(line) = way_around(s, t, sides, &ask) {
+                    return Some(line);
+                }
+            }
+        }
+    }
+    // A side that is walled in: there is no line that runs through nothing. The usual one, unless
+    // another runs through less.
+    let through = |line: &[(f64, f64)]| walls.iter().filter(|w| w.hit(line)).count();
+    let plain = usual(kept);
+    let ask = Ask { walls: &walls, laid: &laid, room: Room::None, shares: true, soft: true, stub: 3.0 };
+    match way_around(s, t, sides, &ask) {
+        Some(line) if through(&line) < through(&plain) => Some(line),
+        _ => Some(plain),
+    }
+}
+
+/// The line of every edge. Each flow alone first; then, the shortest first, every flow that
+/// would run along another or cross one is led past those that are already drawn.
+fn all_lines(g: &Graph, names: &NameSides) -> Vec<(usize, Vec<(f64, f64)>)> {
+    let mut lines: Vec<(usize, Vec<(f64, f64)>)> =
+        g.edges.iter().enumerate().filter_map(|(i, e)| line_for(g, e, names, &[]).map(|l| (i, l))).collect();
+    let length = |line: &[(f64, f64)]| line.windows(2).map(|w| (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs()).sum::<f64>();
+    let mut order: Vec<usize> = (0..lines.len()).filter(|n| g.edges[lines[*n].0].is_flow()).collect();
+    order.sort_by(|p, q| length(&lines[*p].1).partial_cmp(&length(&lines[*q].1)).unwrap().then(p.cmp(q)));
+    let mut drawn: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
+    for n in order {
+        let (i, line) = &lines[n];
+        let clash = drawn.iter().any(|(_, other)| {
+            let (shared, crossing) = conflicts(line, other);
+            !shared.is_empty() || !crossing.is_empty()
+        });
+        if clash && let Some(better) = line_for(g, &g.edges[*i], names, &drawn) {
+            lines[n].1 = better;
+        }
+        drawn.push(lines[n].clone());
+    }
+    lines
 }
 
 // ------------------------------------------------------------------ names
@@ -857,11 +1144,28 @@ fn name_sides(n: &Node) -> &'static [&'static str] {
     }
 }
 
+/// The other shapes whose name is written beside them: data objects, data stores, and the
+/// inventories and supermarkets of a value stream.
+fn named_beside(n: &Node) -> bool {
+    matches!(n.kind.as_str(), "bpmn:dataObject" | "bpmn:dataStore" | "vsm:inventory" | "vsm:supermarket")
+}
+
 /// How many characters the diagram writes under the name of an event to say what it is about:
 /// "after 10m", "message 'paid'", "error DISK", "signal ping, timer PT5S". Nothing for an event
 /// without a type, and for cancel, terminate and compensation events.
 fn note_length(n: &Node) -> usize {
     let length = |key: &str| n.data_str(key).chars().count();
+    if named_beside(n) {
+        // "40 pcs · 2d" under an inventory; nothing under a data object.
+        let length = |key: &str| match n.data.get(key) {
+            Some(Value::String(text)) => text.chars().count(),
+            Some(Value::Null) | None => 0,
+            Some(other) => other.to_string().chars().count(),
+        };
+        let (quantity, wait) = (length("quantity"), length("wait_time"));
+        let stores = n.kind.starts_with("vsm:");
+        return if stores { quantity + wait + if quantity > 0 && wait > 0 { 3 } else { 0 } } else { 0 };
+    }
     if let Some(parts) = n.data.get("events").and_then(Value::as_array).filter(|parts| !parts.is_empty()) {
         let text = |part: &Value, key: &str| part.get(key).and_then(Value::as_str).unwrap_or_default().chars().count();
         let each = parts.iter().map(|part| match part.get("event_type").and_then(Value::as_str).unwrap_or_default() {
@@ -884,15 +1188,15 @@ fn note_length(n: &Node) -> usize {
 /// None for a node that carries its name inside, or has nothing to say.
 fn name_size(n: &Node) -> Option<(f64, f64)> {
     let event = matches!(n.role(), Role::Start | Role::End | Role::Event | Role::Boundary);
-    if !event && !n.role().is_gate() {
+    if !event && !n.role().is_gate() && !named_beside(n) {
         return None;
     }
     let boundary = n.role() == Role::Boundary;
     let room = if boundary { 96.0 } else { 130.0 };
     let (char_width, line) = if boundary { (NAME_CHAR * 10.5 / 11.5, NOTE_LINE) } else { (NAME_CHAR, NAME_LINE) };
     let name = n.name.trim().chars().count() as f64 * char_width;
-    // An event with a type says what it is about under its name.
-    let note = if event { note_length(n) as f64 * NOTE_CHAR } else { 0.0 };
+    // An event with a type says what it is about under its name, a store how much it holds.
+    let note = if event || named_beside(n) { note_length(n) as f64 * NOTE_CHAR } else { 0.0 };
     if name == 0.0 && note == 0.0 {
         return None;
     }
@@ -932,6 +1236,37 @@ fn name_on(g: &Graph, n: &Node, side: &str) -> Option<(Place, Rect)> {
     };
     let on_diagram = Place { x: p.x + place.x, y: p.y + place.y, ..place.clone() };
     Some((place, on_diagram.rect(size)))
+}
+
+/// Title of a sub-process drawn as a frame: 12px semi-bold in its upper left corner, on one line,
+/// cut to the width of the frame; after it, in regular weight, what kind of sub-process it is.
+const TITLE_CHAR: f64 = 7.3;
+const TITLE_LINE: f64 = 16.0;
+
+/// The box the title of a frame takes: of every sub-process that holds inner steps and is placed.
+fn title_box(g: &Graph, n: &Node) -> Option<Rect> {
+    if n.kind != "bpmn:subProcess" || g.children(&n.id).is_empty() {
+        return None;
+    }
+    let (p, s) = (n.position?, n.size());
+    let flavour = if n.is_event_sub() {
+        "event sub-process".len()
+    } else if n.is_transaction() {
+        "transaction".len()
+    } else if n.is_ad_hoc() {
+        "ad-hoc".len()
+    } else {
+        0
+    };
+    let width = n.name.trim().chars().count() as f64 * TITLE_CHAR + if flavour > 0 { 6.0 + flavour as f64 * 6.4 } else { 0.0 };
+    if width == 0.0 {
+        return None;
+    }
+    Some((p.x + 13.0, p.y + 9.0, p.x + 13.0 + width.min(s.width - 26.0), p.y + 9.0 + TITLE_LINE))
+}
+
+fn title_boxes(g: &Graph) -> Vec<(String, Rect)> {
+    g.nodes.iter().filter_map(|n| title_box(g, n).map(|r| (n.id.clone(), r))).collect()
 }
 
 /// Width and height of the name and the condition of an edge, one over the other.
@@ -1051,12 +1386,10 @@ pub struct Drawing {
 /// Nothing is moved and nothing is stored.
 pub fn drawing(g: &Graph) -> Drawing {
     let mut out = Drawing::default();
-    let all_lines = |names: &NameSides| -> Vec<(usize, Vec<(f64, f64)>)> {
-        g.edges.iter().enumerate().filter_map(|(i, e)| line_for(g, e, names).map(|l| (i, l))).collect()
-    };
+    let titles: Vec<Rect> = title_boxes(g).into_iter().map(|(_, r)| r).collect();
     // The lines keep out of the names and the names out of the lines: until neither moves.
     let mut names = NameSides::new();
-    let mut lines = all_lines(&names);
+    let mut lines = all_lines(g, &names);
     for _ in 0..4 {
         let usual_labels: Vec<Rect> = lines.iter().flat_map(|(i, l)| usual_label(g, &g.edges[*i], l)).map(|(_, r)| r).collect();
         let mut taken: Vec<Rect> = Vec::new();
@@ -1065,7 +1398,7 @@ pub fn drawing(g: &Graph) -> Drawing {
             let boxes = node_boxes(g, &[n.id.as_str()], Some(&n.id));
             let free = |r: Rect| {
                 !lines.iter().any(|(_, l)| through(l, r))
-                    && !boxes.iter().chain(&taken).chain(&usual_labels).any(|b| overlap(*b, r))
+                    && !boxes.iter().chain(&taken).chain(&usual_labels).chain(&titles).any(|b| overlap(*b, r))
             };
             let sides = name_sides(n);
             let side = sides.iter().copied().find(|s| name_on(g, n, s).is_some_and(|(_, r)| free(r))).unwrap_or(sides[0]);
@@ -1077,7 +1410,7 @@ pub fn drawing(g: &Graph) -> Drawing {
         if settled {
             break;
         }
-        lines = all_lines(&names);
+        lines = all_lines(g, &names);
     }
     let mut name_boxes: Vec<Rect> = Vec::new();
     for n in &g.nodes {
@@ -1088,6 +1421,9 @@ pub fn drawing(g: &Graph) -> Drawing {
             name_boxes.push(r);
         }
     }
+    for (id, r) in title_boxes(g) {
+        out.boxes.push((format!("the title of '{id}'"), r));
+    }
     let mut taken: Vec<Rect> = Vec::new();
     for (i, line) in &lines {
         let e = &g.edges[*i];
@@ -1095,7 +1431,8 @@ pub fn drawing(g: &Graph) -> Drawing {
         let Some(size) = label_size(e, f64::MAX) else { continue };
         let boxes = node_boxes(g, &[e.source.as_str(), e.target.as_str()], None);
         let free = |r: Rect| {
-            !lines.iter().any(|(_, l)| through(l, r)) && !boxes.iter().chain(&taken).chain(&name_boxes).any(|b| overlap(*b, r))
+            !lines.iter().any(|(_, l)| through(l, r))
+                && !boxes.iter().chain(&taken).chain(&name_boxes).chain(&titles).any(|b| overlap(*b, r))
         };
         let mut places = usual_label(g, e, line);
         if !places.iter().all(|(_, r)| free(*r)) {
@@ -1138,12 +1475,143 @@ pub fn crossed<'g>(g: &'g Graph, e: &Edge) -> Vec<&'g str> {
         .collect()
 }
 
+// ------------------------------------------------------------ line against line
+
+/// Two lines closer than this, side by side, read as one.
+const NEAR: f64 = 5.0;
+
+/// The room a flow leaves around a node it has nothing to do with: what is pinned on the corners
+/// of a node (notes, documents, where an item is) hangs this far over its border.
+pub const BAND: f64 = 12.0;
+
+type Stretch = ((f64, f64), (f64, f64));
+
+fn level(s: &Stretch) -> bool {
+    (s.0.1 - s.1.1).abs() < 0.5
+}
+
+/// The stretches over which two right-angled lines run along each other.
+fn together(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<Stretch> {
+    let mut out = Vec::new();
+    for p in a.windows(2).map(|w| (w[0], w[1])) {
+        for q in b.windows(2).map(|w| (w[0], w[1])) {
+            if level(&p) != level(&q) || (p.0 == p.1) || (q.0 == q.1) {
+                continue;
+            }
+            // Along: the coordinate the stretches run in; across: the one they keep.
+            let flat = level(&p);
+            let along = |c: (f64, f64)| if flat { c.0 } else { c.1 };
+            let across = |c: (f64, f64)| if flat { c.1 } else { c.0 };
+            if (across(p.0) - across(q.0)).abs() >= NEAR {
+                continue;
+            }
+            let from = along(p.0).min(along(p.1)).max(along(q.0).min(along(q.1)));
+            let to = along(p.0).max(along(p.1)).min(along(q.0).max(along(q.1)));
+            if to - from > 1.0 {
+                let at = across(p.0);
+                out.push(if level(&p) { ((from, at), (to, at)) } else { ((at, from), (at, to)) });
+            }
+        }
+    }
+    out
+}
+
+/// The points where two right-angled lines meet without running along each other.
+fn meetings(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for p in a.windows(2).map(|w| (w[0], w[1])) {
+        for q in b.windows(2).map(|w| (w[0], w[1])) {
+            if level(&p) == level(&q) || (p.0 == p.1) || (q.0 == q.1) {
+                continue;
+            }
+            let (h, v) = if level(&p) { (p, q) } else { (q, p) };
+            let (x, y) = (v.0.0, h.0.1);
+            if x >= h.0.0.min(h.1.0) - 0.5
+                && x <= h.0.0.max(h.1.0) + 0.5
+                && y >= v.0.1.min(v.1.1) - 0.5
+                && y <= v.0.1.max(v.1.1) + 0.5
+            {
+                out.push((x, y));
+            }
+        }
+    }
+    out
+}
+
+fn on_stretch(p: (f64, f64), s: &Stretch) -> bool {
+    p.0 >= s.0.0.min(s.1.0) - NEAR
+        && p.0 <= s.0.0.max(s.1.0) + NEAR
+        && p.1 >= s.0.1.min(s.1.1) - NEAR
+        && p.1 <= s.0.1.max(s.1.1) + NEAR
+}
+
+/// The ends two lines have in common: flows that leave one node by the same side run out of it
+/// as one line, and flows that arrive at one node by the same side run into it as one.
+fn common_ends(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() < 1.0 && (p.1 - q.1).abs() < 1.0;
+    let (a0, a1, b0, b1) = (a[0], a[a.len() - 1], b[0], b[b.len() - 1]);
+    let mut out = Vec::new();
+    if near(a0, b0) {
+        out.push(a0);
+    }
+    if near(a1, b1) {
+        out.push(a1);
+    }
+    out
+}
+
+/// How two lines get in each other's way: the stretches they share (beyond the one out of a
+/// common start or into a common end), and the points where they cross or touch.
+fn conflicts(a: &[(f64, f64)], b: &[(f64, f64)]) -> (Vec<Stretch>, Vec<(f64, f64)>) {
+    let ends = common_ends(a, b);
+    let (allowed, shared): (Vec<Stretch>, Vec<Stretch>) =
+        together(a, b).into_iter().partition(|s| ends.iter().any(|e| on_stretch(*e, s)));
+    let crossings = meetings(a, b)
+        .into_iter()
+        .filter(|p| !ends.iter().any(|e| (p.0 - e.0).abs() < NEAR && (p.1 - e.1).abs() < NEAR))
+        .filter(|p| !allowed.iter().chain(&shared).any(|s| on_stretch(*p, s)))
+        .collect();
+    (shared, crossings)
+}
+
+fn flow_lines<'g>(g: &'g Graph, picture: &Drawing) -> Vec<(&'g Edge, Vec<(f64, f64)>)> {
+    g.edges
+        .iter()
+        .filter(|e| e.is_flow())
+        .filter_map(|e| picture.lines.get(&e.id).map(|l| (e, l.iter().map(|p| (p[0], p[1])).collect())))
+        .collect()
+}
+
+/// The flows that cross in the picture of a process, in words. A diagram cannot always be drawn
+/// without: the layout crosses two flows only where there is no way around.
+pub fn crossings(g: &Graph) -> Vec<String> {
+    let lines = flow_lines(g, &drawing(g));
+    let mut out = Vec::new();
+    for (i, (e, a)) in lines.iter().enumerate() {
+        for (f, b) in lines.iter().skip(i + 1) {
+            for p in conflicts(a, b).1 {
+                out.push(format!("{} -> {} crosses {} -> {} at {}, {}", e.source, e.target, f.source, f.target, p.0, p.1));
+            }
+        }
+    }
+    out
+}
+
 /// What is not tidy in the picture of a process, in words: a flow drawn through a node it has
-/// nothing to do with or back through its own, a flow drawn through a text, a text on a node,
-/// two texts on each other. Empty for a diagram the layout could make tidy.
+/// nothing to do with (or along its border, where its badges hang) or back through its own, a
+/// flow drawn through a text, a text on a node, two texts on each other, two flows drawn as one
+/// line. Empty for a diagram the layout could make tidy.
 pub fn untidy(g: &Graph) -> Vec<String> {
     let picture = drawing(g);
     let mut out = Vec::new();
+    let lines = flow_lines(g, &picture);
+    for (i, (e, a)) in lines.iter().enumerate() {
+        for (f, b) in lines.iter().skip(i + 1) {
+            if !conflicts(a, b).0.is_empty() {
+                out.push(format!("{} -> {} and {} -> {} are drawn as one line", e.source, e.target, f.source, f.target));
+            }
+        }
+    }
     for e in &g.edges {
         let Some(line) = picture.lines.get(&e.id) else { continue };
         let line: Vec<(f64, f64)> = line.iter().map(|p| (p[0], p[1])).collect();
@@ -1155,8 +1623,13 @@ pub fn untidy(g: &Graph) -> Vec<String> {
             continue;
         }
         for n in obstacles(g, &e.source, &e.target) {
-            if n.position.is_some_and(|p| passes_through(&line, p, n.size())) {
+            let Some(p) = n.position else { continue };
+            let r = rect(p, n.size());
+            if passes_through(&line, p, n.size()) {
                 out.push(format!("{name} runs through '{}'", n.id));
+            } else if !hosts(g, e, n) && through(&line, (r.0 - BAND + 0.5, r.1 - BAND + 0.5, r.2 + BAND - 0.5, r.3 + BAND - 0.5))
+            {
+                out.push(format!("{name} runs along the border of '{}'", n.id));
             }
         }
         if let Some((s, t)) = ends(g, e).filter(|_| e.source != e.target)
@@ -1224,6 +1697,7 @@ pub fn assign_handles(g: &mut Graph, force: bool) {
             picked.push((i, usual.0, usual.1, None));
         }
     }
+    let mut free: Vec<usize> = Vec::new();
     for (i, sh, th, detour) in picked {
         let e = &mut g.edges[i];
         if force || e.source_handle.is_none() {
@@ -1235,11 +1709,117 @@ pub fn assign_handles(g: &mut Graph, force: bool) {
         match detour {
             Some(Some(d)) => {
                 e.data.insert(DETOUR.into(), serde_json::json!(d));
+                free.push(i);
             }
             Some(None) => {
                 e.data.remove(DETOUR);
+                free.push(i);
             }
             None => {}
+        }
+    }
+    untangle(g, &free);
+}
+
+/// What is wrong with one line among the others: how many times it runs through something or
+/// along another line, and how many times it crosses one.
+fn trouble_of(
+    g: &Graph,
+    names: &NameSides,
+    i: usize,
+    line: &[(f64, f64)],
+    others: &[(usize, Vec<(f64, f64)>)],
+) -> (usize, usize) {
+    let e = &g.edges[i];
+    let mut hard = walls(g, e, names).iter().filter(|w| w.hit(line)).count();
+    if let Some((s, t)) = ends(g, e).filter(|_| e.source != e.target) {
+        hard += [s, t].iter().filter(|(p, size)| passes_through(line, *p, *size)).count();
+    }
+    let mut crossed = 0;
+    for (_, other) in others.iter().filter(|(j, _)| *j != i) {
+        let (shared, crossing) = conflicts(line, other);
+        hard += shared.len();
+        crossed += crossing.len();
+    }
+    (hard, crossed)
+}
+
+/// What is wrong with the lines of the flows of a graph, all in all, and which edges (by index)
+/// have a part in it.
+fn trouble(g: &Graph, names: &NameSides, lines: &[(usize, Vec<(f64, f64)>)]) -> ((usize, usize), Vec<usize>) {
+    let (mut hard, mut crossed) = (0, 0);
+    let mut part = Vec::new();
+    for (i, line) in lines {
+        let (h, c) = trouble_of(g, names, *i, line, lines);
+        // What two lines do to each other is counted at both.
+        let own = trouble_of(g, names, *i, line, &[]).0;
+        hard += own * 2 + (h - own);
+        crossed += c;
+        if (h, c) != (0, 0) {
+            part.push(*i);
+        }
+    }
+    ((hard / 2, crossed / 2), part)
+}
+
+/// How many flows the search for better sides looks at: it is a finishing touch, not a search
+/// for the best picture there is.
+const UNTANGLED: usize = 16;
+
+/// Where the lines of the flows whose sides were just picked get in each other's way, or cannot
+/// be led clear of a node, tries their other sides and keeps what leaves less wrong: first
+/// fewer lines through something or along each other, then fewer crossings.
+fn untangle(g: &mut Graph, free: &[usize]) {
+    if free.is_empty() {
+        return;
+    }
+    let names = NameSides::new();
+    let flows = |g: &Graph| -> Vec<(usize, Vec<(f64, f64)>)> {
+        all_lines(g, &names).into_iter().filter(|(i, _)| g.edges[*i].is_flow()).collect()
+    };
+    let mut lines = flows(g);
+    let (mut now, part) = trouble(g, &names, &lines);
+    for i in free.iter().copied().filter(|i| part.contains(i)).take(UNTANGLED) {
+        if now == (0, 0) {
+            return;
+        }
+        if g.edges[i].source == g.edges[i].target {
+            continue;
+        }
+        let Some((s, t)) = ends(g, &g.edges[i]) else { continue };
+        let Some(line) = lines.iter().find(|(j, _)| *j == i).map(|(_, l)| l.clone()) else { continue };
+        let others: Vec<(usize, Vec<(f64, f64)>)> = lines.iter().filter(|(j, _)| *j != i).cloned().collect();
+        let kept = g.edges[i].clone();
+        // Each other pair of sides, with the line led past the others as they are drawn now.
+        let mut best = (trouble_of(g, &names, i, &line, &others), None);
+        for sides in [("right", "left")].iter().chain(OTHER_SIDES) {
+            if (Some(sides.0), Some(sides.1)) == (kept.source_handle.as_deref(), kept.target_handle.as_deref())
+                || !faces(side_point(s.0, s.1, sides.0), side_point(t.0, t.1, sides.1), *sides)
+            {
+                continue;
+            }
+            let e = &mut g.edges[i];
+            (e.source_handle, e.target_handle) = (Some(sides.0.into()), Some(sides.1.into()));
+            e.data.remove(DETOUR);
+            if let Some(line) = line_for(g, &g.edges[i], &names, &others) {
+                let found = trouble_of(g, &names, i, &line, &others);
+                if found < best.0 {
+                    best = (found, Some(*sides));
+                }
+            }
+        }
+        g.edges[i] = kept.clone();
+        let Some(sides) = best.1 else { continue };
+        // Kept only when the picture as a whole is better for it.
+        let e = &mut g.edges[i];
+        (e.source_handle, e.target_handle) = (Some(sides.0.into()), Some(sides.1.into()));
+        e.data.remove(DETOUR);
+        let again = flows(g);
+        let (found, _) = trouble(g, &names, &again);
+        if found < now {
+            (now, lines) = (found, again);
+        } else {
+            g.edges[i] = kept;
         }
     }
 }

@@ -450,12 +450,16 @@ function Label({ kind, node, data, performer, expanded, stagger, place }: { kind
     }
     case "bpmn:dataObject":
     case "bpmn:dataStore":
-      return <div className="label outside below">{name}</div>;
+      return (
+        <div className={`label outside ${place ? "placed" : "below"}`} style={place ? nameStyle(place) : undefined}>
+          {name}
+        </div>
+      );
     case "vsm:inventory":
     case "vsm:supermarket": {
       const extra = [str(data.quantity), str(data.wait_time)].filter(Boolean).join(" · ");
       return (
-        <div className="label outside below">
+        <div className={`label outside ${place ? "placed" : "below"}`} style={place ? nameStyle(place) : undefined}>
           {name}
           {extra && <span className="sub">{extra}</span>}
         </div>
