@@ -11,6 +11,17 @@ export async function drawn(page) {
   await page.waitForTimeout(80);
 }
 
+/**
+ * Waits until the canvas shows the backend's lines and has a line for every edge of the graph:
+ * the lines between the inner steps of a frame come a moment after the frame itself. A line that
+ * never comes is not waited for longer than a few seconds; `untidy` then says it is not drawn.
+ */
+async function allDrawn(page, graph) {
+  await drawn(page);
+  const all = (n) => document.querySelectorAll(".react-flow__edge path.tg-edge").length >= n;
+  await page.waitForFunction(all, graph.edges.length, { timeout: 5000 }).catch(() => {});
+}
+
 /** Lines, node boxes and text boxes of the diagram on the page, in screen pixels. */
 export async function measure(page) {
   return page.evaluate(() => {
@@ -77,9 +88,9 @@ const overlap = (a, b, by) => a[0] < b[2] - by && b[0] < a[2] - by && a[1] < b[3
  * `process` is the process as the API gives it (its graph says which nodes a flow belongs to).
  */
 export async function untidy(page, process, { wait = true } = {}) {
-  if (wait) await drawn(page);
-  const m = await measure(page);
   const g = process.graph;
+  if (wait) await allDrawn(page, g);
+  const m = await measure(page);
   const node = Object.fromEntries(g.nodes.map((n) => [n.id, n]));
   const ancestors = (id) => {
     const out = [];
@@ -197,9 +208,9 @@ function together(m, g, flows) {
 
 /** The flows that cross on the page, in words: none where the layout found a way around. */
 export async function crossings(page, process) {
-  await drawn(page);
-  const m = await measure(page);
   const g = process.graph;
+  await allDrawn(page, g);
+  const m = await measure(page);
   const flows = new Set(g.edges.filter((e) => (e.kind ?? "bpmn:sequenceFlow") === "bpmn:sequenceFlow" || e.kind.startsWith("vsm:")).map((e) => e.id));
   return meet(m, g, flows).crossings;
 }
