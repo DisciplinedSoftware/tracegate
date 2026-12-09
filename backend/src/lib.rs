@@ -16,4 +16,5 @@ pub mod model;
 pub mod ops;
 pub mod seed;
 pub mod source;
+pub mod tray;
 pub mod worker;

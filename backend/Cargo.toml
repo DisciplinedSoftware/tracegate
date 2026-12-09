@@ -31,3 +31,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+
+# The tray icon of `serve --tray`: the StatusNotifierItem protocol, spoken over D-Bus without any system library.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3.8"

@@ -40,6 +40,14 @@ enum Command {
         /// Add the example templates when they are missing.
         #[arg(long)]
         seed: bool,
+        /// Show an icon in the tray of the desktop: its menu opens the web UI in the browser and
+        /// stops the server. Linux desktops only; without a tray the server runs all the same.
+        #[arg(long)]
+        tray: bool,
+        /// Open the web UI in the browser once the server listens. When a Tracegate already
+        /// answers on the address, only that is done: starting it twice does no harm.
+        #[arg(long)]
+        open: bool,
         /// Access token every API and MCP caller must present (the web UI asks for it once).
         /// Needed to run workers on a server other machines can reach.
         #[arg(long, env = "TRACEGATE_TOKEN", hide_env_values = true)]
@@ -95,6 +103,22 @@ enum Command {
 }
 
 /// Resolves on Ctrl-C or, on Unix, when the process is asked to terminate (service stop, VM shutdown).
+/// Where a browser on this machine reaches a server listening on this address.
+fn url_of(addr: &SocketAddr) -> String {
+    if addr.ip().is_unspecified() { format!("http://127.0.0.1:{}", addr.port()) } else { format!("http://{addr}") }
+}
+
+/// Whether a Tracegate answers at this address.
+fn answers(url: &str) -> bool {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(2))).build().into();
+    agent
+        .get(format!("{url}/api/health"))
+        .call()
+        .ok()
+        .and_then(|mut answer| answer.body_mut().read_json::<serde_json::Value>().ok())
+        .is_some_and(|health| health["name"] == "tracegate")
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -174,6 +198,16 @@ async fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // Started again while it runs (a second click on the launcher): the one that runs is opened,
+    // and its data is not touched.
+    if let Command::Serve { addr, open: true, .. } = &cli.command {
+        let url = url_of(addr);
+        if answers(&url) {
+            tracing::info!("a Tracegate already runs at {url}: opening it");
+            tracegate::tray::open_in_browser(&url);
+            return Ok(());
+        }
+    }
     let mut app = App::open(&cli.data_dir)?;
     if let Some(text) = cli.message_ttl.as_deref() {
         app.message_ttl = tracegate::model::parse_duration_seconds(&serde_json::Value::String(text.to_string()))
@@ -200,7 +234,7 @@ async fn main() -> anyhow::Result<()> {
         Ok(())
     };
     match cli.command {
-        Command::Serve { addr, static_dir, allowed_hosts, seed: do_seed, token, workers, pools, workdir } => {
+        Command::Serve { addr, static_dir, allowed_hosts, seed: do_seed, tray, open, token, workers, pools, workdir } => {
             let token = token.filter(|t| !t.is_empty());
             if workers > 0 && !addr.ip().is_loopback() && token.is_none() {
                 anyhow::bail!(
@@ -226,6 +260,16 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None
             };
+            let url = url_of(&addr);
+            let listener = match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => listener,
+                Err(e) if open && e.kind() == std::io::ErrorKind::AddrInUse && answers(&url) => {
+                    tracing::info!("a Tracegate already runs at {url}: opening it");
+                    tracegate::tray::open_in_browser(&url);
+                    return Ok(());
+                }
+                Err(e) => return Err(anyhow::anyhow!("cannot listen on {addr}: {e}")),
+            };
             std::thread::spawn(clock);
             let threads = if workers > 0 {
                 let options = WorkerOptions {
@@ -244,9 +288,45 @@ async fn main() -> anyhow::Result<()> {
                 Vec::new()
             };
             let router = http::router(app, HttpOptions { static_dir, allowed_hosts, token });
-            let listener = tokio::net::TcpListener::bind(addr).await?;
             tracing::info!("Tracegate listening on http://{addr} (API /api, MCP /mcp), data in {}", cli.data_dir.display());
-            axum::serve(listener, router).with_graceful_shutdown(shutdown_signal()).await?;
+            // The icon in the tray, kept for as long as the server runs; its Quit ends the server.
+            let quit = Arc::new(tokio::sync::Notify::new());
+            let _shown = if tray {
+                match tracegate::tray::show(url.clone(), quit.clone()).await {
+                    Ok(shown) => Some(shown),
+                    Err(e) => {
+                        tracing::warn!("no tray icon: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if open {
+                tracegate::tray::open_in_browser(&url);
+            }
+            let (asked, was_asked) = tokio::sync::oneshot::channel::<()>();
+            let stopped = async move {
+                tokio::select! {
+                    _ = shutdown_signal() => {}
+                    _ = quit.notified() => tracing::info!("stopped from the tray"),
+                }
+                let _ = asked.send(());
+            };
+            // Asked to stop, the server finishes what it is answering. A connection that stays
+            // open beyond that (a stream someone listens on, a request never finished) does not
+            // keep it alive for long.
+            let patience = async {
+                if was_asked.await.is_ok() {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                served = axum::serve(listener, router).with_graceful_shutdown(stopped) => served?,
+                _ = patience => tracing::info!("connections still open after 3 seconds were dropped"),
+            }
             stop.store(true, Ordering::Relaxed);
             for t in threads {
                 let _ = t.join();
