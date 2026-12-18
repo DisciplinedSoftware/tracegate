@@ -1,6 +1,6 @@
 # A release candidate for each push to main, called by CI once its tests pass:
 # portable x64 archives for Windows (zip), Linux and Intel macOS (tar.gz), each started on its own
-# platform before it is kept, with their SHA-256, published as a GitHub pre-release tagged
+# platform before it is kept, with their SHA-256, published as a GitHub release (marked latest) tagged
 # v<major>.<minor>.<build>: major and minor from backend/Cargo.toml, build the CI run number.
 # Nothing is signed (macOS and Windows warn about an unsigned program).
 name: Release candidate
@@ -109,7 +109,7 @@ jobs:
         working-directory: candidates
         run: |
           cat > notes.md <<NOTES
-          Release candidate $VERSION, built from ${GITHUB_SHA} by CI run ${GITHUB_RUN_NUMBER}.
+          Tracegate $VERSION, built from ${GITHUB_SHA} by CI run ${GITHUB_RUN_NUMBER}.
 
           Portable x64 archives: unpack one and run \`tracegate serve --static-dir ui --seed\` in its directory
           (see START.txt). Check a download against \`SHA256SUMS\`.
@@ -118,5 +118,5 @@ jobs:
           \`xattr -d com.apple.quarantine tracegate\` after unpacking. Back up the data directory before upgrading.
           NOTES
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Tracegate $VERSION (candidate)" --prerelease --notes-file notes.md --generate-notes \
+            --title "Tracegate $VERSION" --latest --notes-file notes.md --generate-notes \
             tracegate-*.zip tracegate-*.tar.gz *.sha256 SHA256SUMS
