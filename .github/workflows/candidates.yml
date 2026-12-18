@@ -8,6 +8,9 @@
 name: Release candidate
 on:
   workflow_call:
+    secrets:
+      RELEASE_TOKEN:
+        required: false
 permissions:
   contents: read
 env:
@@ -96,7 +99,9 @@ jobs:
       cancel-in-progress: false
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
+      # A fine-grained token of this repository (Contents and Workflows: read and write), when set:
+      # the built-in token may not tag a commit when later ones on main change workflow files.
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
     steps:
       - uses: actions/download-artifact@v8
         with:

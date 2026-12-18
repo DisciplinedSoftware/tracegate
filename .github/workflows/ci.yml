@@ -71,3 +71,5 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/candidates.yml
+    secrets:
+      RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
