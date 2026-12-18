@@ -588,3 +588,8 @@ FEEL and DMN are checked against two references that are not Tracegate's own: th
 - There is no undo for closing a state. Corrections are made by continuing along the process or by editing it.
 - The editor selects one element at a time.
 - Notes and documents attached to an element stay stored when the element is removed. They are no longer shown on the diagram, remain listed by `note_list` and `document_list` for the process, and show again if an element with the same id is added.
+
+## Licence
+
+Copyright 2026 Disciplined Software. Licensed under the [Apache License, Version 2.0](LICENSE); see [NOTICE](NOTICE).
+The DMN TCK in `third_party/dmn-tck` is a git submodule under its own licence.
