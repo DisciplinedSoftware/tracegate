@@ -15,7 +15,13 @@ cleanup() {
 }
 trap cleanup EXIT
 case "$ARCHIVE" in
-  *.zip) (cd "$WORK" && unzip -q "$ARCHIVE" 2>/dev/null || powershell -NoProfile -Command "Expand-Archive -Path '$ARCHIVE' -DestinationPath '.'") ;;
+  *.zip)
+    # Native Windows programs need Windows paths; Git Bash has cygpath to give them.
+    native() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else echo "$1"; fi; }
+    if command -v 7z >/dev/null 2>&1; then 7z x -bd -y "-o$(native "$WORK")" "$(native "$ARCHIVE")" >/dev/null
+    elif command -v unzip >/dev/null 2>&1; then unzip -q "$ARCHIVE" -d "$WORK"
+    else powershell -NoProfile -Command "Expand-Archive -Path '$(native "$ARCHIVE")' -DestinationPath '$(native "$WORK")'"
+    fi ;;
   *) tar -xzf "$ARCHIVE" -C "$WORK" ;;
 esac
 DIR=$(find "$WORK" -maxdepth 1 -type d -name 'tracegate-*' | head -1)
