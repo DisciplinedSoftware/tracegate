@@ -102,6 +102,7 @@ jobs:
       # A fine-grained token of this repository (Contents and Workflows: read and write), when set:
       # the built-in token may not tag a commit when later ones on main change workflow files.
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -123,6 +124,11 @@ jobs:
       - name: Tag and publish
         working-directory: candidates
         run: |
+          if [ "$HAS_RELEASE_TOKEN" = true ]; then
+            echo "Publishing with RELEASE_TOKEN, as $(gh api user -q .login 2>/dev/null || echo 'its owner')"
+          else
+            echo "::notice::Publishing with the built-in token: RELEASE_TOKEN is not set for this run"
+          fi
           cat > notes.md <<NOTES
           Tracegate $VERSION, built from ${GITHUB_SHA} by CI run ${GITHUB_RUN_NUMBER}.
 
