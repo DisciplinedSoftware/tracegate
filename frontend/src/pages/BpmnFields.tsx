@@ -3,6 +3,7 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type DecisionOutput, type DecisionTable, type ExternalSpec, type GNode, type Graph, type LoopSpec, type MultiInstance, type OutcomeSpec, type ResultContract, type RunSpec } from "../api";
+import { useProject } from "../project";
 import { definitions, eventType, isMultiple, startsEventSub, subFlavour, throws, timerSpec, type SubFlavour } from "../diagram/performer";
 
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
@@ -495,9 +496,11 @@ export function EventGateFields({ node, incoming, onNode }: { node: GNode; incom
 
 export function CallFields({ node, processId, onNode }: { node: GNode; processId: string; onNode: (change: Partial<GNode>) => void }) {
   const set = dataSetter(node, onNode);
-  // A process calls processes of its own project only.
+  // A process calls processes of its own project only. A template belongs to none: the call is
+  // resolved in the project a process is made from it in, so the chosen project's are offered.
   const self = useQuery({ queryKey: ["process", processId], queryFn: () => api.process(processId) });
-  const projectId = self.data?.project_id ?? null;
+  const chosen = useProject().projectId;
+  const projectId = self.data ? (self.data.project_id ?? chosen) : null;
   const processes = useQuery({
     queryKey: ["processes", "process", projectId],
     queryFn: () => api.processes("process", projectId),

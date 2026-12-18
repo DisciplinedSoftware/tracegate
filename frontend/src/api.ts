@@ -280,6 +280,15 @@ export interface Project {
   item_count: number;
 }
 
+/** Something the processes need from this machine (`report_dependencies`). */
+export interface Dependency {
+  kind: "program" | "directory" | "pool";
+  name: string;
+  available: boolean;
+  detail: string;
+  needed_by: { process_id: string; process_name: string; node_id: string; node_name: string; what: string }[];
+}
+
 /** A campaign groups related runs of one project for reporting. */
 export interface Campaign {
   id: string;
@@ -1086,6 +1095,10 @@ export const api = {
   documentDelete: (id: string) => call<unknown>("DELETE", `/documents/${id}`),
   documentUrl: (doc: Doc) => (doc.kind === "link" ? (doc.url ?? "#") : `/api/documents/${doc.id}/content`),
 
+  dependencies: (projectId?: string | null) =>
+    call<{ checked_at: string; unavailable: number; dependencies: Dependency[] }>("GET", "/reports/dependencies", undefined, {
+      project_id: projectId ?? undefined,
+    }),
   overview: (processId?: string, projectId?: string | null) =>
     call<Overview>("GET", "/reports/overview", undefined, { process_id: processId, project_id: projectId ?? undefined }),
 };

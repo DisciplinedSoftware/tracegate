@@ -81,10 +81,16 @@ stop_running() {
   exit 1
 }
 
+# The cargo packages installed that provide the program.
+installed_packages() {
+  cargo install --list 2>/dev/null | sed -n 's/^\(tracegate\(-desktop\)\{0,1\}\) v.*/\1/p'
+}
+
 stop_running
 
 if [ -n "$UNINSTALL" ]; then
-  cargo uninstall tracegate 2>/dev/null || true
+  # The program comes from the package tracegate-desktop; before 0.3 from the package tracegate.
+  for package in $(installed_packages); do cargo uninstall "$package"; done
   rm -rf "$SHARE/ui"
   rm -f "$LAUNCHER" "$AUTOSTART" "$ICON"
   echo "Tracegate is removed. Its workspace is still in $SHARE/workspace."
@@ -92,6 +98,9 @@ if [ -n "$UNINSTALL" ]; then
 fi
 
 (cd "$ROOT/frontend" && { [ -d node_modules ] || npm install --no-fund --no-audit; } && npm run build --silent)
+# The program of a version before 0.3 belongs to another package (tracegate): cargo would refuse
+# to put this one in its place.
+for package in $(installed_packages); do [ "$package" = tracegate-desktop ] || cargo uninstall "$package"; done
 cargo install --path "$ROOT/backend/desktop" --locked
 
 # A first installation gets the example templates; later ones leave the workspace alone.
@@ -115,6 +124,8 @@ Categories=Office;ProjectManagement;
 ENTRY
 }
 entry "" > "$LAUNCHER"
+# A login entry from an earlier installation is kept, with this version's arguments.
+[ -e "$AUTOSTART" ] && AUTO=yes
 if [ -n "$AUTO" ]; then
   mkdir -p "$(dirname "$AUTOSTART")"
   entry --no-open > "$AUTOSTART"

@@ -30,6 +30,13 @@ pub fn ops() -> Vec<Op> {
             report_process,
         ),
         op(
+            "report_dependencies",
+            "GET",
+            "/reports/dependencies",
+            "What the processes need from this machine, and whether it is there: the interpreters of scripts and scripted conditions (looked up on the PATH of the desktop's workers), the directories commands run in when they are written out, and the pools their actions use (served by a worker of this desktop, or not). Templates and archived projects are left out.",
+            report_dependencies,
+        ),
+        op(
             "audit_list",
             "GET",
             "/audit",
@@ -298,4 +305,147 @@ fn audit_list(ctx: &Ctx, input: AuditInput) -> Result<Value> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({ "entries": entries }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DependenciesInput {
+    /// Limit the report to the processes of one project.
+    project_id: Option<String>,
+}
+
+/// One thing the processes need from this machine.
+#[derive(Default)]
+struct Dependency {
+    available: bool,
+    detail: String,
+    needed_by: Vec<Value>,
+}
+
+fn report_dependencies(ctx: &Ctx, input: DependenciesInput) -> Result<Value> {
+    let at = now();
+    let archived: Vec<String> = {
+        let mut stmt = ctx.tx.prepare("SELECT id FROM projects WHERE archived_at IS NOT NULL")?;
+        stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    // The pools served right now: those of the workers that asked for work lately.
+    let served: Vec<String> = {
+        let mut stmt = ctx.tx.prepare("SELECT pools, last_seen_at FROM workers")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut served = Vec::new();
+        for row in rows {
+            let (pools, seen) = row?;
+            if seconds_between(&seen, &at).is_some_and(|s| s <= db::WORKER_ONLINE_SECONDS) {
+                served.extend(serde_json::from_str::<Vec<String>>(&pools).unwrap_or_default());
+            }
+        }
+        served
+    };
+    let serves = |pool: &str| served.iter().any(|p| p == "*" || p == pool);
+    let mut found: BTreeMap<(&'static str, String), Dependency> = BTreeMap::new();
+    let mut need = |kind: &'static str, name: String, check: &dyn Fn(&str) -> (bool, String), by: Value| {
+        let entry = found.entry((kind, name.clone())).or_insert_with(|| {
+            let (available, detail) = check(&name);
+            Dependency { available, detail, ..Default::default() }
+        });
+        if !entry.needed_by.contains(&by) {
+            entry.needed_by.push(by);
+        }
+    };
+    let program = |name: &str| match find_program(name) {
+        Some(path) => (true, path.display().to_string()),
+        None => (false, format!("'{name}' is not on the PATH of this desktop's workers")),
+    };
+    let directory = |name: &str| {
+        if std::path::Path::new(name).is_dir() {
+            (true, String::new())
+        } else {
+            (false, "no such directory on this machine".to_string())
+        }
+    };
+    let pool = |name: &str| {
+        if serves(name) {
+            (true, String::new())
+        } else {
+            (false, "no worker of this desktop serves it (start Tracegate with --pool for it)".to_string())
+        }
+    };
+    for process in db::list_processes(ctx.tx, Some("process"), input.project_id.as_deref())? {
+        if process.project_id.as_ref().is_some_and(|p| archived.contains(p)) {
+            continue;
+        }
+        let by = |node_id: &str, node_name: &str, what: &str| json!({ "process_id": process.id, "process_name": process.name, "node_id": node_id, "node_name": node_name, "what": what });
+        for node in &process.graph.nodes {
+            if let Some(run) = node.run() {
+                need("pool", run.pool().to_string(), &pool, by(&node.id, &node.label(), "runs a command"));
+                if let Some((format, _)) = node.script().filter(|_| node.run.as_ref().is_none_or(|r| r.command.trim().is_empty()))
+                {
+                    let interpreter = match node.data_str("interpreter") {
+                        "" => crate::model::script_interpreter(format).to_string(),
+                        given => given.to_string(),
+                    };
+                    need("program", interpreter, &program, by(&node.id, &node.label(), "runs a script"));
+                }
+                let dir = run.dir.trim();
+                if !dir.is_empty() && !dir.contains("${") && std::path::Path::new(dir).is_absolute() {
+                    need("directory", dir.to_string(), &directory, by(&node.id, &node.label(), "runs its command there"));
+                }
+            }
+            for (what, _, language) in node.own_conditions() {
+                if crate::model::scripted_language(&language) {
+                    need("program", condition_program(&language), &program, by(&node.id, &node.label(), what));
+                }
+            }
+        }
+        for edge in process.graph.edges.iter().filter(|e| e.scripted()) {
+            let gate = process.graph.nodes.iter().find(|n| n.id == edge.source);
+            let (id, name) =
+                gate.map(|n| (n.id.clone(), n.label())).unwrap_or_else(|| (edge.source.clone(), edge.source.clone()));
+            need("program", condition_program(&edge.language()), &program, by(&id, &name, "the condition of a flow"));
+        }
+    }
+    let dependencies: Vec<Value> = found
+        .into_iter()
+        .map(|((kind, name), d)| json!({ "kind": kind, "name": name, "available": d.available, "detail": d.detail, "needed_by": d.needed_by }))
+        .collect();
+    let unavailable = dependencies.iter().filter(|d| d["available"] == false).count();
+    Ok(json!({ "checked_at": at, "unavailable": unavailable, "dependencies": dependencies }))
+}
+
+/// The program that evaluates conditions of a scripting language.
+fn condition_program(language: &str) -> String {
+    crate::model::script_interpreter(language).to_string()
+}
+
+/// Where a program is found the way a command's shell would find it: a path as given, or the first
+/// directory of the PATH that has it (on Windows also with the endings of PATHEXT).
+pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    let name = name.split_whitespace().next()?;
+    let endings: Vec<String> = if cfg!(windows) {
+        std::iter::once(String::new())
+            .chain(
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into()).split(';').map(str::to_ascii_lowercase),
+            )
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    let runnable = |path: &Path| {
+        endings.iter().map(|e| PathBuf::from(format!("{}{e}", path.display()))).find(|p| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                p.is_file() && p.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                p.is_file()
+            }
+        })
+    };
+    if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
+        return runnable(Path::new(name));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| runnable(&dir.join(name)))
 }

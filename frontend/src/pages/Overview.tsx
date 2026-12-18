@@ -325,6 +325,13 @@ export function Overview() {
   // A process of another project is not one to filter on once the project changes.
   useEffect(() => setProcessId(""), [projectId]);
   const workers = useQuery({ queryKey: ["workers"], queryFn: api.workers, refetchInterval: 8_000 });
+  const dependencies = useQuery({
+    queryKey: ["dependencies", projectId],
+    queryFn: () => api.dependencies(projectId),
+    refetchInterval: 30_000,
+    enabled: !!projectId,
+  });
+  const missing = (dependencies.data?.dependencies ?? []).filter((d) => !d.available);
   const [attention, setAttention] = useState(false);
   const [sending, setSending] = useState(false);
 
@@ -355,6 +362,28 @@ export function Overview() {
       </div>
       {sending && <SendDialog onClose={() => setSending(false)} />}
       <ErrorBox error={overview.error} />
+      {missing.length > 0 && (
+        <div className="banner problems dependencies" role="alert">
+          <Icon name="warn" />
+          <div>
+            <strong>Not available on this machine</strong>
+            <ul>
+              {missing.map((d) => (
+                <li key={`${d.kind}:${d.name}`}>
+                  {d.kind === "program" ? "Program" : d.kind === "directory" ? "Directory" : "Pool"} <code>{d.name}</code>: {d.detail}. Needed by{" "}
+                  {d.needed_by.map((n, i) => (
+                    <span key={`${n.process_id}:${n.node_id}:${n.what}`}>
+                      {i > 0 && ", "}
+                      <Link to={`/processes/${n.process_id}`}>{n.process_name}</Link> ({n.node_name}, {n.what})
+                    </span>
+                  ))}
+                  .
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
 
       {s && (
         <div className="tiles">

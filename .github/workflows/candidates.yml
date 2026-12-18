@@ -1,7 +1,6 @@
-# A release candidate for each push to main, called by CI once its tests pass:
-# portable x64 archives for Windows (zip), Linux and Intel macOS (tar.gz), each started on its own
-# platform before it is kept, with their SHA-256, published as a GitHub release (marked latest) tagged
-# v<major>.<minor>.<build>: major and minor from backend/Cargo.toml, build the CI run number.
+# A release candidate for each push to main, called by CI once its tests pass: the archives that
+# package.yml builds and starts on Windows, Linux and Intel macOS, with their SHA-256, published as
+# a GitHub release (marked latest) tagged v<version> (the version package.yml gives them).
 # Each archive gets a signed build provenance attestation (Sigstore, through GitHub), which
 # `gh attestation verify <archive> -R <repository>` checks.
 # Nothing is signed (macOS and Windows warn about an unsigned program).
@@ -16,79 +15,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 jobs:
-  version:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - id: version
-        run: |
-          base=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([0-9]*\)\.\([0-9]*\)\.[0-9]*"$/\1.\2/p' backend/Cargo.toml | head -1)
-          [ -n "$base" ] || { echo "no version in backend/Cargo.toml" >&2; exit 1; }
-          echo "version=$base.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-          echo "Version $base.${{ github.run_number }}"
-  ui:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - working-directory: frontend
-        run: npm ci --no-fund --no-audit && npm run build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ui
-          path: frontend/dist
-          if-no-files-found: error
   build:
-    needs: [version, ui]
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - { os: ubuntu-latest, platform: linux-x64, exe: "" }
-          - { os: windows-latest, platform: windows-x64, exe: ".exe" }
-          - { os: macos-15-intel, platform: macos-x64, exe: "" }
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend
-      - uses: actions/download-artifact@v8
-        with:
-          name: ui
-          path: frontend/dist
-      - name: Version
-        run: packaging/stamp-version.sh "$VERSION"
-      - name: Build
-        working-directory: backend
-        run: cargo build --locked --release
-      - name: Package
-        run: packaging/package.sh ${{ matrix.platform }} backend/target/release/tracegate${{ matrix.exe }} candidates
-      - name: Smoke test
-        run: packaging/smoke.sh "$PWD/$(ls candidates/*.zip candidates/*.tar.gz 2>/dev/null | head -1)"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: tracegate-${{ matrix.platform }}
-          path: candidates/
-          if-no-files-found: error
+    uses: ./.github/workflows/package.yml
   publish:
-    needs: [version, build]
+    needs: [build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -98,7 +28,7 @@ jobs:
       group: release
       cancel-in-progress: false
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      VERSION: ${{ needs.build.outputs.version }}
       # A fine-grained token of this repository (Contents and Workflows: read and write), when set:
       # the built-in token may not tag a commit when later ones on main change workflow files.
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}

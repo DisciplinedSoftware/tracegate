@@ -1,6 +1,7 @@
 # Tests on every push and pull request: the backend on Linux, Windows and Intel macOS (x64), and
 # formatting, lints and the web UI's build on Linux. On a push to main, once all of it passes, it
-# builds and publishes a release candidate (candidates.yml).
+# builds and publishes a release candidate (candidates.yml). On a push to another branch, it builds
+# and starts the same archives on the three platforms without publishing anything (package.yml).
 name: CI
 on:
   push:
@@ -73,3 +74,7 @@ jobs:
     uses: ./.github/workflows/candidates.yml
     secrets:
       RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+  package:
+    needs: [test, lint]
+    if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/package.yml
