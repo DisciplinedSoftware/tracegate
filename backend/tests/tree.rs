@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tracegate::db::App;
 use tracegate::worker::{self, Client, WorkerOptions, tree::Tree};
 
+/// How long the grandchild waits before writing its marker, unless TG_TREE_DELAY says otherwise.
 const DELAY: Duration = Duration::from_secs(3);
 
 /// The fixture's entry: a no-op when the test harness runs it, the fixture when it is run as one.
@@ -51,7 +52,9 @@ fn fixture() {
             unsafe {
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
             }
-            std::thread::sleep(DELAY);
+            let delay =
+                std::env::var("TG_TREE_DELAY").ok().and_then(|d| d.parse().ok()).map(Duration::from_secs).unwrap_or(DELAY);
+            std::thread::sleep(delay);
             std::fs::write(dir.join("marker"), "outlived").unwrap();
             std::process::exit(0);
         }
@@ -61,22 +64,30 @@ fn fixture() {
 struct Fixture {
     dir: PathBuf,
     exe: PathBuf,
+    delay: Duration,
 }
 
 impl Fixture {
     fn new() -> Fixture {
+        Fixture::with_delay(DELAY)
+    }
+    /// A fixture whose grandchild waits `delay` before writing its marker.
+    fn with_delay(delay: Duration) -> Fixture {
         let dir = std::env::temp_dir().join(format!("tracegate tree {}", uuid::Uuid::new_v4().simple())).join("with spaces");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join(format!("tree fixture{}", std::env::consts::EXE_SUFFIX));
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        Fixture { dir, exe }
+        Fixture { dir, exe, delay }
     }
     /// The command line that starts the fixture's parent.
     fn command(&self) -> String {
         format!("\"{}\" --exact fixture --nocapture --test-threads=1", self.exe.display())
     }
     fn env(&self, command: &mut std::process::Command) {
-        command.env("TG_TREE_FIXTURE", "parent").env("TG_TREE_DIR", &self.dir);
+        command
+            .env("TG_TREE_FIXTURE", "parent")
+            .env("TG_TREE_DIR", &self.dir)
+            .env("TG_TREE_DELAY", self.delay.as_secs().to_string());
     }
     fn wait_for_grandchild(&self) {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -95,9 +106,14 @@ impl Fixture {
     }
     /// After the grandchild's delay has passed: nothing of the tree is left, and it wrote nothing.
     fn assert_all_stopped(&self) {
+        self.assert_all_stopped_within(Duration::from_secs(5));
+    }
+    /// The same, giving the tree `within` to be stopped.
+    #[cfg_attr(windows, allow(unused_variables))]
+    fn assert_all_stopped_within(&self, within: Duration) {
         #[cfg(unix)]
         {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + within;
             loop {
                 let alive: Vec<u32> = self.pids().into_iter().filter(|p| alive(*p)).collect();
                 if alive.is_empty() {
@@ -107,7 +123,7 @@ impl Fixture {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        std::thread::sleep(DELAY + Duration::from_millis(500));
+        std::thread::sleep(self.delay + Duration::from_millis(500));
         assert!(!self.dir.join("marker").exists(), "a process of the tree outlived the stop");
     }
 }
@@ -202,10 +218,11 @@ fn a_command_that_ends_by_itself_reports_its_exit_code() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn process_with(app: &App, command: &str, timeout: &str) -> Value {
+fn process_with(app: &App, f: &Fixture, timeout: &str) -> Value {
     let source = format!(
-        "name: Tree\nnodes:\n  - {{ id: t, kind: \"bpmn:task\", name: T, run: {{ command: '{}', timeout: {timeout}, env: {{ TG_TREE_FIXTURE: parent, TG_TREE_DIR: \"${{dir}}\" }} }} }}\n",
-        command.replace('\'', "''")
+        "name: Tree\nnodes:\n  - {{ id: t, kind: \"bpmn:task\", name: T, run: {{ command: '{}', timeout: {timeout}, env: {{ TG_TREE_FIXTURE: parent, TG_TREE_DIR: \"${{dir}}\", TG_TREE_DELAY: \"{}\" }} }} }}\n",
+        f.command().replace('\'', "''"),
+        f.delay.as_secs()
     );
     app.run("process_create", json!({ "source": source }), "cli").unwrap()
 }
@@ -231,7 +248,7 @@ fn job_status(app: &App) -> Value {
 fn a_timeout_stops_the_whole_tree() {
     let f = Fixture::new();
     let app = Arc::new(App::temporary().unwrap());
-    let p = process_with(&app, &f.command(), "1s");
+    let p = process_with(&app, &f, "1s");
     app.run("item_create", json!({ "process_id": p["id"], "name": "i", "variables": { "dir": f.dir.to_string_lossy() } }), "cli")
         .unwrap();
     let (stop, threads) = start_worker(&app, &f.dir.join("work"), 30.0);
@@ -252,7 +269,7 @@ fn a_timeout_stops_the_whole_tree() {
 fn a_cancelled_job_has_its_whole_tree_stopped() {
     let f = Fixture::new();
     let app = Arc::new(App::temporary().unwrap());
-    let p = process_with(&app, &f.command(), "1h");
+    let p = process_with(&app, &f, "1h");
     app.run("item_create", json!({ "process_id": p["id"], "name": "i", "variables": { "dir": f.dir.to_string_lossy() } }), "cli")
         .unwrap();
     let (stop, threads) = start_worker(&app, &f.dir.join("work"), 3.0);
@@ -270,7 +287,7 @@ fn a_cancelled_job_has_its_whole_tree_stopped() {
 fn a_worker_shutting_down_stops_the_whole_tree() {
     let f = Fixture::new();
     let app = Arc::new(App::temporary().unwrap());
-    let p = process_with(&app, &f.command(), "1h");
+    let p = process_with(&app, &f, "1h");
     app.run("item_create", json!({ "process_id": p["id"], "name": "i", "variables": { "dir": f.dir.to_string_lossy() } }), "cli")
         .unwrap();
     let (stop, threads) = start_worker(&app, &f.dir.join("work"), 30.0);
@@ -287,10 +304,12 @@ fn a_worker_shutting_down_stops_the_whole_tree() {
 /// worker stops the command itself: the engine has taken the job back by then.
 #[test]
 fn a_server_that_does_not_answer_holds_up_neither_the_time_limit_nor_the_loss_of_the_lease() {
-    for (timeout, lease) in [("2s", 60.0), ("1h", 2.0)] {
-        let f = Fixture::new();
+    // The time limit counts from the start of the command: it leaves the tree room to start (that
+    // took more than 2s once on a macOS runner), and the grandchild waits longer than that.
+    for (timeout, lease, delay, within) in [("8s", 60.0, 15, 20), ("1h", 2.0, 3, 5)] {
+        let f = Fixture::with_delay(Duration::from_secs(delay));
         let app = Arc::new(App::temporary().unwrap());
-        let p = process_with(&app, &f.command(), timeout);
+        let p = process_with(&app, &f, timeout);
         app.run(
             "item_create",
             json!({ "process_id": p["id"], "name": "i", "variables": { "dir": f.dir.to_string_lossy() } }),
@@ -301,7 +320,7 @@ fn a_server_that_does_not_answer_holds_up_neither_the_time_limit_nor_the_loss_of
         f.wait_for_grandchild();
         {
             let _held = app.db.lock().unwrap();
-            f.assert_all_stopped();
+            f.assert_all_stopped_within(Duration::from_secs(within));
         }
         stop.store(true, Ordering::Relaxed);
         for t in threads {
