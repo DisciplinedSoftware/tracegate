@@ -55,13 +55,37 @@ fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
         [("not_started", 0), ("in_progress", 0), ("completed", 0)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let mut total_rework = 0;
     let mut needs_attention = 0;
+    // Protected work whose outcome is in doubt, and requests that wait on the outside.
+    let mut in_doubt = 0;
+    let mut external_waiting = 0;
     for item in db::list_items(ctx.tx, input.process_id.as_deref(), None)? {
         let Some(p) = processes.get(&item.process_id) else { continue };
-        let t = engine::tracking(ctx, &item, &p.graph)?;
+        let pinned;
+        let graph = match &item.snapshot_id {
+            Some(snapshot_id) => {
+                pinned = crate::snapshot::graph(ctx.tx, snapshot_id, &item.process_id)?;
+                &pinned
+            }
+            None => &p.graph,
+        };
+        let t = engine::tracking(ctx, &item, graph)?;
         *by_status.entry(item.status.clone()).or_default() += 1;
         total_rework += t.rework_count;
         if !t.problems.is_empty() {
             needs_attention += 1;
+        }
+        for a in &t.actions {
+            if a.job.as_ref().is_some_and(|j| matches!(j.recovery.as_str(), "unresolved" | "blocked")) {
+                in_doubt += 1;
+            }
+            if let Some(r) = &a.request {
+                if matches!(r["status"].as_str(), Some("pending" | "claimed" | "running")) {
+                    external_waiting += 1;
+                }
+                if r["recovery"] == "blocked" {
+                    in_doubt += 1;
+                }
+            }
         }
         let states = |visits: &[db::Visit]| -> Vec<Value> {
             visits
@@ -78,6 +102,12 @@ fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
                         "listens_for": action.map(|a| a.listens.iter().map(|s| s.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
                         "child": action.and_then(|a| a.child.as_ref()).map(|c| json!({ "item_id": c.item_id, "name": c.name })),
                         "instance": action.and_then(|a| a.instance.clone()),
+                        // A protected command in doubt, and the request of an external action.
+                        "recovery": action.and_then(|a| a.job.as_ref()).map(|j| j.recovery.as_str()).filter(|r| !r.is_empty()),
+                        "request": action.and_then(|a| a.request.as_ref()).map(|r| json!({
+                            "status": r["status"], "type": r["type"], "external_run_id": r["external_run_id"], "owner": r["owner"],
+                            "recovery": r["recovery"],
+                        })),
                     })
                 })
                 .collect()
@@ -106,6 +136,7 @@ fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
             "process_name": p.name,
             "status": item.status,
             "outcome": item.outcome,
+            "pinned": item.snapshot_id.is_some(),
             "parent_item_id": item.parent_item_id,
             "parent_name": item.parent_item_id.as_deref().and_then(|id| db::load_item(ctx.tx, id).ok()).map(|p| p.name),
             "inside": t.inside.iter().map(|v| v.node_name.clone()).collect::<Vec<_>>(),
@@ -132,6 +163,8 @@ fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
             "processes": if input.process_id.is_some() { 1 } else { processes.len() },
             "rework_loops": total_rework,
             "needs_attention": needs_attention,
+            "in_doubt": in_doubt,
+            "external_waiting": external_waiting,
         },
         "items": rows,
     }))

@@ -127,6 +127,27 @@ fn render_spec(spec: &RunSpec, item: &Item, vars: &Vars) -> std::result::Result<
         "timeout_seconds": spec.timeout_seconds(),
         "allow_failure": spec.allow_failure,
     }))
+    .map(|mut rendered: Value| {
+        if let Some(contract) = &spec.result {
+            rendered["result"] = json!(contract);
+        }
+        if spec.protected {
+            rendered["protected"] = json!(true);
+        }
+        rendered
+    })
+}
+
+/// What a worker must support to run a job with this spec.
+fn requirements(rendered: &Value) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if rendered.get("result").is_some_and(Value::is_object) {
+        out.push("result_contract");
+    }
+    if rendered["protected"] == json!(true) {
+        out.push("protected");
+    }
+    out
 }
 
 /// What one item causes in other items. Carried out after the item has settled, each in its own
@@ -200,12 +221,75 @@ fn savepoint<T>(ctx: &Ctx, name: &str, work: impl FnOnce() -> Result<T>) -> Resu
     }
 }
 
-fn set_meta(ctx: &Ctx, visit_id: &str, change: impl FnOnce(&mut Vars)) -> Result<()> {
+pub fn set_meta(ctx: &Ctx, visit_id: &str, change: impl FnOnce(&mut Vars)) -> Result<()> {
     let mut visit = db::load_visit(ctx.tx, visit_id)?;
     if let Some(meta) = visit.meta.as_object_mut() {
         change(meta);
     }
     db::save_meta(ctx.tx, &visit)
+}
+
+/// Set clauses for an UPDATE that cancels jobs: a protected command that is running when it is
+/// cancelled may have had its effect, so the job keeps an unresolved record for a person instead of
+/// being forgotten. `{why}` is replaced by the parameter that says why.
+pub const PROTECTED_IN_DOUBT: &str =
+    "recovery = CASE WHEN status = 'running' AND json_extract(spec, '$.protected') = 1 THEN 'unresolved' ELSE recovery END,
+     recovery_reason = CASE WHEN status = 'running' AND json_extract(spec, '$.protected') = 1
+                            THEN 'Cancelled while running: ' || {why} ELSE recovery_reason END,";
+
+/// Attempts whose job is no longer running them were taken away: they are closed as withdrawn.
+pub fn close_stale_attempts(ctx: &Ctx) -> Result<()> {
+    ctx.tx.execute(
+        "UPDATE job_attempts SET status = 'withdrawn', finished_at = ?1
+         WHERE finished_at IS NULL
+           AND attempt_id NOT IN (SELECT attempt_id FROM jobs WHERE status = 'running' AND attempt_id IS NOT NULL)",
+        [now()],
+    )?;
+    Ok(())
+}
+
+/// The states that waited for external requests are gone: a request nobody took is withdrawn; one
+/// a responder holds keeps a cancellation request for it, which the responder confirms
+/// (`external_cancelled`) once the run outside is stopped.
+pub fn withdraw_requests(ctx: &Ctx, column: &str, id: &str, why: &str) -> Result<()> {
+    debug_assert!(matches!(column, "visit_id" | "item_id" | "id"));
+    let at = now();
+    ctx.tx.execute(
+        &format!(
+            "UPDATE external_requests
+                SET status = CASE WHEN status = 'pending' THEN 'withdrawn' ELSE 'cancel_requested' END,
+                    finished_at = CASE WHEN status = 'pending' THEN ?2 ELSE finished_at END,
+                    cancel_reason = ?3, cancel_requested_at = ?2, updated_at = ?2
+              WHERE {column} = ?1 AND status IN ('pending', 'claimed', 'running')"
+        ),
+        params![id, at, why],
+    )?;
+    Ok(())
+}
+
+/// The result of an external request was accepted: the state it was made for ends with it.
+pub fn external_answered(ctx: &Ctx, item_id: &str, visit_id: &str, result: Value) -> Result<std::result::Result<(), AppError>> {
+    let mut item = db::load_item(ctx.tx, item_id)?;
+    let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
+    savepoint(ctx, "external_answer", || on_item(ctx, &mut item, &graph, |run| run.external_answered(visit_id, result)))
+}
+
+/// A protected command may have had its effect, and nothing says how it ended: the job stops
+/// with an unresolved record. Nothing runs it again until a person reconciles it (`job_reconcile`).
+pub fn in_doubt(ctx: &Ctx, job: &Job, why: &str, attempt_status: &str) -> Result<()> {
+    let at = now();
+    ctx.tx.execute(
+        "UPDATE jobs SET status = 'failed', recovery = 'unresolved', recovery_reason = ?2, error = ?2, token = NULL,
+                         lease_until = NULL, finished_at = ?3 WHERE id = ?1",
+        params![job.id, why, at],
+    )?;
+    ctx.tx.execute(
+        "UPDATE job_attempts SET status = ?2, finished_at = COALESCE(finished_at, ?3),
+                diagnostic = CASE WHEN diagnostic = '' THEN ?4 ELSE diagnostic || ' ' || ?4 END
+         WHERE attempt_id = ?1",
+        params![job.attempt_id, attempt_status, at, why],
+    )?;
+    Ok(())
 }
 
 struct Run<'a> {
@@ -712,6 +796,8 @@ impl<'a> Run<'a> {
             Ok(())
         } else if let Some(target) = node.called_process() {
             self.call(visit, node, target)
+        } else if let Some(spec) = node.external() {
+            self.request_external(visit, node, &spec)
         } else if let Some(spec) = node.run() {
             self.queue_command(visit, node, &spec)
         } else if let Some(spec) = node.timer().filter(|_| waits) {
@@ -742,8 +828,13 @@ impl<'a> Run<'a> {
             }
         } else if let Some(reference) = node.decision_ref() {
             // A decision of an imported DMN file.
-            let made = match db::find_decision(self.ctx.tx, reference)? {
-                Some((_, model)) => crate::dmn::evaluate(&model, reference, &self.vars_at(visit)?),
+            // A pinned item evaluates the DMN file bound when it was pinned, with what it imported then.
+            let found = match &self.item.snapshot_id {
+                Some(snapshot_id) => Some(crate::snapshot::decision(self.ctx.tx, snapshot_id, &self.item.process_id, &node.id)?),
+                None => db::find_decision(self.ctx.tx, reference)?.map(|(_, model)| model),
+            };
+            let made = match found {
+                Some(model) => crate::dmn::evaluate(&model, reference, &self.vars_at(visit)?),
                 None => Err(format!(
                     "no imported DMN file holds a decision '{reference}'; import it (decision_import) and let the engine check again"
                 )),
@@ -1172,15 +1263,87 @@ impl<'a> Run<'a> {
     fn disarm(&mut self, visit_id: &str, why: &str) -> Result<()> {
         let at = now();
         self.ctx.tx.execute(
-            "UPDATE jobs SET status = 'cancelled', finished_at = ?2, token = NULL, lease_until = NULL, error = ?3
-             WHERE visit_id = ?1 AND status IN ('queued', 'running')",
+            &format!(
+                "UPDATE jobs SET {}
+                         status = 'cancelled', finished_at = ?2, token = NULL, lease_until = NULL, error = ?3
+                 WHERE visit_id = ?1 AND status IN ('queued', 'running')",
+                PROTECTED_IN_DOUBT.replace("{why}", "?3")
+            ),
             params![visit_id, at, why],
         )?;
+        close_stale_attempts(self.ctx)?;
+        withdraw_requests(self.ctx, "visit_id", visit_id, why)?;
         self.ctx.tx.execute(
             "UPDATE subscriptions SET status = 'cancelled', closed_at = ?2 WHERE visit_id = ?1 AND status = 'open'",
             params![visit_id, at],
         )?;
         Ok(())
+    }
+
+    /// An external action: the request to the outside is made with the state, in the same
+    /// transaction, once. Nothing here waits on it: no job, lease or time limit.
+    fn request_external(&mut self, visit: &Visit, node: &Node, spec: &crate::model::ExternalSpec) -> Result<()> {
+        let vars = self.vars_at(visit)?;
+        let mut input = Map::new();
+        for (name, expression) in &spec.input {
+            match crate::expr::evaluate(expression, &vars) {
+                Ok(value) => {
+                    input.insert(name.clone(), value);
+                }
+                Err(problem) => {
+                    return self.problem(
+                        visit,
+                        format!(
+                            "The input '{name} = {expression}' of the request of '{}' could not be worked out: {problem}.",
+                            node.label()
+                        ),
+                    );
+                }
+            }
+        }
+        let definition_digest = match &self.item.snapshot_id {
+            Some(id) => Some(crate::snapshot::manifest(self.ctx.tx, id)?.0),
+            None => None,
+        };
+        let at = now();
+        // One request per state: entering the same state again (after a restart, a retry of the
+        // engine's own step) finds the one there is.
+        self.ctx.tx.execute(
+            "INSERT INTO external_requests (id, operation_id, item_id, process_id, visit_id, node_id, node_name, type, pool,
+                                            input, contract, snapshot_id, definition_digest, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+             ON CONFLICT(visit_id) DO NOTHING",
+            params![
+                new_id("ext"),
+                new_id("op"),
+                self.item.id,
+                self.item.process_id,
+                visit.id,
+                node.id,
+                node.label(),
+                spec.kind.trim(),
+                spec.pool(),
+                Value::Object(input).to_string(),
+                serde_json::to_string(&spec.result)?,
+                self.item.snapshot_id,
+                definition_digest,
+                at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// An external request was answered: its result is kept under the node's id and the state ends.
+    fn external_answered(&mut self, visit_id: &str, result: Value) -> Result<()> {
+        let visit = self.visit(visit_id)?;
+        if visit.status != "active" {
+            return Ok(());
+        }
+        if let Some(node) = self.graph.node(&visit.node_id) {
+            self.store_result(&visit, node, result)?;
+            self.finish_work(&visit, node)?;
+        }
+        self.reconsider()
     }
 
     /// Interrupts a state with everything inside it: inner states, jobs, subscriptions, called items.
@@ -1261,10 +1424,19 @@ impl<'a> Run<'a> {
             rendered["instance"] = json!(true);
         }
         let at = now();
+        // A protected command keeps the variables it was queued with: every attempt, and a retry a
+        // person authorizes, runs on exactly these, whatever the item's variables become.
+        let (inputs, fingerprint) = if spec.protected {
+            let inputs = Value::Object(vars.clone());
+            let marked = crate::snapshot::canonical(&json!({ "spec": rendered, "inputs": inputs }));
+            (Some(inputs.to_string()), Some(crate::snapshot::sha256_hex(marked.as_bytes())))
+        } else {
+            (None, None)
+        };
         tx.execute(
             "INSERT INTO jobs (id, item_id, process_id, visit_id, node_id, node_name, kind, pool, spec, status, run,
-                               max_attempts, created_at, finished_at, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'command', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                               max_attempts, created_at, finished_at, error, operation_id, requires, inputs, fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'command', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 new_id("job"),
                 self.item.id,
@@ -1279,7 +1451,11 @@ impl<'a> Run<'a> {
                 spec.retries as i64 + 1,
                 at,
                 (status == "failed").then_some(&at),
-                error
+                error,
+                new_id("op"),
+                json!(requirements(&rendered)).to_string(),
+                inputs,
+                fingerprint
             ],
         )?;
         Ok(())
@@ -1725,8 +1901,12 @@ impl<'a> Run<'a> {
         let at = now();
         for (_, start) in g.event_subs(scope.map(|v| v.node_id.as_str())) {
             self.ctx.tx.execute(
-                "UPDATE jobs SET status = 'cancelled', finished_at = ?4, token = NULL, lease_until = NULL, error = ?5
-                 WHERE item_id = ?1 AND visit_id = ?2 AND node_id = ?3 AND status IN ('queued', 'running')",
+                &format!(
+                    "UPDATE jobs SET {}
+                             status = 'cancelled', finished_at = ?4, token = NULL, lease_until = NULL, error = ?5
+                     WHERE item_id = ?1 AND visit_id = ?2 AND node_id = ?3 AND status IN ('queued', 'running')",
+                    PROTECTED_IN_DOUBT.replace("{why}", "?5")
+                ),
                 params![self.item.id, holder, start.id, at, why],
             )?;
             self.ctx.tx.execute(
@@ -2166,33 +2346,37 @@ impl<'a> Run<'a> {
 
     fn call(&mut self, visit: &Visit, node: &Node, target: &str) -> Result<()> {
         let tx = self.ctx.tx;
-        let by_id: Option<String> =
-            tx.query_row("SELECT id FROM processes WHERE id = ?1 AND kind = 'process'", [target], |r| r.get(0)).optional()?;
-        let process_id = match by_id {
-            Some(id) => id,
-            None => {
-                let mut stmt = tx.prepare("SELECT id FROM processes WHERE kind = 'process' AND name = ?1 COLLATE NOCASE")?;
-                let named: Vec<String> = stmt.query_map([target], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-                match named.as_slice() {
-                    [one] => one.clone(),
-                    [] => {
-                        return self.problem(
-                            visit,
-                            format!("'{}' calls the process '{target}', which does not exist (templates cannot be called; create a process from the template).", node.label()),
-                        );
-                    }
-                    _ => {
-                        return self.problem(
-                            visit,
-                            format!(
-                                "'{}' calls '{target}', but {} processes have that name; use the id.",
-                                node.label(),
-                                named.len()
-                            ),
-                        );
-                    }
+        // A pinned item calls the process its snapshot bound when it was pinned, as pinned then.
+        let process_id = match &self.item.snapshot_id {
+            Some(snapshot_id) => {
+                let bound = crate::snapshot::called(tx, snapshot_id, &self.item.process_id, &node.id)?;
+                let exists: bool = tx.query_row("SELECT COUNT(*) > 0 FROM processes WHERE id = ?1", [&bound], |r| r.get(0))?;
+                if !exists {
+                    return self.problem(
+                        visit,
+                        format!(
+                            "'{}' calls the pinned process '{bound}', which was deleted; the called item has nowhere to be kept.",
+                            node.label()
+                        ),
+                    );
                 }
+                bound
             }
+            None => match crate::snapshot::resolve_called(tx, target)? {
+                crate::snapshot::Called::Found(id) => id,
+                crate::snapshot::Called::Missing => {
+                    return self.problem(
+                        visit,
+                        format!("'{}' calls the process '{target}', which does not exist (templates cannot be called; create a process from the template).", node.label()),
+                    );
+                }
+                crate::snapshot::Called::Ambiguous(n) => {
+                    return self.problem(
+                        visit,
+                        format!("'{}' calls '{target}', but {n} processes have that name; use the id.", node.label()),
+                    );
+                }
+            },
         };
         let mut depth = 0;
         let mut up = self.item.parent_item_id.clone();
@@ -2221,8 +2405,8 @@ impl<'a> Run<'a> {
         let given = Value::Object(if node.hands_all() { self.vars_at(visit)? } else { self.locals_at(visit)? });
         tx.execute(
             "INSERT INTO items (id, process_id, name, description, external_ref, metadata, status, created_at, updated_at,
-                                variables, parent_item_id, parent_visit_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?10, 'not_started', ?6, ?6, ?7, ?8, ?9)",
+                                variables, parent_item_id, parent_visit_id, snapshot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?10, 'not_started', ?6, ?6, ?7, ?8, ?9, ?11)",
             params![
                 child_id,
                 process_id,
@@ -2234,7 +2418,9 @@ impl<'a> Run<'a> {
                 self.item.id,
                 visit.id,
                 // What it was given, so that only what it changed is handed back.
-                json!({ "called_with": given }).to_string()
+                json!({ "called_with": given }).to_string(),
+                // A pinned item's called items run on the same snapshot.
+                self.item.snapshot_id
             ],
         )?;
         set_meta(self.ctx, &visit.id, |m| {
@@ -2565,10 +2751,16 @@ impl<'a> Run<'a> {
             item.completed_at = Some(at.clone());
             // Nothing listens for a completed item any more: the event sub-processes of the top level stop.
             self.ctx.tx.execute(
-                "UPDATE jobs SET status = 'cancelled', finished_at = ?2, token = NULL, lease_until = NULL, error = 'The item was completed.'
-                 WHERE item_id = ?1 AND status IN ('queued', 'running')",
+                &format!(
+                    "UPDATE jobs SET {}
+                             status = 'cancelled', finished_at = ?2, token = NULL, lease_until = NULL, error = 'The item was completed.'
+                     WHERE item_id = ?1 AND status IN ('queued', 'running')",
+                    PROTECTED_IN_DOUBT.replace("{why}", "'The item was completed while the protected command was running.'")
+                ),
                 params![item.id, at],
             )?;
+            close_stale_attempts(self.ctx)?;
+            withdraw_requests(self.ctx, "item_id", &item.id, "The item was completed.")?;
             self.ctx.tx.execute(
                 "UPDATE subscriptions SET status = 'cancelled', closed_at = ?2 WHERE item_id = ?1 AND status = 'open'",
                 params![item.id, at],
@@ -2812,7 +3004,7 @@ fn starts_interrupting(start: &Node) -> bool {
 /// Runs `work` on one item and brings it to rest. What it causes elsewhere is added to `deferred`.
 fn with_run<T>(ctx: &Ctx, item_id: &str, deferred: &mut Vec<Deferred>, work: impl FnOnce(&mut Run) -> Result<T>) -> Result<T> {
     let mut item = db::load_item(ctx.tx, item_id)?;
-    let graph = db::load_process(ctx.tx, &item.process_id)?.graph;
+    let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
     let mut run = Run::new(ctx, &graph, &mut item, deferred)?;
     let out = work(&mut run)?;
     run.settle()?;
@@ -3369,10 +3561,11 @@ fn create_started(
 ) -> Result<Value> {
     let id = new_id("itm");
     let at = now();
+    let snapshot = if process.pin_items { Some(crate::snapshot::pin(ctx.tx, &process.id)?) } else { None };
     ctx.tx.execute(
-        "INSERT INTO items (id, process_id, name, description, status, created_at, updated_at, variables)
-         VALUES (?1, ?2, ?3, ?4, 'not_started', ?5, ?5, ?6)",
-        params![id, process.id, label, description, at, Value::Object(variables.clone()).to_string()],
+        "INSERT INTO items (id, process_id, name, description, status, created_at, updated_at, variables, snapshot_id)
+         VALUES (?1, ?2, ?3, ?4, 'not_started', ?5, ?5, ?6, ?7)",
+        params![id, process.id, label, description, at, Value::Object(variables.clone()).to_string(), snapshot],
     )?;
     with_run(ctx, &id, deferred, |run| run.begin_at(start))?;
     Ok(json!({ "item_id": id, "item_name": label, "process_id": process.id, "process_name": process.name }))
@@ -3838,7 +4031,7 @@ pub fn work_done(ctx: &Ctx, job: &Job, result: Option<Value>, exit_code: Option<
     // The result is kept whatever happens next.
     let own = db::load_visit(ctx.tx, &job.visit_id).is_ok_and(|v| v.node_id == job.node_id);
     let mut item = db::load_item(ctx.tx, &job.item_id)?;
-    let graph = db::load_process(ctx.tx, &item.process_id)?.graph;
+    let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
     if job.spec.get("asks").is_some() {
         // The answer to a condition of the state itself stays on the job, where it is looked up.
     } else if own && job.spec["conditions"] == json!(true) {
@@ -3895,7 +4088,7 @@ pub fn attempt_failed(
     if status == "failed" && job.spec["conditions"] != json!(true) {
         let code = error_code.map(str::trim).unwrap_or_default().to_string();
         let mut item = db::load_item(ctx.tx, &job.item_id)?;
-        let graph = db::load_process(ctx.tx, &item.process_id)?.graph;
+        let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
         let caught = savepoint(ctx, "catch", || {
             on_item(ctx, &mut item, &graph, |run| {
                 let Some(catch) = run.find_catcher(Some(job.visit_id.clone()), "error", &code)? else {
@@ -3927,6 +4120,22 @@ pub fn expire_leases(ctx: &Ctx) -> Result<usize> {
     for job in &expired {
         let worker = job.worker.as_deref().unwrap_or("its worker");
         let error = format!("Worker '{worker}' stopped reporting during attempt {}.", job.attempt);
+        if job.protected() {
+            // The command may have run, and may still be running: it is not handed out again.
+            in_doubt(
+                ctx,
+                job,
+                &format!(
+                    "{error} The protected command may have had its effect; reconcile the job before anything runs it again."
+                ),
+                "lost",
+            )?;
+            continue;
+        }
+        ctx.tx.execute(
+            "UPDATE job_attempts SET status = 'lost', finished_at = ?2, diagnostic = ?3 WHERE attempt_id = ?1",
+            params![job.attempt_id, now(), error],
+        )?;
         let lost: i64 = ctx.tx.query_row("SELECT lost FROM jobs WHERE id = ?1", [&job.id], |r| r.get(0))?;
         let mut job = job.clone();
         if lost < MAX_LOST_WORKERS {
@@ -3985,6 +4194,25 @@ pub fn retry_job(ctx: &Ctx, job: &Job) -> Result<()> {
     if visit.status != "active" {
         return Err(AppError::conflict(format!("'{}' is no longer waiting for this job; the item has moved on", job.node_name)));
     }
+    if job.protected() {
+        if matches!(job.recovery.as_str(), "unresolved" | "blocked") {
+            return Err(AppError::conflict(format!(
+                "the protected command of '{}' may have had its effect ({}); reconcile it with job_reconcile instead of retrying",
+                job.node_name, job.recovery_reason
+            )));
+        }
+        // It is known not to have started (or a person authorized one more run): it runs again as it
+        // was queued, with the same inputs and the same operation id.
+        set_meta(ctx, &visit.id, |m| {
+            m.insert("stepped_in".into(), json!(now()));
+        })?;
+        ctx.tx.execute(
+            "UPDATE jobs SET status = 'queued', error = '', exit_code = NULL, finished_at = NULL, worker = NULL, token = NULL,
+                             lease_until = NULL, max_attempts = attempt + 1 WHERE id = ?1",
+            [&job.id],
+        )?;
+        return Ok(());
+    }
     if job.kind == "timer" {
         ctx.tx.execute(
             "UPDATE jobs SET status = 'queued', error = '', finished_at = NULL, due_at = ?2 WHERE id = ?1",
@@ -3993,7 +4221,7 @@ pub fn retry_job(ctx: &Ctx, job: &Job) -> Result<()> {
         return Ok(());
     }
     let mut item = db::load_item(ctx.tx, &job.item_id)?;
-    let graph = db::load_process(ctx.tx, &item.process_id)?.graph;
+    let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
     let mut deferred = Vec::new();
     if job.spec["conditions"] == json!(true) {
         // The conditions are asked again as the diagram has them now.

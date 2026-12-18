@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, type AvailableAction, type BoundaryOption, type EventSubOption, type GNode, type ItemView, type Job, type Process, type Variables, type Visit } from "../api";
 import { eventType, listensFor, scriptOf, timerDuration, timerText } from "../diagram/performer";
 import { Attachments } from "../components/Attachments";
+import { JobRecovery, RequestPanel } from "../components/Recovery";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { ErrorBox, Icon, ItemPill, Spinner, StatusPill, ago, dateTime, duration, parseValue, showValue, until, useActor } from "../util";
 
@@ -63,7 +64,9 @@ export function ItemPage() {
   if (!item.data || !process.data || !meta.data) return <div className="page muted">Loading…</div>;
   const it = item.data;
   const t = it.tracking;
-  const selectedNode = selection?.type === "node" ? process.data.graph.nodes.find((n) => n.id === selection.id) : undefined;
+  // A pinned item runs on its own snapshot of the diagram: it is shown and acted on with that one.
+  const shown: Process = it.snapshot ? { ...process.data, graph: it.snapshot.graph } : process.data;
+  const selectedNode = selection?.type === "node" ? shown.graph.nodes.find((n) => n.id === selection.id) : undefined;
   const variableCount = Object.keys(it.variables ?? {}).length;
 
   return (
@@ -122,10 +125,12 @@ export function ItemPage() {
         </div>
       )}
 
+      {it.snapshot && <SnapshotBanner snapshot={it.snapshot} />}
+
       <div className="split">
         <div className="canvas-wrap">
           <Canvas
-            graph={process.data.graph}
+            graph={shown.graph}
             meta={meta.data}
             resolved={process.data.resolved}
             mode="track"
@@ -143,6 +148,7 @@ export function ItemPage() {
             <span><i className="swatch todo" /> not reached</span>
             <span><Icon name="person" size={12} /> done by a person</span>
             <span><Icon name="gear" size={12} /> run by a worker</span>
+            <span><Icon name="external" size={12} /> done outside</span>
             <span><Icon name="note" size={12} /> notes</span>
             <span><Icon name="clip" size={12} /> documents</span>
             <span><Icon name="loop" size={12} /> times entered</span>
@@ -162,10 +168,10 @@ export function ItemPage() {
           </div>
           {tab === "now" && (
             <div className="props">
-              <NextActions item={it} process={process.data} onSelectNode={(id) => setSelection({ type: "node", id })} />
+              <NextActions item={it} process={shown} onSelectNode={(id) => setSelection({ type: "node", id })} />
               <hr />
               {selectedNode ? (
-                <NodeDetails item={it} process={process.data} nodeId={selectedNode.id} />
+                <NodeDetails item={it} process={shown} nodeId={selectedNode.id} />
               ) : (
                 <>
                   <p className="muted small">Select a state in the diagram to see its visits, notes and documents.</p>
@@ -217,6 +223,31 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
     refresh();
   };
   const called = item.tracking.children.length > 0 && <CalledItems item={item} />;
+  // Protected work in doubt and requests outside whose state is no longer open: still a person's to settle.
+  const shownVisits = new Set(item.tracking.actions.map((a) => a.visit_id));
+  const loose = Object.values(item.tracking.jobs).filter((j) => (j.recovery === "unresolved" || j.recovery === "blocked") && !shownVisits.has(j.visit_id));
+  const looseRequests = (item.external_requests ?? []).filter(
+    (r) => !shownVisits.has(r.visit_id ?? "") && (r.status === "claimed" || r.status === "running" || r.status === "cancel_requested"),
+  );
+  const settle = (loose.length > 0 || looseRequests.length > 0) && (
+    <div className="in-doubt-list">
+      <h4>
+        <Icon name="warn" size={13} /> Still to settle
+      </h4>
+      {loose.map((j) => (
+        <div key={j.id} className="action-card problem">
+          <strong>{j.node_name}</strong>
+          <JobRecovery job={j} itemId={item.id} actor={actor} onDone={jobChanged} />
+        </div>
+      ))}
+      {looseRequests.map((r) => (
+        <div key={r.id} className="action-card">
+          <strong>{r.node_name}</strong>
+          <RequestPanel request={r} itemId={item.id} actor={actor} onDone={jobChanged} />
+        </div>
+      ))}
+    </div>
+  );
   if (item.status === "completed") {
     return (
       <section className="next">
@@ -228,6 +259,7 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
               ? `Ended ${dateTime(item.completed_at)} in an error end event (${item.outcome.slice(6) || "no code"}) that nothing caught.`
               : `Finished ${dateTime(item.completed_at)} after ${item.tracking.rework_count} rework loop(s).`}
         </p>
+        {settle}
         {called}
       </section>
     );
@@ -263,6 +295,7 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
         <InsideList item={item} process={props.process} actor={actor} onDone={done} onSelectNode={onSelectNode} />
       )}
       <CanStart item={item} actor={actor} onDone={done} onSelectNode={onSelectNode} />
+      {settle}
       {called}
     </section>
   );
@@ -590,6 +623,31 @@ function WaitsFor({ icon, tone, children }: { icon: ReactNode; tone?: "warn" | "
   );
 }
 
+/** A pinned item: which snapshot it runs on, and which of its definitions were edited since. */
+function SnapshotBanner({ snapshot }: { snapshot: NonNullable<ItemView["snapshot"]> }) {
+  const changed = [...snapshot.processes, ...snapshot.decisions].filter((d) => d.changed_since);
+  return (
+    <div className="banner pinned" title={`SHA-256 of its manifest: ${snapshot.digest}. Each pinned definition is checked against its own SHA-256 before use.`}>
+      <Icon name="copy" />
+      <div>
+        <strong>Pinned</strong> to the definitions it started with ({dateTime(snapshot.created_at)}, <code>{snapshot.digest.slice(0, 12)}</code>). The diagram
+        here is that one.{" "}
+        {changed.length === 0 ? (
+          <span className="muted">Nothing was edited since.</span>
+        ) : (
+          <span>
+            Edited since, without effect on this item:{" "}
+            {changed
+              .map((d) => (d.current_version != null ? `${d.name} (v${d.version} → v${d.current_version})` : `${d.name} (deleted)`))
+              .join(", ")}
+            .
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ActionCard(props: {
   item: ItemView;
   action: AvailableAction;
@@ -628,7 +686,10 @@ function ActionCard(props: {
   const timer = job?.kind === "timer" ? job : null;
   const open = !!job && (job.status === "queued" || job.status === "running");
   // The command did not give a result: closing by hand has to say whether the work passed.
-  const byHand = !!command && !asking && command.status !== "succeeded" && a.choose === "none";
+  // Not for a command with a result contract: only its result, or a reconciliation, may say how it went.
+  const contracted = !!command?.spec?.result;
+  const byHand = !!command && !asking && !contracted && command.status !== "succeeded" && a.choose === "none";
+  const inDoubt = command?.recovery === "unresolved";
   const result = (ok: boolean): Variables => ({ [a.node_id]: { ok, manual: true, actor } });
   const tone = a.problem ? "problem" : a.action;
 
@@ -677,10 +738,14 @@ function ActionCard(props: {
               : `A worker could not evaluate ${asked}: retry, or close the state by hand to go on.`
             : asking
               ? "The conditions on its flows could not be evaluated: retry, or pick the outcome by hand."
-              : "The command failed and waits for a person."}{" "}
+              : inDoubt
+                ? "A protected command may have had its effect, and nothing says how it ended."
+                : "The command failed and waits for a person."}{" "}
           {command.error}
         </WaitsFor>
       )}
+      {command && !asking && <JobRecovery key={`${command.id}-${command.recovery}`} job={command} itemId={item.id} actor={actor} onDone={props.onJobChanged} />}
+      {a.request && <RequestPanel key={`${a.request.id}-${a.request.status}`} request={a.request} itemId={item.id} actor={actor} onDone={props.onJobChanged} />}
       {a.action === "close" && command?.status === "cancelled" && (
         <WaitsFor icon={<Icon name="stop" size={14} />} tone="warn">
           {own
@@ -724,7 +789,7 @@ function ActionCard(props: {
           Waits for the called item <Link to={`/items/${child.item_id}`}>{child.name}</Link> <ItemPill status={child.status} outcome={child.outcome} />
         </WaitsFor>
       )}
-      {a.action === "close" && !job && !a.problem && hears.length === 0 && !child && (
+      {a.action === "close" && !job && !a.problem && hears.length === 0 && !child && !a.request && (
         <WaitsFor icon={<Icon name={a.performer === "person" ? "person" : a.performer === "event" ? "mail" : "clock"} size={14} />}>
           {a.performer === "event"
             ? props.category === "gate"
@@ -754,7 +819,7 @@ function ActionCard(props: {
         <>
           {job && (job.status === "failed" || job.status === "cancelled" || open) && (
             <div className="action-buttons">
-              {(job.status === "failed" || job.status === "cancelled") && (
+              {(job.status === "failed" || job.status === "cancelled") && !job.recovery && (
                 <button className="btn primary small" onClick={() => retry.mutate(job.id)} disabled={busy} title="Put the job back in the queue">
                   <Icon name="refresh" size={13} /> Retry
                 </button>

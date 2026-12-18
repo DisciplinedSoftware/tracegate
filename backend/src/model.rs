@@ -113,6 +113,134 @@ pub struct RunSpec {
     /// (a runaway rework loop). Default 5.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub max_runs: u32,
+    /// What the command must report, and what each exit code means. With it, the command writes a
+    /// result envelope to `$TG_OUTPUT` instead of free variables, and the state closes only on a
+    /// result that names one of these outcomes, matches the exit code and carries the evidence the
+    /// outcome requires. See `ResultContract`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultContract>,
+    /// Protected execution, for commands with effects outside Tracegate that must not happen
+    /// twice. Needs `result`. Once the command may have started, nothing that leaves its outcome
+    /// in doubt (a lost worker, a timeout, a cancellation, an unreadable result) runs it again by
+    /// itself: the job waits for a person to reconcile it (`job_reconcile`). The command keeps the
+    /// inputs it was queued with, and sees a stable `$TG_OPERATION_ID` to deduplicate on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protected: bool,
+}
+
+/// An action whose work is done outside Tracegate, by a system that takes requests and answers
+/// later (`data.external`): a batch farm, an investigation by an agent, a review in another tool.
+/// No worker waits for it and there is no time limit: the request is kept until it is answered,
+/// withdrawn or cancelled, across restarts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSpec {
+    /// What kind of request it is, for the responders that list them (e.g. `batch`, `investigation`).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Which responders take it. Default `default`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pool: String,
+    /// What the request carries: names with expressions over what the state sees (e.g. `{ "repo": "repo_url" }`).
+    /// Worked out once, when the request is made; it does not change afterwards. Default: nothing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub input: std::collections::BTreeMap<String, String>,
+    /// What the answer must be. Required.
+    pub result: ResultContract,
+}
+
+impl ExternalSpec {
+    pub fn read(value: &Value) -> std::result::Result<ExternalSpec, String> {
+        let spec: ExternalSpec = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        if spec.kind.trim().is_empty() {
+            return Err("it needs a type".into());
+        }
+        spec.result.check(false).map_err(|p| format!("its result contract: {p}"))?;
+        Ok(spec)
+    }
+    pub fn pool(&self) -> &str {
+        if self.pool.trim().is_empty() { DEFAULT_POOL } else { self.pool.trim() }
+    }
+}
+
+/// The version of the result contract and result envelope formats this server reads.
+pub const RESULT_CONTRACT_VERSION: u32 = 1;
+
+/// What a command or an external action must report (`run.result`, `data.external.result`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultContract {
+    /// The version of this format: 1.
+    pub version: u32,
+    /// The outcomes the work may end with, by name (lower case letters, digits and `_`). The names
+    /// are the process's own: Tracegate gives none of them a meaning. The outcome is kept as
+    /// `<node id>.outcome`, for the conditions of the flows that follow.
+    pub outcomes: std::collections::BTreeMap<String, OutcomeSpec>,
+}
+
+/// One outcome of a result contract.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutcomeSpec {
+    /// Commands: the exit codes that mean this outcome. A code that no outcome lists breaks the
+    /// contract, `allow_failure` or not. External actions have no exit codes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_codes: Vec<i64>,
+    /// The roles of the evidence a result with this outcome must carry, e.g. `report`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
+fn valid_contract_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && name.len() <= 64
+}
+
+impl ResultContract {
+    /// Checks the declaration. `commands`: whether it belongs to a command (outcomes need exit
+    /// codes) or to an external action (they have none).
+    pub fn check(&self, commands: bool) -> std::result::Result<(), String> {
+        if self.version != RESULT_CONTRACT_VERSION {
+            return Err(format!("its version is {}, and this server reads version {RESULT_CONTRACT_VERSION}", self.version));
+        }
+        if self.outcomes.is_empty() {
+            return Err("it names no outcome".into());
+        }
+        let mut codes: std::collections::BTreeMap<i64, &str> = Default::default();
+        for (name, spec) in &self.outcomes {
+            if !valid_contract_name(name) {
+                return Err(format!(
+                    "the outcome name '{name}' is not valid: use lower case letters, digits and '_', starting with a letter"
+                ));
+            }
+            for role in &spec.evidence {
+                if !valid_contract_name(role) {
+                    return Err(format!(
+                        "the evidence role '{role}' of '{name}' is not valid: use lower case letters, digits and '_'"
+                    ));
+                }
+            }
+            if commands && spec.exit_codes.is_empty() {
+                return Err(format!("the outcome '{name}' lists no exit code, so no command can end with it"));
+            }
+            if !commands && !spec.exit_codes.is_empty() {
+                return Err(format!("the outcome '{name}' lists exit codes, but an external action has none"));
+            }
+            for code in &spec.exit_codes {
+                if let Some(other) = codes.insert(*code, name) {
+                    return Err(format!("the exit code {code} means both '{other}' and '{name}'"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The outcome an exit code means.
+    pub fn outcome_of(&self, exit_code: i64) -> Option<&str> {
+        self.outcomes.iter().find(|(_, o)| o.exit_codes.contains(&exit_code)).map(|(n, _)| n.as_str())
+    }
 }
 
 /// Runs an action once per element of a list (BPMN multi-instance), in `data.multi_instance`.
@@ -171,7 +299,7 @@ impl TimerSpec {
     /// The first moment the timer fires, for a state that starts now.
     pub fn first(&self) -> Option<String> {
         match self {
-            TimerSpec::After(span) => Some(crate::calendar::stamp(span.after(chrono::Utc::now()))),
+            TimerSpec::After(span) => Some(crate::calendar::stamp(span.after(crate::db::clock()))),
             TimerSpec::At(at) => Some(at.clone()),
             TimerSpec::Cycle { start, every, .. } => start.clone().or_else(|| every.first()),
         }
@@ -613,6 +741,11 @@ impl Node {
     }
     /// The command a worker runs here: the action's own command, or the interpreter of its script.
     /// Only actions execute.
+    /// The external action this action asks for (`data.external`), when it is one.
+    pub fn external(&self) -> Option<ExternalSpec> {
+        let value = self.data.get("external").filter(|_| self.role() == Role::Action)?;
+        ExternalSpec::read(value).ok()
+    }
     pub fn run(&self) -> Option<RunSpec> {
         if self.role() != Role::Action {
             return None;
@@ -927,6 +1060,8 @@ impl Node {
             "steps"
         } else if self.called_process().is_some() {
             "process"
+        } else if self.external().is_some() {
+            "external"
         } else if self.run().is_some() {
             "worker"
         } else if self.role() == Role::Boundary || self.throws() {
@@ -1380,6 +1515,32 @@ impl Graph {
                     n += 1;
                 }
                 self.edges[i].id = id;
+            }
+        }
+        for n in &self.nodes {
+            if let Some(run) = &n.run {
+                if let Some(contract) = &run.result
+                    && let Err(problem) = contract.check(true)
+                {
+                    return Err(AppError::invalid(format!("the result contract of '{}' cannot be used: {problem}", n.label())));
+                }
+                if run.protected && run.result.is_none() {
+                    return Err(AppError::invalid(format!(
+                        "'{}' is protected but declares no result contract (run.result); a protected command needs one, so that its outcome is never guessed",
+                        n.label()
+                    )));
+                }
+            }
+            if let Some(external) = n.data.get("external") {
+                if let Err(problem) = ExternalSpec::read(external) {
+                    return Err(AppError::invalid(format!("the external action of '{}' cannot be used: {problem}", n.label())));
+                }
+                if n.run.is_some() || n.called_process().is_some() {
+                    return Err(AppError::invalid(format!(
+                        "'{}' is an external action (data.external); it cannot also have a command or call a process",
+                        n.label()
+                    )));
+                }
             }
         }
         for n in self.nodes.iter_mut() {

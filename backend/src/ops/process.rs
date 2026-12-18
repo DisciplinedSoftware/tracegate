@@ -252,6 +252,7 @@ struct ProcessSummary {
     created_at: String,
     updated_at: String,
     node_count: usize,
+    pin_items: bool,
     item_count: i64,
     items_in_progress: i64,
     items_completed: i64,
@@ -267,6 +268,7 @@ fn summaries(ctx: &Ctx, kind: Option<&str>) -> Result<Vec<ProcessSummary>> {
         )?;
         out.push(ProcessSummary {
             node_count: p.graph.nodes.len(),
+            pin_items: p.pin_items,
             id: p.id,
             kind: p.kind,
             name: p.name,
@@ -380,6 +382,9 @@ struct CreateInput {
     /// its file name). A script found here is taken into the process; one that is missing is named in `import_warnings`.
     #[serde(default)]
     resources: std::collections::BTreeMap<String, String>,
+    /// Pin the items this process creates by itself (timer, message, signal and condition starts):
+    /// each runs on a snapshot of the definitions taken when it is created. Default false.
+    pin_items: Option<bool>,
 }
 
 /// Copies a definition, including its definition-level notes and documents.
@@ -395,6 +400,7 @@ fn copy_definition(ctx: &Ctx, from: &Process, kind: &str, name: String, descript
         created_at: at.clone(),
         updated_at: at.clone(),
         graph: from.graph.clone(),
+        pin_items: from.pin_items,
     };
     db::insert_process(ctx.tx, &p)?;
     ctx.tx.execute(
@@ -461,6 +467,7 @@ fn process_create(ctx: &Ctx, input: CreateInput) -> Result<ProcessView> {
         created_at: at.clone(),
         updated_at: at,
         graph,
+        pin_items: input.pin_items.unwrap_or(false),
     };
     db::insert_process(ctx.tx, &p)?;
     ctx.touch(Some(&p.id), None);
@@ -522,11 +529,12 @@ fn check_version(p: &Process, expected: Option<i64>) -> Result<()> {
 }
 
 /// Validates and stores a changed diagram. A state an item is currently in cannot be removed.
+/// Pinned items do not count: they keep running on their snapshot.
 fn save_graph(ctx: &Ctx, p: &mut Process) -> Result<()> {
     p.graph.normalize()?;
     let mut stmt = ctx.tx.prepare(
         "SELECT DISTINCT v.node_id, v.node_name, i.name FROM visits v JOIN items i ON i.id = v.item_id
-         WHERE i.process_id = ?1 AND v.status != 'closed'",
+         WHERE i.process_id = ?1 AND v.status != 'closed' AND i.snapshot_id IS NULL",
     )?;
     let open = stmt
         .query_map([&p.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
@@ -552,6 +560,8 @@ struct UpdateInput {
     graph: Option<Graph>,
     /// Reject the change if the process is no longer at this version (someone else edited it).
     expected_version: Option<i64>,
+    /// Pin the items this process creates by itself (timer, message, signal and condition starts).
+    pin_items: Option<bool>,
 }
 
 fn process_update(ctx: &Ctx, input: UpdateInput) -> Result<ProcessView> {
@@ -568,6 +578,9 @@ fn process_update(ctx: &Ctx, input: UpdateInput) -> Result<ProcessView> {
     }
     if let Some(g) = input.graph {
         p.graph = g;
+    }
+    if let Some(pin) = input.pin_items {
+        p.pin_items = pin;
     }
     save_graph(ctx, &mut p)?;
     view(ctx, p, vec![])
@@ -589,6 +602,24 @@ fn process_delete(ctx: &Ctx, input: DeleteInput) -> Result<Value> {
         return Err(AppError::conflict(format!(
             "'{}' still tracks {items} item(s); pass force=true to delete them and their history as well",
             p.name
+        )));
+    }
+    // Pinned items of other processes that may still call this one would lose the items they
+    // called, or have nowhere to keep the next one: they have to end first.
+    let needed = crate::snapshot::processes_needed_by_open_items(ctx.tx)?;
+    if let Some(snapshots) = needed.get(&p.id) {
+        let mut stmt = ctx.tx.prepare(&format!(
+            "SELECT name FROM items WHERE status != 'completed' AND process_id != ?1 AND snapshot_id IN ({}) ORDER BY name LIMIT 5",
+            vec!["?"; snapshots.len()].join(", ")
+        ))?;
+        let mut values: Vec<&str> = vec![p.id.as_str()];
+        values.extend(snapshots.iter().map(String::as_str));
+        let names: Vec<String> =
+            stmt.query_map(rusqlite::params_from_iter(values), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        return Err(AppError::conflict(format!(
+            "'{}' is pinned as a called process by items that are still open ({}); complete or delete them first",
+            p.name,
+            names.join(", ")
         )));
     }
     let mut stmt = ctx.tx.prepare("SELECT id FROM documents WHERE process_id = ?1 AND kind = 'file'")?;
@@ -815,16 +846,23 @@ fn node_update(ctx: &Ctx, input: NodeInput) -> Result<Value> {
                 e.target = new_id.clone();
             }
         }
-        // Keep history and attachments pointing at the renamed node.
+        // Keep history and attachments pointing at the renamed node. Pinned items keep the node
+        // ids of their snapshot, so their history, work and attachments are left as they are.
         for table in ["notes", "documents"] {
             ctx.tx.execute(
-                &format!("UPDATE {table} SET node_id = ?3 WHERE process_id = ?1 AND node_id = ?2"),
+                &format!(
+                    "UPDATE {table} SET node_id = ?3 WHERE process_id = ?1 AND node_id = ?2
+                       AND (item_id IS NULL OR item_id IN (SELECT id FROM items WHERE snapshot_id IS NULL))"
+                ),
                 params![p.id, node_id, new_id],
             )?;
         }
         for table in ["visits", "jobs", "subscriptions"] {
             ctx.tx.execute(
-                &format!("UPDATE {table} SET node_id = ?3 WHERE node_id = ?2 AND item_id IN (SELECT id FROM items WHERE process_id = ?1)"),
+                &format!(
+                    "UPDATE {table} SET node_id = ?3 WHERE node_id = ?2
+                       AND item_id IN (SELECT id FROM items WHERE process_id = ?1 AND snapshot_id IS NULL)"
+                ),
                 params![p.id, node_id, new_id],
             )?;
         }

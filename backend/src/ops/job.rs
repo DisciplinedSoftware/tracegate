@@ -49,21 +49,21 @@ pub fn ops() -> Vec<Op> {
             "job_complete",
             "POST",
             "/jobs/{job_id}/complete",
-            "For workers: report that the command ran, with its exit code, output variables and captured log. The engine stores the result under the node's id and moves the item on.",
+            "For workers: report that the command ran, with its exit code, output variables and captured log. The engine stores the result under the node's id and moves the item on. A job with a result contract (`spec.result`) reports its result envelope in `result` instead (or says in `result_problem` why it has none); the engine checks it against the contract before the item moves on. An identical report sent again (an answer that was lost) gets the same answer.",
             job_complete,
         ),
         op(
             "job_fail",
             "POST",
             "/jobs/{job_id}/fail",
-            "For workers: report that the command could not be run to the end (it timed out, could not start...). It is tried again while retries are left; after that it waits for a person.",
+            "For workers: report that the command could not be run to the end (it timed out, could not start...). It is tried again while retries are left; after that it waits for a person. Say `launched: false` when the command is known not to have started: only then is a protected job tried again by itself.",
             job_fail,
         ),
         op(
             "job_retry",
             "POST",
             "/jobs/{job_id}/retry",
-            "Put a failed or cancelled job back in the queue. The command is prepared again from the current diagram and variables.",
+            "Put a failed or cancelled job back in the queue. The command is prepared again from the current diagram and variables (for a pinned item: its pinned diagram). A protected job runs again as it was queued, and only when it is known not to have started; one whose outcome is in doubt is settled with job_reconcile.",
             job_retry,
         ),
         op(
@@ -72,6 +72,13 @@ pub fn ops() -> Vec<Op> {
             "/jobs/{job_id}/cancel",
             "Cancel a queued or running job. The state stays open: close it by hand (state_close) or retry the job.",
             job_cancel,
+        ),
+        op(
+            "job_reconcile",
+            "POST",
+            "/jobs/{job_id}/reconcile",
+            "For people: settle a protected job whose outcome is in doubt (recovery = unresolved or blocked). Give your name (`actor`), why (`reason`), the job's `operation_id` and `evidence` of what you found. `confirm` records the result it did produce (a result envelope in `result`) without running anything, and moves the item on. `retry` lets the command run once more with the inputs it was queued with; it needs `prior_finished: true`, saying the earlier run is known to have finished or been fenced off, with evidence of that. `block` records that it stays as it is for now. Each decision is kept (`job_get` lists them).",
+            job_reconcile,
         ),
         op(
             "worker_list",
@@ -116,8 +123,60 @@ struct IdInput {
     job_id: String,
 }
 
-fn job_get(ctx: &Ctx, input: IdInput) -> Result<Job> {
-    db::load_job(ctx.tx, &input.job_id)
+fn job_get(ctx: &Ctx, input: IdInput) -> Result<Value> {
+    let job = db::load_job(ctx.tx, &input.job_id)?;
+    let mut out = serde_json::to_value(&job)?;
+    out["attempts"] = json!(attempts_of(ctx, &job.id)?);
+    out["recoveries"] = json!(recoveries_of(ctx, &job.id)?);
+    out["recovery_actions"] = json!(recovery_actions(&job));
+    Ok(out)
+}
+
+/// Every attempt of a job, oldest first, with what was reported as it was received.
+pub fn attempts_of(ctx: &Ctx, job_id: &str) -> Result<Vec<Value>> {
+    let mut stmt = ctx.tx.prepare(
+        "SELECT attempt_id, attempt, worker, started_at, finished_at, status, exit_code, outcome, report, diagnostic
+         FROM job_attempts WHERE job_id = ?1 ORDER BY attempt, started_at",
+    )?;
+    let rows = stmt
+        .query_map([job_id], |r| {
+            Ok(json!({
+                "attempt_id": r.get::<_, String>(0)?, "attempt": r.get::<_, i64>(1)?, "worker": r.get::<_, String>(2)?,
+                "started_at": r.get::<_, String>(3)?, "finished_at": r.get::<_, Option<String>>(4)?,
+                "status": r.get::<_, String>(5)?, "exit_code": r.get::<_, Option<i64>>(6)?, "outcome": r.get::<_, String>(7)?,
+                "report": r.get::<_, Option<String>>(8)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()),
+                "diagnostic": r.get::<_, String>(9)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn recoveries_of(ctx: &Ctx, job_id: &str) -> Result<Vec<Value>> {
+    let mut stmt = ctx.tx.prepare(
+        "SELECT id, operation_id, action, actor, reason, evidence, result, at FROM job_recoveries WHERE job_id = ?1 ORDER BY at, rowid",
+    )?;
+    let rows = stmt
+        .query_map([job_id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?, "operation_id": r.get::<_, String>(1)?, "action": r.get::<_, String>(2)?,
+                "actor": r.get::<_, String>(3)?, "reason": r.get::<_, String>(4)?,
+                "evidence": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+                "result": r.get::<_, Option<String>>(6)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()),
+                "at": r.get::<_, String>(7)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// What job_reconcile accepts for this job now.
+pub fn recovery_actions(job: &Job) -> Vec<&'static str> {
+    match job.recovery.as_str() {
+        "unresolved" => vec!["confirm", "retry", "block"],
+        "blocked" => vec!["confirm", "retry"],
+        _ => vec![],
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -132,6 +191,10 @@ struct ClaimInput {
     /// Where the worker runs, for display.
     host: Option<String>,
     version: Option<String>,
+    /// What this worker supports beyond plain commands: `result_contract` (it reports result
+    /// envelopes and uploads artifacts for the attempt), `protected` (it reports `launched` and
+    /// never reruns a command by itself). Jobs that need more are left to other workers.
+    capabilities: Option<Vec<String>>,
 }
 
 fn job_claim(ctx: &Ctx, input: ClaimInput) -> Result<Value> {
@@ -152,31 +215,52 @@ fn job_claim(ctx: &Ctx, input: ClaimInput) -> Result<Value> {
         params![worker, json!(pools).to_string(), input.host.unwrap_or_default(), input.version.unwrap_or_default(), at],
     )?;
     let any = pools.iter().any(|p| p == "*");
+    let capabilities: Vec<String> = input.capabilities.unwrap_or_default();
     let found: Option<String> = ctx
         .tx
         .query_row(
             "SELECT id FROM jobs WHERE status = 'queued' AND kind = 'command'
-               AND (?1 OR pool IN (SELECT value FROM json_each(?2))) ORDER BY created_at, rowid LIMIT 1",
-            params![any, json!(pools).to_string()],
+               AND (?1 OR pool IN (SELECT value FROM json_each(?2)))
+               AND NOT EXISTS (SELECT 1 FROM json_each(jobs.requires) r WHERE r.value NOT IN (SELECT value FROM json_each(?3)))
+             ORDER BY created_at, rowid LIMIT 1",
+            params![any, json!(pools).to_string(), json!(capabilities).to_string()],
             |r| r.get(0),
         )
         .optional()?;
     let Some(id) = found else { return Ok(json!({ "job": null })) };
     let lease = input.lease_seconds.unwrap_or(DEFAULT_LEASE_SECONDS).clamp(0.0, 3600.0);
     let token = new_id("lease");
+    let attempt_id = new_id("att");
     ctx.tx.execute(
         "UPDATE jobs SET status = 'running', attempt = attempt + 1, worker = ?2, token = ?3, lease_until = ?4, started_at = ?5,
-                         finished_at = NULL, error = '', exit_code = NULL WHERE id = ?1",
-        params![id, worker, token, after(lease), at],
+                         finished_at = NULL, error = '', exit_code = NULL, attempt_id = ?6,
+                         operation_id = COALESCE(operation_id, 'op_' || substr(id, 5)) WHERE id = ?1",
+        params![id, worker, token, after(lease), at, attempt_id],
     )?;
     let job = db::load_job(ctx.tx, &id)?;
+    ctx.tx.execute(
+        "INSERT INTO job_attempts (attempt_id, job_id, attempt, token, worker, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![attempt_id, job.id, job.attempt, token, worker, at],
+    )?;
     let item = db::load_item(ctx.tx, &job.item_id)?;
     let process = db::load_process(ctx.tx, &job.process_id)?;
-    // One run of a multi-instance action sees its own element on top of the item's variables.
-    let mut variables = item.vars().clone();
-    if let Some(locals) = job.spec.get("locals").and_then(Value::as_object) {
-        variables.extend(locals.clone());
-    }
+    // One run of a multi-instance action sees its own element on top of the item's variables. A
+    // protected command sees the variables it was queued with.
+    let frozen: Option<String> = ctx.tx.query_row("SELECT inputs FROM jobs WHERE id = ?1", [&job.id], |r| r.get(0))?;
+    let variables = match frozen.and_then(|f| serde_json::from_str::<Map<String, Value>>(&f).ok()) {
+        Some(inputs) => inputs,
+        None => {
+            let mut variables = item.vars().clone();
+            if let Some(locals) = job.spec.get("locals").and_then(Value::as_object) {
+                variables.extend(locals.clone());
+            }
+            variables
+        }
+    };
+    let definition_digest = match &item.snapshot_id {
+        Some(snapshot_id) => Some(crate::snapshot::manifest(ctx.tx, snapshot_id)?.0),
+        None => None,
+    };
     Ok(json!({
         "job": {
             "id": job.id,
@@ -193,18 +277,22 @@ fn job_claim(ctx: &Ctx, input: ClaimInput) -> Result<Value> {
             "process": { "id": process.id, "name": process.name },
             "spec": job.spec,
             "variables": variables,
+            "operation_id": job.operation_id,
+            "attempt_id": attempt_id,
+            "definition_digest": definition_digest,
+            "fingerprint": job.fingerprint,
         }
     }))
 }
 
 /// The job, if `token` is the lease it is currently running under.
-fn held(ctx: &Ctx, job_id: &str, token: &str) -> Result<std::result::Result<Job, Job>> {
+pub(crate) fn held(ctx: &Ctx, job_id: &str, token: &str) -> Result<std::result::Result<Job, Job>> {
     let job = db::load_job(ctx.tx, job_id)?;
     let current: Option<String> = ctx.tx.query_row("SELECT token FROM jobs WHERE id = ?1", [job_id], |r| r.get(0))?;
     Ok(if job.status == "running" && current.as_deref() == Some(token) { Ok(job) } else { Err(job) })
 }
 
-fn must_hold(ctx: &Ctx, job_id: &str, token: &str) -> Result<Job> {
+pub(crate) fn must_hold(ctx: &Ctx, job_id: &str, token: &str) -> Result<Job> {
     held(ctx, job_id, token)?.map_err(|job| {
         AppError::conflict(format!(
             "job '{}' is no longer assigned to this worker (it is {}); discard the result",
@@ -250,7 +338,7 @@ fn keep_log(ctx: &Ctx, job: &Job, log: Option<String>) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct CompleteInput {
     job_id: String,
@@ -264,12 +352,239 @@ struct CompleteInput {
     log: Option<String>,
     /// With a non-zero exit code: the name of the error, for an error boundary event that catches it by code.
     error_code: Option<String>,
+    /// Jobs with a result contract: the result envelope the command wrote (see the README, "Result
+    /// contracts"). Evidence it names as `artifact` must have been uploaded for this attempt
+    /// (document_add with job_id and token) and named by `document_id`.
+    result: Option<Value>,
+    /// Jobs with a result contract: why there is no usable envelope (the output file is missing,
+    /// cannot be read or is not JSON). The attempt then fails without guessing.
+    result_problem: Option<String>,
+    /// Jobs with a result contract: artifacts that could not be uploaded, with the reason.
+    upload_failures: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct FailInput {
+    job_id: String,
+    /// The token returned by job_claim.
+    token: String,
+    /// What went wrong, in a sentence.
+    error: String,
+    /// What the command printed until then.
+    log: Option<String>,
+    /// The name of the error, for an error boundary event that catches it by code. A named error is not retried.
+    error_code: Option<String>,
+    /// `false`: the command is known not to have started (it could not be prepared or launched).
+    /// Anything else, including leaving it out, means it may have run: a protected job then waits
+    /// for a person instead of being tried again.
+    launched: Option<bool>,
+}
+
+/// The attempt a token was given for, with the report it already had and the answer given to it.
+struct Attempt {
+    attempt_id: String,
+    status: String,
+    report_digest: Option<String>,
+    receipt: Option<String>,
+    has_report: bool,
+}
+
+fn attempt_by_token(ctx: &Ctx, job_id: &str, token: &str) -> Result<Option<Attempt>> {
+    Ok(ctx
+        .tx
+        .query_row(
+            "SELECT attempt_id, status, report_digest, receipt, report IS NOT NULL FROM job_attempts WHERE job_id = ?1 AND token = ?2",
+            params![job_id, token],
+            |r| {
+                Ok(Attempt {
+                    attempt_id: r.get(0)?,
+                    status: r.get(1)?,
+                    report_digest: r.get(2)?,
+                    receipt: r.get(3)?,
+                    has_report: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// The SHA-256 of a report, the log left out (the same report may come with its log shortened).
+fn report_digest<T: serde::Serialize>(input: &T) -> Result<String> {
+    let mut value = serde_json::to_value(input)?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("log");
+        map.remove("token");
+    }
+    Ok(crate::snapshot::sha256_hex(crate::snapshot::canonical(&value).as_bytes()))
+}
+
+/// A report for an attempt that is no longer the job's current one. An identical report to one
+/// that was answered gets the same answer; a different one is refused. A protected job keeps a
+/// late report with the attempt, for whoever reconciles it.
+fn late_report<T: serde::Serialize>(ctx: &Ctx, job: &Job, token: &str, input: &T) -> Result<Value> {
+    let digest = report_digest(input)?;
+    if let Some(attempt) = attempt_by_token(ctx, &job.id, token)? {
+        if let Some(receipt) = &attempt.receipt {
+            if attempt.report_digest.as_deref() == Some(digest.as_str()) {
+                let mut answer: Value = serde_json::from_str(receipt)?;
+                answer["duplicate"] = json!(true);
+                return Ok(answer);
+            }
+            return Err(AppError::conflict(format!(
+                "attempt '{}' of job '{}' was already reported differently; this report is refused",
+                attempt.attempt_id, job.id
+            )));
+        }
+        let kept_answer = |ctx: &Ctx| -> Result<Value> {
+            Ok(json!({
+                "accepted": false,
+                "recorded": true,
+                "job": db::load_job(ctx.tx, &job.id)?,
+                "message": "The job is no longer assigned to this worker. The report was kept with the attempt for whoever reconciles the job; discard the result.",
+            }))
+        };
+        if job.protected() && attempt.has_report {
+            // The same late report again gets the same answer; a different one is refused.
+            if attempt.report_digest.as_deref() == Some(digest.as_str()) {
+                return kept_answer(ctx);
+            }
+            return Err(AppError::conflict(format!(
+                "attempt '{}' of job '{}' already sent a different late report; this one is refused",
+                attempt.attempt_id, job.id
+            )));
+        }
+        if job.protected() {
+            let report = serde_json::to_value(input)?;
+            ctx.tx.execute(
+                "UPDATE job_attempts SET report = ?2, report_digest = ?3,
+                        diagnostic = diagnostic || CASE WHEN diagnostic = '' THEN '' ELSE ' ' END || ?4
+                 WHERE attempt_id = ?1",
+                params![
+                    attempt.attempt_id,
+                    report.to_string(),
+                    digest,
+                    format!("Reported after the attempt was taken away (it was {}).", attempt.status)
+                ],
+            )?;
+            return kept_answer(ctx);
+        }
+    }
+    Err(AppError::conflict(format!(
+        "job '{}' is no longer assigned to this worker (it is {}); discard the result",
+        job.id, job.status
+    )))
+}
+
+/// Records what a worker reported for its attempt and the answer it got.
+#[allow(clippy::too_many_arguments)]
+fn record_attempt(
+    ctx: &Ctx,
+    job: &Job,
+    status: &str,
+    exit_code: Option<i64>,
+    outcome: &str,
+    report: &Value,
+    digest: &str,
+    diagnostic: &str,
+) -> Result<()> {
+    let receipt = json!({ "job": db::load_job(ctx.tx, &job.id)? });
+    ctx.tx.execute(
+        "UPDATE job_attempts SET status = ?2, finished_at = ?3, exit_code = ?4, outcome = ?5, report = ?6, report_digest = ?7,
+                diagnostic = ?8, receipt = ?9 WHERE attempt_id = ?1",
+        params![job.attempt_id, status, now(), exit_code, outcome, report.to_string(), digest, diagnostic, receipt.to_string()],
+    )?;
+    Ok(())
 }
 
 fn job_complete(ctx: &Ctx, input: CompleteInput) -> Result<Value> {
-    let job = must_hold(ctx, &input.job_id, &input.token)?;
+    let job = match held(ctx, &input.job_id, &input.token)? {
+        Ok(job) => job,
+        Err(job) => return late_report(ctx, &job, &input.token, &input),
+    };
     ctx.touch(Some(&job.process_id), Some(&job.item_id));
+    let digest = report_digest(&input)?;
+    let mut report = serde_json::to_value(&input)?;
+    if let Some(m) = report.as_object_mut() {
+        m.remove("log");
+        m.remove("token");
+    }
     keep_log(ctx, &job, input.log)?;
+    let job = db::load_job(ctx.tx, &job.id)?;
+    if let Some(contract) = job.contract() {
+        let item = db::load_item(ctx.tx, &job.item_id)?;
+        let definition_digest = match &item.snapshot_id {
+            Some(snapshot_id) => Some(crate::snapshot::manifest(ctx.tx, snapshot_id)?.0),
+            None => None,
+        };
+        let failures = input.upload_failures.unwrap_or_default();
+        let checked = if let Some(problem) = input.result_problem.filter(|p| !p.trim().is_empty()) {
+            Err(format!("the worker found no usable result: {problem}"))
+        } else if !failures.is_empty() {
+            Err(format!("artifacts were not uploaded: {}", failures.join("; ")))
+        } else {
+            match &input.result {
+                None => Err("no result envelope was reported (the command writes it to $TG_OUTPUT)".to_string()),
+                Some(envelope) => crate::contract::validate(
+                    ctx.tx,
+                    ctx.app,
+                    envelope,
+                    &crate::contract::Expect {
+                        contract: &contract,
+                        operation_id: &job.operation_id,
+                        item_id: &job.item_id,
+                        attempt: Some((&job.id, job.attempt_id.as_deref().unwrap_or_default())),
+                        exit_code: Some(input.exit_code),
+                        definition_digest: definition_digest.as_deref(),
+                    },
+                ),
+            }
+        };
+        match checked {
+            Ok(accepted) => {
+                let mut result = Map::new();
+                result.insert("ok".into(), json!(input.exit_code == 0));
+                result.insert("exit_code".into(), json!(input.exit_code));
+                result.insert("outcome".into(), json!(accepted.outcome));
+                result.insert("data".into(), Value::Object(accepted.data.clone()));
+                result.insert("evidence".into(), json!(accepted.evidence));
+                result.insert("operation_id".into(), json!(job.operation_id));
+                result.insert("run".into(), json!(job.run));
+                result.insert("worker".into(), json!(job.worker));
+                if let Some(seconds) = job.started_at.as_deref().and_then(|s| seconds_between(s, &now())) {
+                    result.insert("duration_seconds".into(), json!(seconds));
+                }
+                ctx.tx.execute("UPDATE jobs SET outcome = ?2 WHERE id = ?1", params![job.id, accepted.outcome])?;
+                let envelope = input.result.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
+                engine::work_done(ctx, &job, Some(Value::Object(result)), Some(input.exit_code), &envelope)?;
+                record_attempt(ctx, &job, "completed", Some(input.exit_code), &accepted.outcome, &report, &digest, "")?;
+            }
+            Err(problem) => {
+                let why = format!("The result does not meet its contract: {problem}.");
+                if let Some(envelope) = input.result.as_ref().and_then(Value::as_object) {
+                    ctx.tx.execute(
+                        "UPDATE jobs SET output = ?2 WHERE id = ?1",
+                        params![job.id, Value::Object(envelope.clone()).to_string()],
+                    )?;
+                }
+                if job.protected() {
+                    engine::in_doubt(
+                        ctx,
+                        &job,
+                        &format!("{why} The protected command ran, but what it did is not known; reconcile the job."),
+                        "uncertain",
+                    )?;
+                    let job = db::load_job(ctx.tx, &job.id)?;
+                    record_attempt(ctx, &job, "uncertain", Some(input.exit_code), "", &report, &digest, &why)?;
+                } else {
+                    // Not even allow_failure lets a broken result through: the attempt failed.
+                    engine::attempt_failed(ctx, &job, &why, Some(input.exit_code), None)?;
+                    record_attempt(ctx, &job, "failed", Some(input.exit_code), "", &report, &digest, &why)?;
+                }
+            }
+        }
+        return Ok(json!({ "job": db::load_job(ctx.tx, &job.id)? }));
+    }
     let output = input.output.unwrap_or_default();
     let ok = input.exit_code == 0;
     if ok || job.spec["allow_failure"] == json!(true) {
@@ -283,33 +598,16 @@ fn job_complete(ctx: &Ctx, input: CompleteInput) -> Result<Value> {
             result.insert("duration_seconds".into(), json!(seconds));
         }
         engine::work_done(ctx, &job, Some(Value::Object(result)), Some(input.exit_code), &output)?;
+        record_attempt(ctx, &job, "completed", Some(input.exit_code), "", &report, &digest, "")?;
     } else {
         ctx.tx.execute("UPDATE jobs SET output = ?2 WHERE id = ?1", params![job.id, Value::Object(output).to_string()])?;
         // The command may name its error itself, in `error_code` of what it wrote to $TG_OUTPUT.
         let code = input.error_code.or_else(|| job_output_error(ctx, &job.id));
-        engine::attempt_failed(
-            ctx,
-            &job,
-            &format!("The command ended with exit code {}.", input.exit_code),
-            Some(input.exit_code),
-            code.as_deref(),
-        )?;
+        let error = format!("The command ended with exit code {}.", input.exit_code);
+        engine::attempt_failed(ctx, &job, &error, Some(input.exit_code), code.as_deref())?;
+        record_attempt(ctx, &job, "failed", Some(input.exit_code), "", &report, &digest, &error)?;
     }
     Ok(json!({ "job": db::load_job(ctx.tx, &job.id)? }))
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct FailInput {
-    job_id: String,
-    /// The token returned by job_claim.
-    token: String,
-    /// What went wrong, in a sentence.
-    error: String,
-    /// What the command printed until then.
-    log: Option<String>,
-    /// The name of the error, for an error boundary event that catches it by code. A named error is not retried.
-    error_code: Option<String>,
 }
 
 fn job_output_error(ctx: &Ctx, job_id: &str) -> Option<String> {
@@ -318,12 +616,29 @@ fn job_output_error(ctx: &Ctx, job_id: &str) -> Option<String> {
 }
 
 fn job_fail(ctx: &Ctx, input: FailInput) -> Result<Value> {
-    let job = must_hold(ctx, &input.job_id, &input.token)?;
+    let job = match held(ctx, &input.job_id, &input.token)? {
+        Ok(job) => job,
+        Err(job) => return late_report(ctx, &job, &input.token, &input),
+    };
     ctx.touch(Some(&job.process_id), Some(&job.item_id));
+    let digest = report_digest(&input)?;
+    let mut report = serde_json::to_value(&input)?;
+    if let Some(m) = report.as_object_mut() {
+        m.remove("log");
+        m.remove("token");
+    }
     keep_log(ctx, &job, input.log)?;
     let error =
         if input.error.trim().is_empty() { "The worker reported a failure without a reason." } else { input.error.trim() };
-    engine::attempt_failed(ctx, &job, error, None, input.error_code.as_deref())?;
+    if job.protected() && input.launched != Some(false) {
+        let why = format!("{error} The protected command may have started; reconcile the job before anything runs it again.");
+        engine::in_doubt(ctx, &job, &why, "uncertain")?;
+        let job = db::load_job(ctx.tx, &job.id)?;
+        record_attempt(ctx, &job, "uncertain", None, "", &report, &digest, &why)?;
+    } else {
+        engine::attempt_failed(ctx, &job, error, None, input.error_code.as_deref())?;
+        record_attempt(ctx, &job, "failed", None, "", &report, &digest, error)?;
+    }
     Ok(json!({ "job": db::load_job(ctx.tx, &job.id)? }))
 }
 
@@ -351,11 +666,201 @@ fn job_cancel(ctx: &Ctx, input: ActInput) -> Result<Value> {
     // A timer that repeats and belongs to no state (an event sub-process of the top level) would
     // otherwise be gone for good without anything saying so; that is what cancelling it means.
     let by = input.actor.filter(|a| !a.trim().is_empty()).map(|a| format!(" by {a}")).unwrap_or_default();
+    // A protected command that is running may already have had its effect: cancelling it keeps an
+    // unresolved record of it.
     ctx.tx.execute(
-        "UPDATE jobs SET status = 'cancelled', finished_at = ?2, token = NULL, lease_until = NULL, error = ?3 WHERE id = ?1",
+        &format!(
+            "UPDATE jobs SET {} status = 'cancelled', finished_at = ?2, token = NULL, lease_until = NULL, error = ?3 WHERE id = ?1",
+            engine::PROTECTED_IN_DOUBT.replace("{why}", "?3")
+        ),
         params![job.id, now(), format!("Cancelled{by}.")],
     )?;
+    engine::close_stale_attempts(ctx)?;
     Ok(json!({ "job": db::load_job(ctx.tx, &job.id)? }))
+}
+
+/// Evidence a person gives when settling a protected job: a document of the item, or a locator.
+#[derive(Deserialize, JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceInput {
+    /// What it shows, e.g. `ledger_entry`, `fence`, `report`.
+    role: String,
+    /// A document attached to the item (document_add).
+    document_id: Option<String>,
+    /// Or where it is kept elsewhere: `scheme://…`.
+    locator: Option<String>,
+    /// SHA-256 of the content (required with a locator).
+    sha256: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReconcileAction {
+    /// Record the result the command did produce, without running anything, and move the item on.
+    Confirm,
+    /// Let the command run once more, with the inputs it was queued with.
+    Retry,
+    /// Leave it as it is, with the reason on record.
+    Block,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReconcileInput {
+    job_id: String,
+    /// The job's operation_id, to show which action is meant.
+    operation_id: String,
+    action: ReconcileAction,
+    /// Who decides. Required: the shared token says nothing about who calls.
+    actor: String,
+    /// Why, in a sentence or two. Required.
+    reason: String,
+    /// What was found. Required for confirm and retry.
+    #[serde(default)]
+    evidence: Vec<EvidenceInput>,
+    /// confirm: the result envelope of what the command did (its outcome, data and evidence; the
+    /// evidence may cite any document of the item).
+    result: Option<Value>,
+    /// retry: that the earlier run is known to have finished, or has been fenced off so that it
+    /// cannot have an effect any more. Required to be true.
+    prior_finished: Option<bool>,
+}
+
+fn job_reconcile(ctx: &Ctx, input: ReconcileInput) -> Result<Value> {
+    let job = db::load_job(ctx.tx, &input.job_id)?;
+    ctx.touch(Some(&job.process_id), Some(&job.item_id));
+    if !job.protected() {
+        return Err(AppError::conflict(format!("job '{}' is not protected; retry or cancel it instead", job.id)));
+    }
+    if input.operation_id != job.operation_id {
+        return Err(AppError::conflict(format!(
+            "job '{}' performs operation '{}', not '{}'",
+            job.id, job.operation_id, input.operation_id
+        )));
+    }
+    let allowed = recovery_actions(&job);
+    let action = serde_json::to_value(input.action)?.as_str().unwrap_or_default().to_string();
+    if !allowed.contains(&action.as_str()) {
+        return Err(AppError::conflict(format!(
+            "job '{}' is {}{}; it cannot be reconciled with '{action}' now",
+            job.id,
+            job.status,
+            if job.recovery.is_empty() { String::new() } else { format!(" ({})", job.recovery) }
+        )));
+    }
+    let (actor, reason) = (input.actor.trim(), input.reason.trim());
+    if actor.is_empty() || reason.is_empty() {
+        return Err(AppError::invalid("actor and reason are required: a reconciliation is kept on record with both"));
+    }
+    // Evidence: each one checked the way a result's evidence is (a document of this item, with its
+    // SHA-256; or a locator with one).
+    let contract = job.contract().ok_or_else(|| AppError::conflict("the job has no result contract"))?;
+    let mut checked = Vec::new();
+    for (i, e) in input.evidence.iter().enumerate() {
+        let entry = serde_json::to_value(e)?;
+        checked.push(
+            crate::contract::check_evidence_for(ctx.tx, ctx.app, &entry, &job.item_id, None)
+                .map_err(|why| AppError::invalid(format!("evidence {}: {why}", i + 1)))?,
+        );
+    }
+    if input.action != ReconcileAction::Block && checked.is_empty() {
+        return Err(AppError::invalid(format!("{action} needs evidence of what was found")));
+    }
+    let at = now();
+    let mut kept_result: Option<Value> = None;
+    match input.action {
+        ReconcileAction::Confirm => {
+            let envelope =
+                input.result.clone().ok_or_else(|| AppError::invalid("confirm needs the result envelope (`result`)"))?;
+            let item = db::load_item(ctx.tx, &job.item_id)?;
+            let definition_digest = match &item.snapshot_id {
+                Some(snapshot_id) => Some(crate::snapshot::manifest(ctx.tx, snapshot_id)?.0),
+                None => None,
+            };
+            let accepted = crate::contract::validate(
+                ctx.tx,
+                ctx.app,
+                &envelope,
+                &crate::contract::Expect {
+                    contract: &contract,
+                    operation_id: &job.operation_id,
+                    item_id: &job.item_id,
+                    attempt: None,
+                    exit_code: None,
+                    definition_digest: definition_digest.as_deref(),
+                },
+            )
+            .map_err(|why| AppError::invalid(format!("the result does not meet its contract: {why}")))?;
+            let mut result = Map::new();
+            result.insert("outcome".into(), json!(accepted.outcome));
+            result.insert("data".into(), Value::Object(accepted.data));
+            result.insert("evidence".into(), json!(accepted.evidence));
+            result.insert("operation_id".into(), json!(job.operation_id));
+            result.insert("run".into(), json!(job.run));
+            result.insert("confirmed_by".into(), json!(actor));
+            kept_result = Some(envelope.clone());
+            let visit_open = db::load_visit(ctx.tx, &job.visit_id).is_ok_and(|v| v.status == "active");
+            if visit_open && job.status != "cancelled" {
+                engine::work_done(
+                    ctx,
+                    &job,
+                    Some(Value::Object(result)),
+                    job.exit_code,
+                    envelope.as_object().unwrap_or(&Map::new()),
+                )?;
+            } else {
+                // The state was interrupted meanwhile: the result is recorded, nothing moves.
+                ctx.tx.execute("UPDATE jobs SET output = ?2 WHERE id = ?1", params![job.id, envelope.to_string()])?;
+            }
+            ctx.tx.execute(
+                "UPDATE jobs SET recovery = 'confirmed', outcome = ?2, recovery_reason = ?3 WHERE id = ?1",
+                params![job.id, accepted.outcome, format!("Confirmed by {actor}: {reason}")],
+            )?;
+        }
+        ReconcileAction::Retry => {
+            if input.prior_finished != Some(true) {
+                return Err(AppError::invalid(
+                    "retry needs prior_finished: true: the earlier run must be known to have finished, or be fenced off, before the command runs again",
+                ));
+            }
+            let visit = db::load_visit(ctx.tx, &job.visit_id)?;
+            if visit.status != "active" || job.status == "cancelled" {
+                return Err(AppError::conflict(format!(
+                    "'{}' is no longer waiting for this job; confirm or block it instead",
+                    job.node_name
+                )));
+            }
+            ctx.tx.execute(
+                "UPDATE jobs SET status = 'queued', recovery = 'retry_authorized', recovery_reason = ?2, error = '', exit_code = NULL,
+                                 finished_at = NULL, worker = NULL, token = NULL, lease_until = NULL, max_attempts = attempt + 1
+                 WHERE id = ?1",
+                params![job.id, format!("One more run authorized by {actor}: {reason}")],
+            )?;
+        }
+        ReconcileAction::Block => {
+            ctx.tx.execute(
+                "UPDATE jobs SET recovery = 'blocked', recovery_reason = ?2 WHERE id = ?1",
+                params![job.id, format!("Blocked by {actor}: {reason}")],
+            )?;
+        }
+    }
+    ctx.tx.execute(
+        "INSERT INTO job_recoveries (id, job_id, operation_id, action, actor, reason, evidence, result, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            new_id("rec"),
+            job.id,
+            job.operation_id,
+            action,
+            actor,
+            reason,
+            json!(checked).to_string(),
+            kept_result.map(|r| r.to_string()),
+            at
+        ],
+    )?;
+    job_get(ctx, IdInput { job_id: job.id })
 }
 
 fn worker_list(ctx: &Ctx, _: Empty) -> Result<Value> {

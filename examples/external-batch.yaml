@@ -1,0 +1,75 @@
+# A batch submitted outside Tracegate, answered later by a correlated result. Nothing waits in a
+# shell: the state holds a durable request that a responder takes (external_claim), acknowledges
+# with the id of the run it started (external_acknowledge) and answers (external_submit), through
+# REST or MCP, after a restart too. The request's operation_id is the key the responder sends
+# outside, so a dispatch interrupted by a crash finds the run it already started. A timer
+# boundary event escalates if no answer comes within two days.
+#
+# Try it:  tracegate serve --seed, register an item with { "suite": "nightly" }, then play the
+# responder with the REST calls in the README (External actions).
+name: External batch (example)
+description: >-
+  Example of an external action: a durable request answered by a system outside Tracegate,
+  with a result contract and no worker held while it runs.
+nodes:
+  - id: registered
+    position: { x: 122, y: 122 }
+    kind: bpmn:startEvent
+    name: Registered
+  - id: batch
+    position: { x: 305, y: 105 }
+    kind: bpmn:task
+    name: Run batch
+    description: A request of type `batch` with the suite to run; the responder answers with its outcome.
+    data:
+      task_type: service
+      external:
+        type: batch
+        input: { suite: suite }
+        result:
+          version: 1
+          outcomes:
+            proven: { evidence: [report] }
+            partial: { evidence: [report] }
+            unproven: {}
+            investigation_required: {}
+  - id: overdue
+    position: { x: 385, y: 157 }
+    kind: bpmn:boundaryEvent
+    name: 2 days
+    attached_to: batch
+    data: { event_type: timer, duration: 2d, interrupting: true }
+  - id: chase
+    position: { x: 535, y: 255 }
+    kind: bpmn:task
+    name: Chase the batch
+    description: A manual action. The batch did not answer in time; its request was withdrawn.
+    data: { task_type: user }
+  - id: route
+    position: { x: 575, y: 115 }
+    kind: bpmn:exclusiveGateway
+    name: Outcome?
+  - id: accept
+    position: { x: 765, y: 105 }
+    kind: bpmn:task
+    name: Accept
+    data: { task_type: user }
+  - id: triage
+    position: { x: 765, y: 255 }
+    kind: bpmn:task
+    name: Triage
+    description: A manual action for every outcome short of proven.
+    data: { task_type: user }
+  - id: done
+    position: { x: 1042, y: 122 }
+    kind: bpmn:endEvent
+    name: Done
+edges:
+  - { from: registered, to: batch, source_handle: right, target_handle: left }
+  - { from: batch, to: route, source_handle: right, target_handle: left }
+  - { from: overdue, to: chase, source_handle: bottom, target_handle: left }
+  - { from: chase, to: done, source_handle: right, target_handle: bottom }
+  - { from: route, to: accept, name: proven, condition: "batch.outcome = 'proven'", source_handle: right, target_handle: left }
+  - { from: route, to: triage, name: other, source_handle: right, target_handle: left }
+  - { from: accept, to: done, source_handle: right, target_handle: left }
+  - { from: triage, to: done, source_handle: right, target_handle: bottom }

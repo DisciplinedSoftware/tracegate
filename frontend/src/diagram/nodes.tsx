@@ -353,6 +353,17 @@ function PerformerMark({ performer, node }: { performer: Performer | undefined; 
       </span>
     );
   }
+  if (performer === "external") {
+    const ext = (node.data?.external ?? {}) as { type?: string; pool?: string };
+    return (
+      <span
+        className="performer performer-process"
+        title={`Done outside Tracegate: a '${str(ext.type) || "?"}' request (pool '${str(ext.pool) || "default"}') that a responder answers; no worker waits`}
+      >
+        <Icon name="external" size={12} />
+      </span>
+    );
+  }
   if (performer === "person") {
     return (
       <span className="performer performer-person" title="Manual action: a person does the work and closes it">
@@ -528,8 +539,12 @@ function Label({ kind, node, data, performer, expanded, stagger, place }: { kind
                   : performer === "worker"
                     ? scriptOf(node)
                       ? "script"
-                      : "command"
-                    : ""}
+                      : node.run?.protected
+                        ? "protected command"
+                        : "command"
+                    : performer === "external"
+                      ? `external · ${str((node.data?.external as { type?: string } | undefined)?.type)}`
+                      : ""}
           </span>
           {name}
         </div>

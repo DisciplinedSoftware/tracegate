@@ -201,6 +201,111 @@ CREATE TABLE IF NOT EXISTS decisions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+-- Pinned executions: what an item that was pinned when it was created runs on, whatever happens
+-- to the live definitions afterwards. A snapshot is a manifest of definitions, each stored once
+-- under the SHA-256 of its canonical JSON and shared by every snapshot that holds it.
+CREATE TABLE IF NOT EXISTS snapshots (
+    id         TEXT PRIMARY KEY,
+    digest     TEXT NOT NULL,           -- SHA-256 of the canonical JSON of the manifest
+    manifest   TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS snapshot_definitions (
+    digest         TEXT PRIMARY KEY,     -- SHA-256 of body
+    kind           TEXT NOT NULL,        -- process or decision
+    source_id      TEXT NOT NULL,
+    source_version INTEGER NOT NULL,
+    name           TEXT NOT NULL DEFAULT '',
+    body           TEXT NOT NULL,        -- canonical JSON: a graph, or a linked DMN model
+    created_at     TEXT NOT NULL
+);
+-- One row per attempt of a command job: who ran it, what it reported as it was received, and
+-- what the engine found. Kept for every attempt, also those that were lost or refused.
+CREATE TABLE IF NOT EXISTS job_attempts (
+    attempt_id    TEXT PRIMARY KEY,
+    job_id        TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    attempt       INTEGER NOT NULL,
+    token         TEXT NOT NULL,
+    worker        TEXT NOT NULL DEFAULT '',
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    -- running, completed, failed, lost, withdrawn, uncertain
+    status        TEXT NOT NULL DEFAULT 'running',
+    exit_code     INTEGER,
+    outcome       TEXT NOT NULL DEFAULT '',
+    report        TEXT,                -- what the worker reported, as it was received
+    report_digest TEXT,
+    diagnostic    TEXT NOT NULL DEFAULT '',
+    receipt       TEXT                 -- the answer given to the report, returned again to an identical one
+);
+CREATE INDEX IF NOT EXISTS job_attempts_job ON job_attempts(job_id, attempt);
+-- What people decided about protected work whose outcome was in doubt.
+CREATE TABLE IF NOT EXISTS job_recoveries (
+    id           TEXT PRIMARY KEY,
+    job_id       TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL,
+    action       TEXT NOT NULL,        -- confirm, retry, block
+    actor        TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    evidence     TEXT NOT NULL DEFAULT '[]',
+    result       TEXT,
+    at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS job_recoveries_job ON job_recoveries(job_id);
+-- Requests to the outside for an external action: one per state that waits for it. Nothing runs
+-- for it here; a responder takes it (claim), says which run it started outside (acknowledge) and
+-- sends the result (submit). See ops/external.rs for the life of a request.
+CREATE TABLE IF NOT EXISTS external_requests (
+    id                  TEXT PRIMARY KEY,
+    operation_id        TEXT NOT NULL UNIQUE,      -- the correlation and idempotency key
+    item_id             TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    process_id          TEXT NOT NULL,
+    visit_id            TEXT NOT NULL UNIQUE,
+    node_id             TEXT NOT NULL,
+    node_name           TEXT NOT NULL DEFAULT '',
+    type                TEXT NOT NULL,
+    pool                TEXT NOT NULL,
+    input               TEXT NOT NULL DEFAULT '{}',
+    contract            TEXT NOT NULL,
+    snapshot_id         TEXT,
+    definition_digest   TEXT,
+    status              TEXT NOT NULL DEFAULT 'pending',
+        -- pending, claimed, running, completed, withdrawn, cancel_requested, cancelled
+    owner               TEXT,
+    token               TEXT,
+    claimed_at          TEXT,
+    external_run_id     TEXT,
+    acknowledged_at     TEXT,
+    outcome             TEXT,
+    result              TEXT,
+    result_digest       TEXT,
+    receipt             TEXT,
+    diagnostic          TEXT NOT NULL DEFAULT '',
+    late_result         TEXT,
+    cancel_reason       TEXT NOT NULL DEFAULT '',
+    cancel_requested_at TEXT,
+    cancelled_at        TEXT,
+    recovery            TEXT NOT NULL DEFAULT '',
+    recovery_reason     TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    finished_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS external_requests_status ON external_requests(status, pool, type);
+CREATE INDEX IF NOT EXISTS external_requests_item ON external_requests(item_id);
+-- What people decided about external requests whose dispatch was in doubt.
+CREATE TABLE IF NOT EXISTS external_recoveries (
+    id           TEXT PRIMARY KEY,
+    request_id   TEXT NOT NULL REFERENCES external_requests(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL,
+    action       TEXT NOT NULL,
+    actor        TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    evidence     TEXT NOT NULL DEFAULT '[]',
+    result       TEXT,
+    at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS external_recoveries_request ON external_recoveries(request_id);
 CREATE TABLE IF NOT EXISTS audit_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     at         TEXT NOT NULL,
@@ -265,12 +370,37 @@ impl App {
             // The sub-process, multi-instance or compensation state a state runs inside.
             ("visits", "scope_id", "TEXT"),
             ("visits", "meta", "TEXT NOT NULL DEFAULT '{}'"),
+            // Pinned executions: the snapshot the item runs on (NULL: the live definitions).
+            ("items", "snapshot_id", "TEXT"),
+            // Items this process creates by itself (timer, message, signal, condition starts) are pinned.
+            ("processes", "pin_items", "INTEGER NOT NULL DEFAULT 0"),
+            // The logical action a command job performs: the same across its retries, new for a new visit.
+            ("jobs", "operation_id", "TEXT"),
+            // The attempt running now (a new one at each claim).
+            ("jobs", "attempt_id", "TEXT"),
+            // Protected jobs: the variables the command was queued with, kept for every attempt,
+            // and the SHA-256 of the command and those variables.
+            ("jobs", "inputs", "TEXT"),
+            ("jobs", "fingerprint", "TEXT"),
+            // What a worker must support to be given the job: result_contract, protected.
+            ("jobs", "requires", "TEXT NOT NULL DEFAULT '[]'"),
+            // Protected jobs whose outcome is in doubt: unresolved, then confirmed, retry_authorized or blocked.
+            ("jobs", "recovery", "TEXT NOT NULL DEFAULT ''"),
+            ("jobs", "recovery_reason", "TEXT NOT NULL DEFAULT ''"),
+            // The outcome of the result contract the job ended with.
+            ("jobs", "outcome", "TEXT NOT NULL DEFAULT ''"),
+            // Documents a worker uploaded for one attempt of a job, which its result may cite as evidence.
+            ("documents", "job_id", "TEXT"),
+            ("documents", "attempt_id", "TEXT"),
         ] {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;
             }
         }
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS visits_scope ON visits(scope_id); CREATE INDEX IF NOT EXISTS items_parent ON items(parent_item_id);")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS visits_scope ON visits(scope_id); CREATE INDEX IF NOT EXISTS items_parent ON items(parent_item_id);
+             CREATE INDEX IF NOT EXISTS items_snapshot ON items(snapshot_id);",
+        )?;
         // Sub-processes stored before their kind was executed carried a remark; they get the setting instead.
         let stored: Vec<(String, String)> = {
             let mut stmt = conn.prepare("SELECT id, graph FROM processes WHERE graph LIKE '%\"not_executed\"%'")?;
@@ -309,8 +439,22 @@ impl App {
     }
 }
 
+static CLOCK_OFFSET_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The time Tracegate goes by: the system clock, unless a test has moved it on.
+pub fn clock() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::milliseconds(CLOCK_OFFSET_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Moves the clock of this process on by `seconds`, for tests of what happens after a long wait.
+/// It affects every store the process has open: use it only from a test binary with a single test.
+#[doc(hidden)]
+pub fn advance_clock_for_tests(seconds: f64) {
+    CLOCK_OFFSET_MS.fetch_add((seconds * 1000.0) as i64, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    clock().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 pub fn new_id(prefix: &str) -> String {
@@ -339,9 +483,12 @@ pub struct Process {
     pub created_at: String,
     pub updated_at: String,
     pub graph: Graph,
+    /// Items this process creates by itself (timer, message, signal and condition starts) run on a
+    /// snapshot of its definitions taken when they are created. Items created by a call can ask for it.
+    pub pin_items: bool,
 }
 
-const PROCESS_COLS: &str = "id, kind, name, description, version, source_id, created_at, updated_at, graph";
+const PROCESS_COLS: &str = "id, kind, name, description, version, source_id, created_at, updated_at, graph, pin_items";
 
 fn process_from_row(r: &Row) -> rusqlite::Result<Process> {
     let graph: String = r.get(8)?;
@@ -355,6 +502,7 @@ fn process_from_row(r: &Row) -> rusqlite::Result<Process> {
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
         graph: serde_json::from_str(&graph).unwrap_or_default(),
+        pin_items: r.get::<_, i64>(9)? != 0,
     })
 }
 
@@ -374,8 +522,8 @@ pub fn list_processes(tx: &Transaction, kind: Option<&str>) -> Result<Vec<Proces
 
 pub fn insert_process(tx: &Transaction, p: &Process) -> Result<()> {
     tx.execute(
-        "INSERT INTO processes (id, kind, name, description, graph, version, source_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO processes (id, kind, name, description, graph, version, source_id, created_at, updated_at, pin_items)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             p.id,
             p.kind,
@@ -385,7 +533,8 @@ pub fn insert_process(tx: &Transaction, p: &Process) -> Result<()> {
             p.version,
             p.source_id,
             p.created_at,
-            p.updated_at
+            p.updated_at,
+            p.pin_items
         ],
     )?;
     crate::engine::sync_schedules(tx, p)
@@ -396,8 +545,8 @@ pub fn update_process(tx: &Transaction, p: &mut Process) -> Result<()> {
     p.version += 1;
     p.updated_at = now();
     tx.execute(
-        "UPDATE processes SET name = ?2, description = ?3, graph = ?4, version = ?5, updated_at = ?6 WHERE id = ?1",
-        params![p.id, p.name, p.description, serde_json::to_string(&p.graph)?, p.version, p.updated_at],
+        "UPDATE processes SET name = ?2, description = ?3, graph = ?4, version = ?5, updated_at = ?6, pin_items = ?7 WHERE id = ?1",
+        params![p.id, p.name, p.description, serde_json::to_string(&p.graph)?, p.version, p.updated_at, p.pin_items],
     )?;
     crate::engine::sync_schedules(tx, p)
 }
@@ -428,10 +577,12 @@ pub struct Item {
     /// Empty when the item ended by reaching its end. `cancelled`: the state that called it was
     /// interrupted. `error:<code>`: it ended in an error end event nothing caught.
     pub outcome: String,
+    /// The snapshot of definitions this item runs on; `None`: the live definitions.
+    pub snapshot_id: Option<String>,
 }
 
 const ITEM_COLS: &str = "id, process_id, name, description, external_ref, metadata, status, created_at, started_at, completed_at, updated_at, variables, \
-     parent_item_id, parent_visit_id, outcome";
+     parent_item_id, parent_visit_id, outcome, snapshot_id";
 
 fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
     let metadata: String = r.get(5)?;
@@ -454,6 +605,7 @@ fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
         parent_item_id: r.get(12)?,
         parent_visit_id: r.get(13)?,
         outcome: r.get(14)?,
+        snapshot_id: r.get(15)?,
     })
 }
 
@@ -639,10 +791,26 @@ pub struct Job {
     pub output: Value,
     /// The captured output of the last attempt, attached to the state as a document.
     pub log_document_id: Option<String>,
+    /// The logical action: the same across retries of this job, new for a new visit. Commands may
+    /// deduplicate on it (`$TG_OPERATION_ID`). Empty for jobs queued by an earlier version.
+    pub operation_id: String,
+    /// The attempt running now or last.
+    pub attempt_id: Option<String>,
+    /// Protected jobs: the SHA-256 of the command and the variables it was queued with.
+    pub fingerprint: Option<String>,
+    /// What a worker must support to be given the job.
+    pub requires: Vec<String>,
+    /// Protected jobs: `unresolved` when their outcome is in doubt, then what a person decided:
+    /// `confirmed`, `retry_authorized` or `blocked`. Empty otherwise.
+    pub recovery: String,
+    pub recovery_reason: String,
+    /// The outcome of the result contract the job ended with.
+    pub outcome: String,
 }
 
 pub const JOB_COLS: &str = "id, item_id, process_id, visit_id, node_id, node_name, kind, pool, spec, status, run, attempt, \
-     max_attempts, worker, lease_until, due_at, created_at, started_at, finished_at, exit_code, error, output, log_document_id";
+     max_attempts, worker, lease_until, due_at, created_at, started_at, finished_at, exit_code, error, output, log_document_id, \
+     operation_id, attempt_id, fingerprint, requires, recovery, recovery_reason, outcome";
 
 pub fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
     let json = |i: usize| -> rusqlite::Result<Value> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or(Value::Null)) };
@@ -670,7 +838,24 @@ pub fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
         error: r.get(20)?,
         output: json(21)?,
         log_document_id: r.get(22)?,
+        operation_id: r.get::<_, Option<String>>(23)?.unwrap_or_default(),
+        attempt_id: r.get(24)?,
+        fingerprint: r.get(25)?,
+        requires: serde_json::from_str(&r.get::<_, String>(26)?).unwrap_or_default(),
+        recovery: r.get(27)?,
+        recovery_reason: r.get(28)?,
+        outcome: r.get(29)?,
     })
+}
+
+impl Job {
+    pub fn protected(&self) -> bool {
+        self.spec["protected"] == serde_json::json!(true)
+    }
+    /// The result contract the job was queued with.
+    pub fn contract(&self) -> Option<crate::model::ResultContract> {
+        self.spec.get("result").filter(|r| r.is_object()).and_then(|r| serde_json::from_value(r.clone()).ok())
+    }
 }
 
 pub fn load_job(tx: &Transaction, id: &str) -> Result<Job> {
@@ -699,8 +884,7 @@ pub fn online_worker_pools(tx: &Transaction) -> Result<Vec<Vec<String>>> {
 
 /// A timestamp `seconds` from now, in the same format as `now()`.
 pub fn after(seconds: f64) -> String {
-    (chrono::Utc::now() + chrono::Duration::milliseconds((seconds * 1000.0) as i64))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    (clock() + chrono::Duration::milliseconds((seconds * 1000.0) as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 // ---------------------------------------------------------------- decisions
@@ -851,10 +1035,15 @@ pub struct Document {
     pub sha256: Option<String>,
     pub author: String,
     pub created_at: String,
+    /// Uploaded by a worker for one attempt of a job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
 }
 
 pub const DOCUMENT_COLS: &str = "id, scope, process_id, item_id, node_id, visit_id, name, description, kind, url, \
-     media_type, size, sha256, author, created_at";
+     media_type, size, sha256, author, created_at, job_id, attempt_id";
 
 pub fn document_from_row(r: &Row) -> rusqlite::Result<Document> {
     Ok(Document {
@@ -873,6 +1062,8 @@ pub fn document_from_row(r: &Row) -> rusqlite::Result<Document> {
         sha256: r.get(12)?,
         author: r.get(13)?,
         created_at: r.get(14)?,
+        job_id: r.get(15)?,
+        attempt_id: r.get(16)?,
     })
 }
 

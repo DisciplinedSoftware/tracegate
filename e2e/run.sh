@@ -36,6 +36,7 @@ echo "== ELEMENTS"; node elements.mjs
 echo "== FULL";  node full.mjs
 echo "== REST2"; node rest2.mjs
 echo "== REST3"; node rest3.mjs
+echo "== RELIABLE"; node reliable.mjs "$BIN"
 echo "== BPMN";  node bpmn.mjs
 echo "== FEEL";  node feel/run.mjs "$ROOT/backend/target/debug/examples/feel_cli"
 echo "== UI";    node ui.mjs

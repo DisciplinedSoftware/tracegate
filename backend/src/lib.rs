@@ -2,6 +2,7 @@
 
 pub mod bpmn;
 pub mod calendar;
+pub mod contract;
 pub mod db;
 pub mod decision;
 pub mod dmn;
@@ -15,6 +16,7 @@ pub mod mcp;
 pub mod model;
 pub mod ops;
 pub mod seed;
+pub mod snapshot;
 pub mod source;
 pub mod tray;
 pub mod worker;

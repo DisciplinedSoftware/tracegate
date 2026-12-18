@@ -1,0 +1,71 @@
+# Tests on every push and pull request: the backend on Linux, Windows and Intel macOS (x64), and
+# formatting, lints and the web UI's build on Linux. On a push to main, once all of it passes, it
+# builds and publishes a release candidate (candidates.yml).
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  # The DMN compatibility kit is a 430 MB submodule; it is run where it is fetched (see README).
+  DMN_TCK_SKIP: "1"
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Build
+        working-directory: backend
+        run: cargo build --locked --all-targets
+      - name: Test
+        working-directory: backend
+        run: cargo test --locked --no-fail-fast
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Format
+        working-directory: backend
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: backend
+        run: cargo clippy --locked --all-targets
+      - name: Windows build of the process tree
+        working-directory: backend
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          cargo check --locked --target x86_64-pc-windows-gnu --all-targets
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Web UI
+        working-directory: frontend
+        run: npm ci --no-fund --no-audit && npm run build
+  candidate:
+    needs: [test, lint]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/candidates.yml

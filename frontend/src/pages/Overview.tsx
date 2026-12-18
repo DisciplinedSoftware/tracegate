@@ -8,6 +8,33 @@ import { ErrorBox, Icon, ItemPill, Modal, Spinner, ago, duration, useActor } fro
 function WaitsFor({ state }: { state: StateRef }) {
   if (state.status === "pending") return <span className="waits"><Icon name="hand" size={12} /> awaiting start</span>;
   if (state.status === "waiting") return <span className="waits">waiting at join</span>;
+  if (state.recovery === "unresolved" || state.recovery === "blocked") {
+    return (
+      <span className="waits danger" title="A protected command may have had its effect and nothing says how it ended. Nothing runs it again by itself: a person reconciles it with evidence on the item's page.">
+        <Icon name="warn" size={12} /> {state.recovery === "blocked" ? "blocked" : "in doubt: reconcile"}
+      </span>
+    );
+  }
+  if (state.request) {
+    const r = state.request;
+    const label =
+      r.status === "pending"
+        ? `waiting for a '${r.type}' responder`
+        : r.status === "claimed"
+          ? `taken by ${r.owner ?? "?"}, not acknowledged`
+          : r.status === "running"
+            ? `running outside${r.external_run_id ? ` as ${r.external_run_id}` : ""}`
+            : r.status.replace("_", " ");
+    const tone = r.recovery === "blocked" || r.status === "cancel_requested" ? "warn" : "";
+    return (
+      <span
+        className={`waits ${tone}`}
+        title="An external action: the request waits for a responder outside Tracegate. No worker is held and there is no time limit unless a timer boundary event says so."
+      >
+        <Icon name="external" size={12} /> {label}
+      </span>
+    );
+  }
   if (state.job_status && state.performer !== "timer") {
     const tone = state.job_status === "failed" ? "danger" : state.job_status === "cancelled" ? "warn" : "";
     return (
@@ -351,6 +378,24 @@ export function Overview() {
             <span className="tile-value">{s.needs_attention}</span>
             <span className="tile-label">Needs attention</span>
           </button>
+          {(s.in_doubt ?? 0) > 0 && (
+            <div
+              className="tile alert"
+              title="Protected commands and external requests whose outcome is in doubt: nothing runs them again by itself. Open the item to reconcile each one with evidence (confirm, retry once, or block). Counted per state."
+            >
+              <span className="tile-value">{s.in_doubt}</span>
+              <span className="tile-label">In doubt</span>
+            </div>
+          )}
+          {(s.external_waiting ?? 0) > 0 && (
+            <div
+              className="tile"
+              title="States waiting for work done outside Tracegate: requests pending, taken by a responder, or running outside. They hold no worker. Counted per request."
+            >
+              <span className="tile-value">{s.external_waiting}</span>
+              <span className="tile-label">Waiting outside</span>
+            </div>
+          )}
         </div>
       )}
       {workers.data && <WorkersPanel data={workers.data} />}
@@ -411,6 +456,11 @@ export function Overview() {
                     {r.problems.length > 0 && (
                       <span className="attention" title={r.problems.join("\n")}>
                         <Icon name="warn" size={13} /> needs attention
+                      </span>
+                    )}
+                    {r.pinned && (
+                      <span className="pinned-mark" title="Pinned: the item runs on a snapshot of the definitions it started with, whatever is edited since.">
+                        pinned
                       </span>
                     )}
                     {r.external_ref && <div className="muted small ref">{r.external_ref}</div>}

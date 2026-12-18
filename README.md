@@ -25,6 +25,7 @@ Open <http://127.0.0.1:8787>.
 - **Execution:** do the same with *Automated checks (example)*. The item runs by itself: a command fails once, the gate sends it back, a timer waits, the second run passes, and it stops at the manual action *Sign-off* for you. The commands of that example only print and write small files.
 - **More BPMN:** *Module checks (example)* adds a script task, an action that runs once per module, a sub-process, and a manual action with two boundary events: a reminder after 10 seconds and a message that withdraws the item.
 - **The rest of BPMN:** *Change review (example)* has a script run by a worker, a decision table, an ad-hoc sub-process, a complex gate (two of three reviews), a transaction that is cancelled and undone when the item has the variable `breaks = true`, and two event sub-processes. Name the item something with "solver" in it to take the deep lane.
+- **Results with evidence:** *Evidence check (example)* has a command with a result contract: it must report one of the outcomes `proven`, `partial`, `blocked` or `unproven` with the exit code that means it and a report as evidence, and a gate routes on the outcome. Register an item with `scenario` set to one of them. *Investigation and recheck (example)* adds a protected investigation that returns repair evidence and an independent recheck that sends the item back when it is `unproven` (variables `finding` and `recheck`). *External batch (example)* waits for a batch run outside Tracegate: no worker is held; play the responder with the calls under *External actions*. These outcome names are the examples' own; Tracegate gives none of them a meaning.
 - **Decisions and FEEL:** *Dinner booking (example)* takes its decisions from a DMN file (`examples/dinner.dmn`, imported by `--seed`; see the **Decisions** page), works out the price and the tables in FEEL, waits for a deposit or two days at an event with two definitions, and reserves one table per run. Register an item with `season` ("Winter"), `guestCount` (10) and `guestsWithChildren` (true); the message `booking-cancelled` with the item's name as key, or **Start** next to *Cancelled* on the item's page, releases each table again.
 
 **On a Linux desktop**, `./install.sh` installs it for you alone: the `tracegate` program with `cargo install`, the UI under `~/.local/share/tracegate`, and a launcher *Tracegate* in the applications menu. The launcher runs `tracegate serve --tray --open` with its data in `~/.local/share/tracegate/data`: an icon appears in the tray, with *Open Tracegate* and *Quit* in its menu, and the UI opens in the browser. Started again while it runs, it only opens the UI. The installed server runs no commands itself unless you install with `./install.sh --workers 1` (or start `tracegate worker` beside it). `./install.sh --autostart` also starts it at login; `./install.sh --uninstall` removes everything but the data. Run again, it installs the current version over the old one; when a Tracegate from the earlier installation is still running, it says so and asks whether to stop it first (`--stop` stops it without asking), and installs nothing when the answer is no. The tray icon needs a desktop that shows such icons: KDE does, and so does GNOME with the AppIndicator extension, which Ubuntu ships switched on. Without one the server runs all the same and says so in its log; the icon appears as soon as the desktop is ready to show it.
@@ -121,6 +122,120 @@ plus whatever the command wrote to `$TG_OUTPUT`. What the command printed is att
 
 `${name}` in `dir` and `env` is filled in from the item's variables when the job is queued (`${item.name}`, `${item.id}` and `${item.ref}` are there too). The command itself is not rewritten; it reads variables through the environment. The **Items** tab asks for the variables a process uses this way.
 
+Every job also has an `operation_id` (`$TG_OPERATION_ID`), the same for all its attempts and retries, and each attempt an `attempt_id` (`$TG_ATTEMPT_ID`). A command that changes something outside Tracegate can send the operation id along, so that the system it changes recognises a repeat.
+
+### Results with a contract
+
+Without more, a command's result is its exit code and whatever it wrote to `$TG_OUTPUT`. A result contract makes the result something the engine checks before the item moves on:
+
+```yaml
+run:
+  command: ./check.sh
+  result:
+    version: 1
+    outcomes:                                  # names of your own: lower case, digits, _
+      proven:   { exit_codes: [0], evidence: [report] }
+      partial:  { exit_codes: [3], evidence: [report] }
+      blocked:  { exit_codes: [4] }
+```
+
+The command then writes a result envelope to `$TG_OUTPUT`:
+
+```json
+{ "tracegate_result": 1, "operation_id": "<$TG_OPERATION_ID>", "attempt_id": "<$TG_ATTEMPT_ID>",
+  "definition_digest": "<$TG_DEFINITION_DIGEST, for a pinned item>",
+  "outcome": "partial", "data": { "cases": 12 },
+  "evidence": [ { "role": "report", "artifact": "report.md" },
+                { "role": "trace", "locator": "s3://bucket/run/7.tar", "sha256": "<64 hex>" } ] }
+```
+
+The item moves on only when all of this holds; otherwise the attempt fails with the reason, and `allow_failure` does not change that:
+
+- the envelope is version 1 with no other fields, names this job's operation (and attempt, when it gives one) and, for a pinned item, its definitions;
+- the outcome is declared, and the exit code is one of the codes that mean it (an exit code the contract does not name is a failure);
+- `data` is an object, and there is evidence of each role the outcome needs;
+- evidence that names an `artifact` (a file the command put in `$TG_ARTIFACTS`) or a `document_id` must be a file uploaded for this very attempt: the worker uploads with the job's token, and Tracegate reads the stored bytes again and compares their SHA-256 with the one stated. A file of an earlier attempt, of another item or a link is refused, and so is an upload that failed;
+- a `locator` (`scheme://…`) must come with a SHA-256. Tracegate checks only the form of both: it does not fetch what a locator points at. Whether the evidence proves what the outcome claims is for whoever reads it to judge.
+
+The item then has `<node id>.outcome`, `.data` and `.evidence` for the conditions that follow, besides `ok`, `exit_code`, `operation_id` and the rest. The job keeps per attempt what was reported, as received, with the reason it was refused (`job_get` lists `attempts`). The worker and the exit code are the server's own record, never taken from the envelope. A worker that sends the same report again (an answer it lost) gets the same answer; a different report for the same attempt is refused. A person closing the state by hand cannot write the result variable of such an action: only a result that meets the contract, or a reconciliation, can.
+
+### Protected commands
+
+`protected: true` (which needs a result contract) marks a command that has an effect outside Tracegate: a deployment, a payment, a ticket. Once it may have started, it is never run again by itself:
+
+- its variables are frozen when the job is queued (`inputs`, with their SHA-256 in `fingerprint`); every attempt, and a retry a person authorizes, runs on exactly these;
+- a failure known to have happened before the command was launched (`job_fail` with `launched: false`, which the worker sends when it could not start it) is retried as usual;
+- anything else that leaves the outcome open — the worker's lease runs out, the worker reports a timeout or a stop, a result that breaks the contract, cancellation or an interrupting boundary event while it runs — fails the job with `recovery: unresolved` and the reason. No worker gets it again, a restart does not change that, and `job_retry` and closing the state by hand are refused;
+- a report that arrives after that is kept with its attempt (`accepted: false, recorded: true`) and moves nothing.
+
+A person settles it with `job_reconcile` (or on the item's page), giving their name, a reason, the job's `operation_id` and evidence of what they found:
+
+| Action | Needs | Effect |
+| --- | --- | --- |
+| `confirm` | a result envelope of what the command did, and evidence | The result is checked against the contract and recorded; the item moves on (or, when the state was interrupted meanwhile, the result is only recorded). |
+| `retry` | `prior_finished: true` and evidence that the earlier run ended or is fenced off | The command runs once more, with the frozen inputs and the same operation id. If that run is in doubt too, it is reconciled again. |
+| `block` | a reason | It stays as it is, on record. `confirm` and `retry` remain possible. |
+
+Each decision is kept (`job_get` lists `recoveries` and the `recovery_actions` allowed now). Tracegate does not promise that an effect happens exactly once: it promises never to repeat it by itself, and gives the outside system a stable operation id to recognise a repeat by. Only that system's cooperation makes a repeat harmless.
+
+The token of a job is not proof of who someone is, and `actor` is what the caller says (see *Access*).
+
+### Pinning items to their definitions
+
+By default an item follows its process as it is edited: a renamed state, a changed command, a new version of a called process or of a DMN file applies to it from then on. With **Pin new items** on the process (`pin_items: true` on `process_update`), or `pin: true` on `item_create`, an item runs on a snapshot taken when it is created: its diagram, every process it may call (through call activities, followed to their own calls) and every DMN file it uses, with the files those import. The snapshot is stored once per distinct content, under the SHA-256 of a manifest that lists the SHA-256 of each definition; the item's children run on the same snapshot.
+
+Pinning fails, and the item is not created, when a definition cannot be pinned: a call or a decision named by an expression (`=…`, `${…}`), a called process that does not exist or whose name is ambiguous, a missing decision or a missing import. Before each use, the manifest and each definition are checked against their SHA-256; when one is missing or altered, the item stops with an error that says which, rather than running on something else. Restore the database from a backup then.
+
+Editing goes on as before: the process changes for new items and unpinned ones. Renaming a state does not rename it in the history of pinned items; a state where only pinned items stand can be removed; a process that open pinned items call cannot be deleted. The item's page shows its own diagram, its digest, and which definitions were edited since. What is pinned are definitions; the item's variables, the commands' programs and anything outside are not.
+
+### External actions
+
+An action with `data.external` is done outside Tracegate, by a system that answers when it is done. Nothing waits in a shell: the state holds a request, made in the same transaction as the state, that a *responder* (any program calling the API) takes and answers. No worker is held and there is no time limit; put a timer boundary event on the state for one.
+
+```yaml
+- id: batch
+  kind: bpmn:task
+  name: Run batch
+  data:
+    external:
+      type: batch                 # what kind of request, for the responders
+      pool: default
+      input: { suite: suite }     # name: expression, worked out once when the request is made
+      result:                     # a result contract, without exit codes
+        version: 1
+        outcomes: { proven: { evidence: [report] }, unproven: {} }
+```
+
+The life of a request:
+
+```text
+pending ──claim──▶ claimed ──acknowledge(run id)──▶ running ──submit(result)──▶ completed
+   │                  │  ╰──submit (a result before the acknowledgement)──────────▶ completed
+   │                  ╰──release (nothing was started outside)──▶ pending
+   ╰─ the state ends ─▶ withdrawn                  (never handed out: nothing to stop)
+claimed / running ── the state ends, or external_cancel ──▶ cancel_requested
+                      ──external_cancelled (the responder stopped the run outside)──▶ cancelled
+```
+
+A responder, over REST (or the same operations over MCP):
+
+```bash
+curl -s -X POST $API/external-requests/claim -H 'content-type: application/json' -d '{"owner":"scheduler","types":["batch"]}'
+# → request: { id, operation_id, input, contract, token, ... }; start the run outside with operation_id as its key
+curl -s -X POST $API/external-requests/<id>/acknowledge -H 'content-type: application/json' \
+     -d '{"token":"<token>","external_run_id":"nightly-4411"}'
+# later, when the run outside has finished: evidence first (bound to this request), then the result
+curl -s -X POST $API/documents -H 'content-type: application/json' \
+     -d '{"request_id":"<id>","token":"<token>","name":"report.md","text":"40 of 40"}'
+curl -s -X POST $API/external-requests/<id>/submit -H 'content-type: application/json' -d '{"token":"<token>",
+     "operation_id":"<operation_id>","result":{"tracegate_result":1,"operation_id":"<operation_id>","outcome":"proven",
+     "data":{},"evidence":[{"role":"report","document_id":"<doc id>"}]}}'
+```
+
+A result that meets the contract is kept under the node's id (with `outcome`, `data`, `evidence`, `operation_id`, `external_run_id`) and ends the state, once. One that does not is answered `accepted: false` with the reason, and the request keeps waiting for a corrected one. The same result sent again gets the same receipt; a different one after it was accepted is refused. A result for another operation, or from a responder that no longer holds the request, or after the state stopped waiting, moves nothing: the late ones are kept on the request (`late_result`). Entering the state again (rework, a loop) makes a new request with a new operation id, so an answer to an earlier one cannot move it.
+
+After a crash, a responder asking again under the same `owner` gets back the request it took and did not acknowledge, with the same token: it looks the operation up outside before starting anything. A request taken and never acknowledged may or may not have started something outside; if its responder is gone, a person settles it with `external_reconcile` and the rules of protected commands: `confirm` with the result found outside, `retry` (pending again, same operation id, with `prior_finished: true`) or `block`. Cancelling (`external_cancel`, or the state ending some other way) withdraws a request nobody took, and asks the responder of a taken one to stop its run (`cancel: true` in the answer to `external_acknowledge`; `external_list` with `status=cancel_requested`); `external_cancelled` confirms it. An item with a request a responder still holds cannot be deleted until then. A person can close the state of an external action by hand, but not write its result.
+
 ### Conditions
 
 A condition on a flow lets its gate decide by itself:
@@ -178,14 +293,17 @@ The engine never moves an item on after a failure. It retries what it may, then 
 | --- | --- |
 | The command exits non-zero | With `allow_failure`: that is the result (`ok: false`), the state closes and the next gate can send the item back. Otherwise: tried again while `retries` are left, then the job is *failed*. |
 | The command runs longer than `timeout` | It is stopped, with everything it started. Counts as a failed attempt. |
-| The worker disappears | Its lease runs out (60 s without a heartbeat by default) and the job goes to another worker. This does not use up a retry, up to three times. A late result from the lost worker is refused. |
+| The worker disappears | Its lease runs out (60 s without a heartbeat by default) and the job goes to another worker. This does not use up a retry, up to three times. A late result from the lost worker is refused. A protected command is not given to anyone: it waits, unresolved, for a person (see *Protected commands*). |
+| The worker cannot reach the server | The command goes on, and the heartbeat keeps trying on its own. When no heartbeat got through for longer than the lease, the worker stops the command: the server has taken the job back by then. |
 | A variable used in `dir` or `env` is not set, or the directory does not exist on the worker | The job is *failed* with that reason. |
 | A rework loop keeps going round with nobody stepping in | After `max_runs` runs of a command in a row (default 5) the next job is not started. An action that runs once per element, a loop action and a call activity are stopped the same way after 5 entries in a row; **Check again** lets them run once more. Stepping in means a person or an outside caller closing or starting a state of that item, retrying a job, or asking the engine to check again. |
 | A gate's conditions cannot be decided | The gate stays open with the reason. |
 | A call activity names a process that does not exist, a list for a multi-instance action is missing, a called item ends in an uncaught error | The state stays open with the reason. **Check again** (`item_advance`) tries it anew once the cause is fixed. |
 | The command succeeded but the diagram gives the item nowhere to go (for example gates that pass it round forever) | The result is kept, the state stays open and says why. After the diagram is corrected, **Check again** (`item_advance`) moves the item on. |
 
-To step in: **retry** the job (`job_retry`; the command is prepared again from the current diagram and variables), **cancel** it (`job_cancel`; a running command is stopped on the worker), set a **variable** (`item_update`), or **close the state by hand** (`state_close`, with `{"<node id>": {"ok": false}}` in `variables` to record that it did not pass).
+To step in: **retry** the job (`job_retry`; the command is prepared again from the current diagram and variables, the pinned one for a pinned item), **cancel** it (`job_cancel`; a running command is stopped on the worker, with everything it started), set a **variable** (`item_update`), or **close the state by hand** (`state_close`, with `{"<node id>": {"ok": false}}` in `variables` to record that it did not pass; not for an action with a result contract). A protected command in doubt is **reconciled** instead (`job_reconcile`).
+
+**Stopping a command.** On Linux and macOS a command runs in a process group of its own. Cancelling, a time limit, a lost lease and the worker shutting down send the group SIGTERM, wait three seconds, and send SIGKILL to what is left. The group stays reserved until then even when the shell has ended, so nothing outside the command is hit. A process that leaves the group itself (`setsid`, a daemon that detaches) is not reached, and when a command ends by itself, background processes it left behind are left alone. On Windows a command runs inside a job object: stopping it ends every process in it, and the job object ends them too when the worker itself is killed. On Linux and macOS a worker killed outright (`kill -9`, power loss) leaves its command running.
 
 ## BPMN elements
 
@@ -414,6 +532,8 @@ run: { command: ./inventory.sh, pool: local, dir: "${source_dir}" }   # this nee
 
 A worker is not tied to Tracegate's binary: anything that calls `job_claim`, `job_complete` and `job_fail` is one, over REST or MCP.
 
+**Workers of different versions.** A job with a result contract or `protected` lists what it needs in `requires` (`result_contract`, `protected`), and only a worker that names those in `capabilities` on `job_claim` gets it. A worker from before this version names none, so it gets only plain jobs and runs them as before. A worker from this version asks an older server with `capabilities`, which that server refuses as an unknown field; the worker then asks again without it, and keeps doing so.
+
 ### Access
 
 Without `--token`, the server has no login. It listens on localhost only by default, refuses requests addressed to other host names and refuses changes coming from other web sites.
@@ -476,6 +596,12 @@ Notes and documents attach to a gate, an action, any other node, or to the proce
 
 A document is an uploaded file (up to 50 MB) or a link. Nodes with attachments carry a badge on the diagram.
 
+## Upgrading and backups
+
+Everything is in one SQLite file, `tracegate.db` in the data directory, with the documents under `blobs/`. To back up, stop the server (or use `sqlite3 tracegate.db ".backup copy.db"` while it runs) and copy the data directory.
+
+A new version upgrades the file when it opens it, by adding tables and columns; it removes and rewrites nothing, and opening it again changes nothing more. Existing processes and items go on exactly as before: nothing is pinned, no command gets a contract and no job becomes protected unless you say so. Jobs that were running when the old server stopped are taken over as usual when their lease runs out. A test opens a store made by the previous version, upgrades it twice and takes its items to the end. An older version can still open an upgraded file, but it does not know the new settings: it would run pinned items on the current definitions and hand protected commands out again. Keep a copy from before the upgrade if you may go back.
+
 ## API
 
 Every capability is a REST operation, described by `GET /api/openapi.json`.
@@ -510,11 +636,11 @@ curl -s -X POST $API/documents/upload -F item_id=<item_id> -F node_id=cargo_chec
 curl -s $API/reports/overview
 ```
 
-`GET /api/items/<item_id>` returns `tracking.actions`: for every open state who it waits for (`performer`), its job, what a person can do and which outcomes a gate offers. Mutating calls accept `actor` (or `author`), which is kept in the item's history and in the audit log (`GET /api/audit`). With `--token`, add `-H "Authorization: Bearer $TOKEN"`.
+`GET /api/items/<item_id>` returns `tracking.actions`: for every open state who it waits for (`performer`: `person`, `worker`, `external`…), its job (with `recovery` for a protected command in doubt), its external `request`, what a person can do and which outcomes a gate offers. A pinned item also has `snapshot`. Mutating calls accept `actor` (or `author`), which is kept in the item's history and in the audit log (`GET /api/audit`). With `--token`, add `-H "Authorization: Bearer $TOKEN"`.
 
 ## MCP
 
-The MCP server offers the same 63 operations as tools, with the same names and inputs as the REST API. Both are generated from one list in `backend/src/ops/`, and a test fails if they differ.
+The MCP server offers the same 73 operations as tools, with the same names and inputs as the REST API. Both are generated from one list in `backend/src/ops/`, and a test fails if they differ.
 
 ```bash
 # Streamable HTTP, served by `tracegate serve`
@@ -527,7 +653,7 @@ Documents are uploaded through MCP as `text` or `content_base64` and read back w
 
 ## Reporting
 
-- **Status** (the home page, `report_overview`): every item with its process, current state, who that state waits for and since when, progress, rework loops taken, attachment counts, last activity, and what needs attention. The workers and the queue of each pool are shown next to it.
+- **Status** (the home page, `report_overview`): every item with its process, current state, who that state waits for and since when, progress, rework loops taken, attachment counts, last activity, and what needs attention. Protected work in doubt and requests waiting outside are counted apart, and pinned items are marked. The workers and the queue of each pool are shown next to it.
 - **Process report** (`report_process`): per state the items there now, entries, rework entries and average time spent, the planned value-stream times and the measured lead time.
 - **Item page**: the item on its diagram. The current state is ringed and pulses, pending states are dashed, the traversed path is green with a count on edges and states travelled more than once, and unreached states are dimmed. Next to it: what happens next and who does it, the jobs with their logs, and the item's variables. The **History** tab lists every event with who did it, the engine and the workers included.
 
@@ -541,7 +667,9 @@ backend/src/feel/         FEEL: parser, values, built-in functions
 backend/src/dmn.rs        DMN files: reading them, evaluating their decisions
 backend/src/decision.rs   decision tables: hit policies, in Tracegate's own form or FEEL
 backend/src/calendar.rs   cron expressions, durations with months and years
-backend/src/worker.rs     the worker: runs commands, built into the server or as its own process
+backend/src/worker/       the worker: runs commands, built into the server or as its own process; tree.rs stops a command whole
+backend/src/contract.rs   result envelopes: what is checked before a result moves an item on
+backend/src/snapshot.rs   pinned definitions: snapshots, their manifest and SHA-256 checks
 backend/src/ops/          the operations: the single source for REST, MCP and OpenAPI
 backend/src/http.rs       REST routes generated from the operations, access token
 backend/src/mcp.rs        MCP tools generated from the operations
@@ -554,6 +682,10 @@ examples/                 templates and the DMN file added by --seed
 e2e/                      end-to-end checks
 e2e/feel/                 the comparison of Tracegate's FEEL with another implementation
 ```
+
+## Release candidates
+
+`.github/workflows/ci.yml` runs the tests on Linux, Windows and Intel macOS (`macos-15-intel`), with formatting, Clippy, a Windows cross-check and the web UI's build, on every push and pull request. On a push to `main`, once all of that passes, it calls `.github/workflows/candidates.yml`, which makes a release candidate: version `<major>.<minor>.<build>`, the major and minor from `backend/Cargo.toml` and the build the CI run number (so `tracegate --version` and the health endpoint say which build it is). It builds portable x64 archives, `tracegate-<version>-windows-x64.zip`, `tracegate-<version>-linux-x64.tar.gz` and `tracegate-<version>-macos-x64.tar.gz`, each with the program, the built UI in `ui/`, the examples, README, LICENSE and NOTICE, and a `.sha256` file; each archive is unpacked and started on its own platform before it is kept (`packaging/smoke.sh`). It then tags the commit `v<version>` and publishes the archives with `SHA256SUMS` as a GitHub pre-release. Nothing is signed: Windows SmartScreen and macOS Gatekeeper warn about the program (on macOS, `xattr -d com.apple.quarantine tracegate` after unpacking, or *Open* from the Finder's context menu). `packaging/package.sh <platform> <binary> <out dir>` builds the same archive locally.
 
 ## Tests
 
@@ -569,7 +701,9 @@ CAMUNDA_MODELER=/path/to/camunda-modeler bash e2e/run.sh        # also opens eve
 
 FEEL and DMN are checked against two references that are not Tracegate's own: the DMN Technology Compatibility Kit, of which all 116 cases of conformance level 2 and all 3321 cases of level 3 pass (numbers are compared as the kit's own runners compare them, to 0.00000001, because the kit writes some expected results rounded), and the `feelin` interpreter, with which 359 of 382 expressions agree. The 23 others are listed in `e2e/feel/known.mjs`, each with the clause of the DMN standard that settles it, and `e2e/feel/run.mjs` fails on any difference that is not listed. The kit is part of the repository as a git submodule, `third_party/dmn-tck`, pinned to the commit these numbers were counted on; `cargo test` runs it and fails when the submodule has not been fetched (`DMN_TCK_SKIP=1` leaves it out). The checkout is about 430 MB, most of it the kit's own documentation; only `TestCases` is read.
 
-`e2e/run.sh` starts a server with one built-in worker on a throwaway data directory and checks, among other things: the porting scenario with its rework loops, uploads and downloads, the BPMN exports against `bpmn-moddle`, the MCP tool list against the REST operations using the official MCP client over HTTP and stdio, an MCP client working as a worker, concurrent writes from two processes, the executable example running to its manual action, twelve jobs shared by two worker processes with each run exactly once, a worker killed in the middle of a job, a cancelled job being stopped on its worker, the access token, the second example with its multi-instance action, sub-process and boundary events firing on real timers, an interrupting boundary timer stopping a running command, call activities with child items, signals and an event-based gate, the third example with its script, decision table, ad-hoc sub-process, complex gate, cancelled transaction and event sub-processes, a JavaScript script task run with `node`, a timer start event creating items by itself, a kept message, conditions in JavaScript and Python evaluated by `node` and `python3` on the worker (on flows, and those of a loop, a completion and conditional events; in Groovy too when `groovy` is on the `PATH`, otherwise that part says it was skipped), a parallel start that waits for both of its messages, a conditional start seen by the clock, a cron timer firing every second, items created by a receive task and by an event-based gate, each run of a multi-instance action undone by its own command in an event sub-process started by hand, the fourth example with its DMN decisions and FEEL, the exports rendered by `bpmn-js` (and, with `CAMUNDA_MODELER` set, opened in Camunda Modeler), Tracegate's FEEL compared with `feelin`, and in the browser the tracking indicators, closing manual actions and gates, attaching notes, and editing by diagram and by code. The browser also measures what it drew, on process pages and item pages: no flow through a node, a name, a title or a badge, no two flows drawn as one line, no crossing in the seeded examples. The tray icon is checked on a session bus of its own, where the check plays the panel: the icon registers (also with a panel that comes up after the server), its menu opens the UI, and it quits the server even while a connection is open. The browser check uses the installed Google Chrome (`E2E_BROWSER_CHANNEL` selects another Playwright channel).
+The tests of this version's additions: `tests/migration.rs` (a store made by the previous version, `tests/fixtures/`, upgraded twice and run to the end), `tests/pinning.rs`, `tests/contracts.rs`, `tests/protected.rs` (among others: a side effect followed by the loss of its worker is not repeated after a restart, a retry asked for or a late report), `tests/tree.rs` (a command's children and grandchildren, from a path with spaces, stopped on cancel, time limit, shutdown and lost lease, and nothing else touched; on Windows, also when the worker is killed outright), `tests/external.rs` and `tests/external_restart.rs` (a request that survives a restart and three days of a moved clock without a worker, driven over REST and MCP), and `tests/examples.rs`. On Windows, `cargo test --target x86_64-pc-windows-gnu --test tree` runs the process-tree tests; under Linux they can be run with Wine (`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine`).
+
+`e2e/run.sh` starts a server with one built-in worker on a throwaway data directory and checks, among other things: the porting scenario with its rework loops, uploads and downloads, the BPMN exports against `bpmn-moddle`, the MCP tool list against the REST operations using the official MCP client over HTTP and stdio, an MCP client working as a worker, concurrent writes from two processes, the executable example running to its manual action, twelve jobs shared by two worker processes with each run exactly once, a worker killed in the middle of a job, a cancelled job being stopped on its worker, the access token, the second example with its multi-instance action, sub-process and boundary events firing on real timers, an interrupting boundary timer stopping a running command, call activities with child items, signals and an event-based gate, the third example with its script, decision table, ad-hoc sub-process, complex gate, cancelled transaction and event sub-processes, a JavaScript script task run with `node`, a timer start event creating items by itself, a kept message, conditions in JavaScript and Python evaluated by `node` and `python3` on the worker (on flows, and those of a loop, a completion and conditional events; in Groovy too when `groovy` is on the `PATH`, otherwise that part says it was skipped), a parallel start that waits for both of its messages, a conditional start seen by the clock, a cron timer firing every second, items created by a receive task and by an event-based gate, each run of a multi-instance action undone by its own command in an event sub-process started by hand, the fourth example with its DMN decisions and FEEL, the exports rendered by `bpmn-js` (and, with `CAMUNDA_MODELER` set, opened in Camunda Modeler), Tracegate's FEEL compared with `feelin`, reliable execution (the evidence example routing each declared outcome on pinned items that keep their diagram after an edit; a protected command whose worker process is killed with SIGKILL right after its side effect, left in doubt and run by nobody again, then confirmed with evidence in the browser's reconciliation form; an external request taken over MCP, acknowledged and answered over REST, replayed with the same receipt, and shown on its item page; the overview's *In doubt* and *Waiting outside* tiles and pinned marks; an external action with its contract, a protected command and pinning set in the process editor and found saved), and in the browser the tracking indicators, closing manual actions and gates, attaching notes, and editing by diagram and by code. The browser also measures what it drew, on process pages and item pages: no flow through a node, a name, a title or a badge, no two flows drawn as one line, no crossing in the seeded examples. The tray icon is checked on a session bus of its own, where the check plays the panel: the icon registers (also with a panel that comes up after the server), its menu opens the UI, and it quits the server even while a connection is open. The browser check uses the installed Google Chrome (`E2E_BROWSER_CHANNEL` selects another Playwright channel).
 
 ## Limits
 
@@ -579,11 +713,11 @@ FEEL and DMN are checked against two references that are not Tracegate's own: th
 - **Scripts and scripted conditions run on workers.** A script needs its interpreter installed where the worker runs, and reads and writes variables through `$TG_VARIABLES` and `$TG_OUTPUT`, not through an `execution` object as in other engines. Conditions in JavaScript, Python or Groovy are evaluated by a worker wherever a condition is written, with two exceptions that must be in Tracegate's language or in FEEL: the conditional start event of a process (no item exists yet) and the activation condition of a complex gateway (the engine works it out while paths arrive). A gate whose flows are scripted in two different languages asks no worker; the validation says so. JUEL is read as far as operators go (`${amount gt 100 && !empty name}`); method calls in it are not. The Groovy path is run by `e2e/rest3.mjs` when `groovy` is on the `PATH` (Groovy 6.0.1 when this was written); without it that part is skipped, and the check says so.
 - **Choices where BPMN leaves room.** A plain sub-process shares the item's variables unless `own_variables` or a data object with a `variable` says otherwise. A message nobody waits for is kept only when its sender gives a `ttl` or the server was started with `--message-ttl`. A conditional start event is looked at when variables are offered (`condition_publish`), or by the clock with `check_every`; it does not watch the variables of other items. A gate that has asked a worker for the conditions of its flows is not asked again when variables change by themselves, only when a person changes them or lets the engine check again (the conditions of events, loops and completion are asked again whenever what they read has changed).
 - A parallel join waits for every incoming flow, as BPMN says. If one of them can never arrive (for example it sits behind an exclusive choice), the item stays waiting there.
-- **Commands run on Unix-like systems** (`sh -c`, process groups). The worker has not been tried on Windows.
-- A command that is running when its worker is killed outright (`kill -9`, power loss) is not stopped with it; the job is still given to another worker when the lease runs out, so such a command may run twice. Commands should be safe to repeat.
+- **Commands run under `sh -c`** on Linux and macOS, and under `cmd /C` on Windows. The worker's process handling is tested on Linux, and on Windows only under Wine so far; see *Stopping a command* for what is and is not reached.
+- On Linux and macOS a command that is running when its worker is killed outright (`kill -9`, power loss) is not stopped with it. An ordinary job is then given to another worker when the lease runs out, so it may run twice: ordinary commands should be safe to repeat, and those that are not should be `protected`.
 - Only loops that run commands are stopped after `max_runs`. A loop made of timers and gates alone repeats for as long as its conditions say, and a timer start event or a repeating timer without an end keeps firing (at most once a second) until the process is changed or the item completes.
 - Workers ask for work every couple of seconds rather than being pushed to, and one SQLite file holds everything: fine for tens of workers, not built for thousands.
-- A job keeps the command it was queued with. Editing the diagram changes later jobs, and a retry prepares the command anew.
+- A job keeps the command it was queued with. Editing the diagram changes later jobs, and a retry prepares the command anew (a protected one keeps what it was queued with; a pinned item takes it from its snapshot).
 - Timers fire while `tracegate serve` or `tracegate mcp` is running, within about half a second of their time.
 - There is no undo for closing a state. Corrections are made by continuing along the process or by editing it.
 - The editor selects one element at a time.

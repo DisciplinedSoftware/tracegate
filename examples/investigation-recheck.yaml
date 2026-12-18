@@ -1,0 +1,97 @@
+# An investigation that returns repair evidence, followed by an independent recheck. The
+# investigation is protected: it stands for a step with an effect outside Tracegate (here it only
+# writes a file), so once it may have started it is never run again by itself, and its inputs are
+# frozen when it is queued. Everything is synthetic: the item variable `finding` says what the
+# investigation finds (repaired or investigation_required; default repaired) and `recheck` what the
+# recheck sees (proven or unproven; default proven).
+#
+# Try it:  tracegate serve --seed --workers 1, then register an item with { "recheck": "unproven" }.
+name: Investigation and recheck (example)
+description: >-
+  Executable example: a protected investigation reports repair evidence under its own operation
+  id; a separate command rechecks the result independently. A recheck that does not prove the
+  repair sends the item back to investigate.
+nodes:
+  - id: registered
+    position: { x: 122, y: 122 }
+    kind: bpmn:startEvent
+    name: Registered
+  - id: again
+    position: { x: 345, y: 115 }
+    kind: bpmn:exclusiveGateway
+    description: Rework re-enters here.
+  - id: investigate
+    position: { x: 535, y: 105 }
+    kind: bpmn:task
+    name: Investigate
+    description: >-
+      Protected. Writes repair.md (with $TG_OPERATION_ID, the key an outside system would
+      deduplicate on) and reports either `repaired` with the repair as evidence, or
+      `investigation_required`.
+    data: { task_type: service }
+    run:
+      command: |
+        finding="${TG_VAR_FINDING:-repaired}"
+        if [ "$finding" = repaired ]; then code=0; else finding=investigation_required; code=6; fi
+        printf 'operation %s\nfinding: %s\n' "$TG_OPERATION_ID" "$finding" > "$TG_ARTIFACTS/repair.md"
+        printf '{"tracegate_result":1,"operation_id":"%s","attempt_id":"%s","definition_digest":"%s","outcome":"%s","data":{"finding":"%s"},"evidence":[{"role":"repair","artifact":"repair.md"}]}' \
+          "$TG_OPERATION_ID" "$TG_ATTEMPT_ID" "$TG_DEFINITION_DIGEST" "$finding" "$finding" > "$TG_OUTPUT"
+        exit $code
+      timeout: 10m
+      protected: true
+      result:
+        version: 1
+        outcomes:
+          repaired: { exit_codes: [0], evidence: [repair] }
+          investigation_required: { exit_codes: [6] }
+  - id: found
+    position: { x: 805, y: 115 }
+    kind: bpmn:exclusiveGateway
+    name: Repaired?
+  - id: escalate
+    position: { x: 995, y: 105 }
+    kind: bpmn:task
+    name: Investigate by hand
+    description: A manual action. The investigation could not settle it on its own.
+    data: { task_type: user }
+  - id: recheck
+    position: { x: 1225, y: 105 }
+    kind: bpmn:task
+    name: Recheck
+    description: >-
+      Independent of the investigation: it does not read the repair, it checks again and reports
+      proven (exit 0) or unproven (exit 5) with its own log as evidence.
+    data: { task_type: service }
+    run:
+      command: |
+        seen="${TG_VAR_RECHECK:-proven}"
+        if [ "$seen" = proven ]; then code=0; else seen=unproven; code=5; fi
+        printf 'recheck of %s: %s\n' "$TG_ITEM_NAME" "$seen" > "$TG_ARTIFACTS/recheck.log"
+        printf '{"tracegate_result":1,"operation_id":"%s","attempt_id":"%s","definition_digest":"%s","outcome":"%s","data":{},"evidence":[{"role":"log","artifact":"recheck.log"}]}' \
+          "$TG_OPERATION_ID" "$TG_ATTEMPT_ID" "$TG_DEFINITION_DIGEST" "$seen" > "$TG_OUTPUT"
+        exit $code
+      timeout: 10m
+      max_runs: 3
+      result:
+        version: 1
+        outcomes:
+          proven: { exit_codes: [0], evidence: [log] }
+          unproven: { exit_codes: [5], evidence: [log] }
+  - id: proved
+    position: { x: 1495, y: 115 }
+    kind: bpmn:exclusiveGateway
+    name: Proven?
+  - id: done
+    position: { x: 1732, y: 122 }
+    kind: bpmn:endEvent
+    name: Done
+edges:
+  - { from: registered, to: again, source_handle: right, target_handle: left }
+  - { from: again, to: investigate, source_handle: right, target_handle: left }
+  - { from: investigate, to: found, source_handle: right, target_handle: left }
+  - { from: found, to: recheck, name: repaired, condition: "investigate.outcome = 'repaired'", source_handle: bottom, target_handle: bottom }
+  - { from: found, to: escalate, name: open, source_handle: right, target_handle: left }
+  - { from: escalate, to: recheck, source_handle: right, target_handle: left }
+  - { from: recheck, to: proved, source_handle: right, target_handle: left }
+  - { from: proved, to: done, name: proven, condition: "recheck.outcome = 'proven'", source_handle: right, target_handle: left }
+  - { from: proved, to: again, name: unproven, source_handle: bottom, target_handle: bottom }

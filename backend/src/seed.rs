@@ -12,6 +12,9 @@ const EXAMPLES: &[&str] = &[
     include_str!("../../examples/module-checks.yaml"),
     include_str!("../../examples/change-review.yaml"),
     include_str!("../../examples/dinner-booking.yaml"),
+    include_str!("../../examples/evidence-check.yaml"),
+    include_str!("../../examples/investigation-recheck.yaml"),
+    include_str!("../../examples/external-batch.yaml"),
 ];
 
 /// The DMN file the dinner example takes its decisions from, and the id of its definitions.

@@ -2,7 +2,7 @@
 // process a call activity calls, how often an action runs, and what a script task sets.
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api, type DecisionOutput, type DecisionTable, type GNode, type Graph, type LoopSpec, type MultiInstance, type RunSpec } from "../api";
+import { api, type DecisionOutput, type DecisionTable, type ExternalSpec, type GNode, type Graph, type LoopSpec, type MultiInstance, type OutcomeSpec, type ResultContract, type RunSpec } from "../api";
 import { definitions, eventType, isMultiple, startsEventSub, subFlavour, throws, timerSpec, type SubFlavour } from "../diagram/performer";
 
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
@@ -1285,6 +1285,190 @@ export function DecisionFields({ node, onNode }: { node: GNode; onNode: (change:
         <code>[1..5]</code>), several separated by commas, or <code>not(...)</code>. Values are expressions; a bare word is text. The result is
         kept in <code>{text(data.result_variable) || node.id}</code>, e.g. <code>{text(data.result_variable) || node.id}.{outputName(outputs[0] ?? "result")}</code>.
       </p>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------ result contracts and external actions
+
+const OUTCOME_NAME = /^[a-z][a-z0-9_]*$/;
+
+const listText = (values: (string | number)[] | undefined): string => (values ?? []).join(", ");
+const splitList = (value: string): string[] =>
+  value
+    .split(",")
+    .map((v) => v.trim())
+    .filter((v) => v !== "");
+
+/**
+ * The outcomes a command or an external action may end with. Commands say which exit codes mean
+ * each one; external actions have none. The names are the process's own: Tracegate gives them no meaning.
+ */
+export function ContractFields({
+  contract,
+  commands,
+  onContract,
+}: {
+  contract: ResultContract | undefined;
+  commands: boolean;
+  onContract: (contract: ResultContract | undefined) => void;
+}) {
+  // Rows kept as typed, so that half-written names and codes do not disappear.
+  type Row = { name: string; codes: string; evidence: string };
+  const [rows, setRows] = useState<Row[]>(() =>
+    Object.entries(contract?.outcomes ?? {}).map(([name, o]) => ({ name, codes: listText(o.exit_codes), evidence: listText(o.evidence) })),
+  );
+  const publish = (next: Row[]) => {
+    setRows(next);
+    const outcomes: Record<string, OutcomeSpec> = {};
+    for (const r of next) {
+      const name = r.name.trim();
+      if (!name) continue;
+      const spec: OutcomeSpec = {};
+      const codes = splitList(r.codes)
+        .map(Number)
+        .filter((n) => Number.isInteger(n));
+      if (commands && codes.length) spec.exit_codes = codes;
+      const evidence = splitList(r.evidence);
+      if (evidence.length) spec.evidence = evidence;
+      outcomes[name] = spec;
+    }
+    onContract(Object.keys(outcomes).length ? { version: 1, outcomes } : undefined);
+  };
+  const problems: string[] = [];
+  const seen = new Map<number, string>();
+  for (const r of rows) {
+    const name = r.name.trim();
+    if (name && !OUTCOME_NAME.test(name)) problems.push(`'${name}': lower case letters, digits and _, starting with a letter.`);
+    if (!commands) continue;
+    const codes = splitList(r.codes);
+    if (name && !codes.length) problems.push(`'${name}' needs at least one exit code.`);
+    for (const c of codes) {
+      const n = Number(c);
+      if (!Number.isInteger(n)) problems.push(`'${c}' is not an exit code.`);
+      else if (seen.has(n)) problems.push(`Exit code ${n} means both '${seen.get(n)}' and '${name}'.`);
+      else seen.set(n, name);
+    }
+  }
+  return (
+    <div className="contract-fields">
+      <h4>Result contract</h4>
+      <p className="muted small help">
+        {commands ? (
+          <>
+            The command writes a result envelope to <code>$TG_OUTPUT</code>: <code>{'{"tracegate_result": 1, "operation_id": "$TG_OPERATION_ID", "outcome": …, "data": {…}, "evidence": […]}'}</code>.
+            Its exit code must mean the outcome it reports, and the evidence must name each role the outcome needs.
+          </>
+        ) : (
+          <>The responder submits a result envelope with one of these outcomes and the evidence each one needs.</>
+        )}{" "}
+        The item moves on only on a result that meets it; the outcome is kept in <code>{"<node id>.outcome"}</code> for later gates.
+      </p>
+      {rows.length > 0 && (
+        <table className="contract-table">
+          <thead>
+            <tr>
+              <th>Outcome</th>
+              {commands && <th title="The exit codes that mean this outcome, comma separated.">Exit codes</th>}
+              <th title="The roles of evidence a result with this outcome must cite, comma separated (e.g. report, log).">Evidence roles</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={i}>
+                <td>
+                  <input className="mono" value={r.name} placeholder="proven" spellCheck={false} onChange={(e) => publish(rows.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))} />
+                </td>
+                {commands && (
+                  <td>
+                    <input className="mono" value={r.codes} placeholder="0" spellCheck={false} onChange={(e) => publish(rows.map((x, j) => (j === i ? { ...x, codes: e.target.value } : x)))} />
+                  </td>
+                )}
+                <td>
+                  <input className="mono" value={r.evidence} placeholder="report" spellCheck={false} onChange={(e) => publish(rows.map((x, j) => (j === i ? { ...x, evidence: e.target.value } : x)))} />
+                </td>
+                <td>
+                  <button className="btn small ghost" title="Remove this outcome" onClick={() => publish(rows.filter((_, j) => j !== i))}>
+                    ×
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {problems.length > 0 && (
+        <ul className="warnings small">
+          {problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      )}
+      <button className="btn small" onClick={() => publish([...rows, { name: "", codes: rows.length ? "" : "0", evidence: "" }])}>
+        Add an outcome
+      </button>
+    </div>
+  );
+}
+
+/** An external action: a request to the outside, answered by a responder; no worker waits. */
+export function ExternalFields({ node, onNode }: { node: GNode; onNode: (change: Partial<GNode>) => void }) {
+  const external = (node.data?.external ?? { type: "", result: { version: 1, outcomes: {} } }) as ExternalSpec;
+  const [input, setInput] = useState(() =>
+    Object.entries(external.input ?? {})
+      .map(([k, v]) => `${k} = ${v}`)
+      .join("\n"),
+  );
+  const set = (change: Partial<ExternalSpec>) => {
+    const next: ExternalSpec = { ...external, ...change };
+    if (!next.pool?.trim()) delete next.pool;
+    if (!next.input || !Object.keys(next.input).length) delete next.input;
+    onNode({ data: { ...(node.data ?? {}), external: next } });
+  };
+  return (
+    <div className="bpmn-fields">
+      <h4>Request to the outside</h4>
+      <p className="muted small help">
+        When the state starts, a request is made with its input, worked out then and kept as it is. A responder takes it (
+        <code>external_claim</code>), says which run it started outside (<code>external_acknowledge</code>) and sends the result (
+        <code>external_submit</code>), through the REST API or MCP. No worker waits meanwhile and there is no time limit: put a timer
+        boundary event on the state for one. The request's <code>operation_id</code> is the key to send outside, so that a retried
+        dispatch finds the run it already started.
+      </p>
+      <div className="field-row">
+        <Field label="Type" hint="What kind of request it is, for the responders (e.g. batch, investigation).">
+          <input className="mono" value={external.type} placeholder="batch" spellCheck={false} onChange={(e) => set({ type: e.target.value })} />
+        </Field>
+        <Field label="Pool" hint="Which responders take it.">
+          <input value={external.pool ?? ""} placeholder="default" onChange={(e) => set({ pool: e.target.value })} />
+        </Field>
+      </div>
+      <Field label="Input" hint="One name = expression per line, over the item's variables.">
+        <textarea
+          className="mono"
+          rows={3}
+          value={input}
+          spellCheck={false}
+          placeholder={"suite = suite\nrevision = commit"}
+          onChange={(e) => {
+            setInput(e.target.value);
+            const parsed: Record<string, string> = {};
+            for (const line of e.target.value.split("\n")) {
+              const at = line.indexOf("=");
+              const key = at > 0 ? line.slice(0, at).trim() : "";
+              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && line.slice(at + 1).trim()) parsed[key] = line.slice(at + 1).trim();
+            }
+            set({ input: parsed });
+          }}
+        />
+      </Field>
+      <ContractFields
+        key={`contract-${node.id}`}
+        contract={external.result}
+        commands={false}
+        onContract={(result) => set({ result: result ?? { version: 1, outcomes: {} } })}
+      />
     </div>
   );
 }

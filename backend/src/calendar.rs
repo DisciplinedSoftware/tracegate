@@ -109,12 +109,12 @@ impl Every {
 
     /// The first moment for a timer that starts to count now.
     pub fn first(&self) -> Option<String> {
-        self.next(Utc::now()).map(stamp)
+        self.next(crate::db::clock()).map(stamp)
     }
 
     /// One step after `due`; when that has already passed (the server was down), one step from now.
     pub fn after_due(&self, due: &str) -> Option<String> {
-        let now = Utc::now();
+        let now = crate::db::clock();
         match moment(due).and_then(|t| self.next(t)) {
             Some(next) if next > now => Some(stamp(next)),
             _ => self.next(now).map(stamp),

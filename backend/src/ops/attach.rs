@@ -63,6 +63,7 @@ pub fn ops() -> Vec<Op> {
     ]
 }
 
+#[derive(Clone)]
 struct Target {
     scope: &'static str,
     process_id: String,
@@ -82,7 +83,8 @@ fn target(
     let (scope, process, item) = match (process_id, item_id) {
         (_, Some(item_id)) => {
             let item = db::load_item(ctx.tx, item_id)?;
-            let process = db::load_process(ctx.tx, &item.process_id)?;
+            // A pinned item's nodes are those of its snapshot.
+            let process = crate::snapshot::process_of_item(ctx.tx, &item)?;
             if process_id.is_some_and(|p| p != process.id) {
                 return Err(AppError::invalid("item_id belongs to a different process than process_id"));
             }
@@ -265,6 +267,14 @@ struct DocumentAddInput {
     content_base64: Option<String>,
     /// e.g. text/markdown, application/pdf. Guessed from the name when omitted.
     media_type: Option<String>,
+    /// For workers: the job whose current attempt produced the file, with the token of that
+    /// attempt. The document is attached to the job's item and state, and a result envelope of
+    /// that attempt may cite it as evidence; no other attempt's result can.
+    job_id: Option<String>,
+    /// For responders: the external request the file is part of the result of, with the request's
+    /// token. Its result may cite it; no other request's can.
+    request_id: Option<String>,
+    token: Option<String>,
 }
 
 fn guess_media_type(name: &str) -> &'static str {
@@ -334,8 +344,51 @@ fn document_add(ctx: &Ctx, input: DocumentAddInput) -> Result<Document> {
     if given != 1 {
         return Err(AppError::invalid("give exactly one of url, text or content_base64"));
     }
-    let t =
-        target(ctx, input.process_id.as_deref(), input.item_id.as_deref(), input.node_id.as_deref(), input.visit_id.as_deref())?;
+    // A worker's upload for one attempt: it goes where the job is, and is marked as that attempt's.
+    // (binding id, attempt id, where it goes)
+    let bound: Option<(String, String, Target)> = match (&input.job_id, &input.request_id, &input.token) {
+        (Some(_), Some(_), _) => return Err(AppError::invalid("give job_id or request_id, not both")),
+        (Some(job_id), None, Some(token)) => {
+            let job = super::job::must_hold(ctx, job_id, token)?;
+            let t = Target {
+                scope: "item",
+                process_id: job.process_id.clone(),
+                item_id: Some(job.item_id.clone()),
+                node_id: Some(job.node_id.clone()),
+                visit_id: Some(job.visit_id.clone()),
+            };
+            Some((job.id.clone(), job.attempt_id.clone().unwrap_or_default(), t))
+        }
+        (None, Some(request_id), Some(token)) => {
+            let r = super::external::held(ctx, request_id, token)?;
+            let t = Target {
+                scope: "item",
+                process_id: r.s("process_id").to_string(),
+                item_id: Some(r.s("item_id").to_string()),
+                node_id: Some(r.s("node_id").to_string()),
+                visit_id: Some(r.s("visit_id").to_string()),
+            };
+            Some((r.id().to_string(), r.id().to_string(), t))
+        }
+        (None, None, None) => None,
+        _ => return Err(AppError::invalid("job_id or request_id goes with token")),
+    };
+    if bound.is_some() && input.url.is_some() {
+        return Err(AppError::invalid("an upload for a job attempt or an external request must be file content, not a link"));
+    }
+    let t = match &bound {
+        Some((_, _, t)) => {
+            ctx.touch(Some(&t.process_id), t.item_id.as_deref());
+            t.clone()
+        }
+        None => target(
+            ctx,
+            input.process_id.as_deref(),
+            input.item_id.as_deref(),
+            input.node_id.as_deref(),
+            input.visit_id.as_deref(),
+        )?,
+    };
     let id = new_id("doc");
     let (description, author) = (input.description.unwrap_or_default(), input.author.unwrap_or_default());
     if let Some(url) = input.url {
@@ -369,6 +422,9 @@ fn document_add(ctx: &Ctx, input: DocumentAddInput) -> Result<Document> {
         if guess == "application/octet-stream" && is_text { "text/plain" } else { guess }.to_string()
     });
     store_file(ctx, &id, &t, &name, &description, &media_type, &bytes, &author)?;
+    if let Some((owner, attempt, _)) = &bound {
+        ctx.tx.execute("UPDATE documents SET job_id = ?2, attempt_id = ?3 WHERE id = ?1", params![id, owner, attempt])?;
+    }
     db::load_document(ctx.tx, &id)
 }
 

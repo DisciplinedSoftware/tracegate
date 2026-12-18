@@ -125,6 +125,10 @@ pub struct AvailableAction {
     pub child: Option<ChildItem>,
     /// For one run of a multi-instance or loop action: `{ of, index, total, element }`.
     pub instance: Option<Value>,
+    /// For an external action: its request (status, who holds it, the run id outside, a
+    /// cancellation or a recovery), without its token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,12 +215,51 @@ pub fn children_of(ctx: &Ctx, item_id: &str) -> Result<Vec<ChildItem>> {
     Ok(rows)
 }
 
+/// The external requests of an item, by the state they were made for.
+fn requests_of(ctx: &Ctx, item_id: &str) -> Result<std::collections::HashMap<String, Value>> {
+    let mut stmt = ctx.tx.prepare(
+        "SELECT visit_id, id, operation_id, type, pool, status, owner, claimed_at, external_run_id, acknowledged_at, outcome,
+                cancel_reason, cancel_requested_at, cancelled_at, recovery, recovery_reason, diagnostic, created_at
+         FROM external_requests WHERE item_id = ?1",
+    )?;
+    let names = [
+        "id",
+        "operation_id",
+        "type",
+        "pool",
+        "status",
+        "owner",
+        "claimed_at",
+        "external_run_id",
+        "acknowledged_at",
+        "outcome",
+        "cancel_reason",
+        "cancel_requested_at",
+        "cancelled_at",
+        "recovery",
+        "recovery_reason",
+        "diagnostic",
+        "created_at",
+    ];
+    let rows = stmt
+        .query_map([item_id], |r| {
+            let mut m = serde_json::Map::new();
+            for (i, name) in names.iter().enumerate() {
+                m.insert(name.to_string(), r.get::<_, Option<String>>(i + 1)?.map(Value::String).unwrap_or(Value::Null));
+            }
+            Ok((r.get::<_, String>(0)?, Value::Object(m)))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().collect())
+}
+
 pub fn tracking(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Tracking> {
     let visits = item_visits(ctx.tx, &item.id)?;
     let jobs = db::jobs_where(ctx.tx, "item_id = ?1", &item.id)?;
+    let requests = requests_of(ctx, &item.id)?;
     let listening = db::subscriptions_where(ctx.tx, "item_id = ?1 AND status = 'open'", &[&item.id])?;
     let children = children_of(ctx, &item.id)?;
-    let mut tracking = derive(item, graph, &visits, &jobs, &listening, &children);
+    let mut tracking = derive(item, graph, &visits, &jobs, &listening, &children, &requests);
     // A queued command nobody can take is something a person has to know about.
     let mut served: Option<Vec<Vec<String>>> = None;
     for action in tracking.actions.iter_mut() {
@@ -260,6 +303,7 @@ pub fn derive(
     jobs: &[Job],
     listening: &[Subscription],
     children: &[ChildItem],
+    requests: &std::collections::HashMap<String, Value>,
 ) -> Tracking {
     let at = now();
     let mut nodes: BTreeMap<String, NodeTrack> = BTreeMap::new();
@@ -384,6 +428,19 @@ pub fn derive(
         if work_done && closing && !node.is_some_and(|n| graph.decides(n)) {
             performer = "person"; // everything inside is done; someone picks the way out
         }
+        let request = requests.get(&v.id).cloned();
+        if let Some(r) = &request {
+            match r["status"].as_str().unwrap_or_default() {
+                // Cancelled or withdrawn while the state stays open: a person closes it.
+                "cancel_requested" | "cancelled" | "withdrawn" if closing => performer = "person",
+                _ => {}
+            }
+            if r["recovery"] == "blocked" {
+                problem = Some(r["recovery_reason"].as_str().unwrap_or_default().to_string());
+            } else if let Some(d) = r["diagnostic"].as_str().filter(|d| !d.is_empty()) {
+                problem = Some(d.to_string());
+            }
+        }
         let stuck = v.meta_str("problem");
         if !stuck.is_empty() {
             problem = Some(stuck.to_string());
@@ -492,6 +549,7 @@ pub fn derive(
             boundaries,
             child: children.iter().find(|c| c.visit_id.as_deref() == Some(v.id.as_str())).cloned(),
             instance: v.meta.get("instance").cloned(),
+            request,
         });
     }
     let mut latest: BTreeMap<String, Job> = BTreeMap::new();

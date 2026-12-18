@@ -17,6 +17,33 @@ export interface RunSpec {
   retries?: number;
   allow_failure?: boolean;
   max_runs?: number;
+  /** What the command must report: its outcomes, what its exit codes mean, the evidence each needs. */
+  result?: ResultContract;
+  /** It has an effect outside Tracegate: never run again by itself once it may have started. Needs `result`. */
+  protected?: boolean;
+}
+
+/** An outcome a command or external action may end with. */
+export interface OutcomeSpec {
+  /** Commands: the exit codes that mean this outcome. External actions: none. */
+  exit_codes?: number[];
+  /** The roles of evidence a result with this outcome must cite. */
+  evidence?: string[];
+}
+
+/** `run.result` and `data.external.result`. The outcome names are the process's own. */
+export interface ResultContract {
+  version: 1;
+  outcomes: Record<string, OutcomeSpec>;
+}
+
+/** `data.external`: work done outside Tracegate, through a request a responder takes and answers. */
+export interface ExternalSpec {
+  type: string;
+  pool?: string;
+  /** Names with expressions over what the state sees, worked out once when the request is made. */
+  input?: Record<string, string>;
+  result: ResultContract;
 }
 
 export interface GNode {
@@ -197,7 +224,7 @@ export interface Meta {
  * Who does the work of a state: a person, a worker (command), a timer, an event (a message, a signal or
  * a condition it waits for), another process (call activity), its inner steps (sub-process), or the engine.
  */
-export type Performer = "person" | "worker" | "timer" | "engine" | "event" | "process" | "steps";
+export type Performer = "person" | "worker" | "timer" | "engine" | "event" | "process" | "steps" | "external";
 
 export interface Resolved {
   role: string;
@@ -235,6 +262,8 @@ export interface ProcessSummary {
   item_count: number;
   items_in_progress: number;
   items_completed: number;
+  /** New items run on a snapshot of the definitions they were started with. */
+  pin_items: boolean;
 }
 
 /** Where a text is written: the point, and which point of the text's box sits there (`top`: the middle of its upper edge). */
@@ -272,6 +301,8 @@ export interface Process {
   created_at: string;
   updated_at: string;
   graph: Graph;
+  /** New items run on a snapshot of the definitions they were started with. */
+  pin_items: boolean;
   resolved: Record<string, Resolved>;
   warnings: string[];
   rework_edges: string[];
@@ -367,6 +398,8 @@ export interface Job {
     /** With `conditions`: the one condition is the state's own (`loop`, `completion`, `event:<part>`). */
     asks?: string;
     after_work?: boolean;
+    result?: ResultContract;
+    protected?: boolean;
   };
   status: JobStatus;
   run: number;
@@ -382,6 +415,122 @@ export interface Job {
   error: string;
   output: Record<string, unknown>;
   log_document_id: string | null;
+  /** The same for every attempt and retry of the job: send it with an effect outside, to deduplicate. */
+  operation_id: string;
+  attempt_id: string | null;
+  /** Protected jobs: SHA-256 of what they run with (the command and its frozen inputs). */
+  fingerprint: string | null;
+  /** What a worker must support to be given it. */
+  requires: string[];
+  /** Protected jobs: "", unresolved, blocked, confirmed or retry_authorized. */
+  recovery: string;
+  recovery_reason: string;
+  /** The outcome its result reported, under a result contract. */
+  outcome: string | null;
+}
+
+/** One attempt of a job, with what was reported as it was received. */
+export interface JobAttempt {
+  attempt_id: string;
+  attempt: number;
+  worker: string;
+  started_at: string;
+  finished_at: string | null;
+  /** running, completed, failed, lost, withdrawn or uncertain. */
+  status: string;
+  exit_code: number | null;
+  outcome: string | null;
+  report: Record<string, unknown> | null;
+  diagnostic: string;
+}
+
+/** A decision a person took about work whose outcome was in doubt. */
+export interface Recovery {
+  action: RecoveryAction;
+  actor: string;
+  reason: string;
+  evidence: Evidence[];
+  result: Record<string, unknown> | null;
+  at: string;
+}
+
+export type RecoveryAction = "confirm" | "retry" | "block";
+
+/** A piece of evidence: a document of the item, or something kept elsewhere with its SHA-256. */
+export interface Evidence {
+  role: string;
+  document_id?: string;
+  locator?: string;
+  sha256?: string;
+  description?: string;
+  name?: string;
+}
+
+export interface JobDetail extends Job {
+  attempts: JobAttempt[];
+  recoveries: Recovery[];
+  /** What a person may do now. */
+  recovery_actions: RecoveryAction[];
+}
+
+export type RequestStatus = "pending" | "claimed" | "running" | "completed" | "withdrawn" | "cancel_requested" | "cancelled";
+
+/** The request of an external action. */
+export interface ExternalRequest {
+  id: string;
+  operation_id: string;
+  item_id: string;
+  visit_id?: string;
+  node_id?: string;
+  node_name?: string;
+  type: string;
+  pool: string;
+  input?: Record<string, unknown>;
+  contract?: ResultContract;
+  definition_digest?: string | null;
+  status: RequestStatus;
+  owner: string | null;
+  claimed_at: string | null;
+  external_run_id: string | null;
+  acknowledged_at: string | null;
+  outcome: string | null;
+  result?: Record<string, unknown> | null;
+  diagnostic: string | null;
+  late_result?: Record<string, unknown> | null;
+  cancel_reason: string | null;
+  cancel_requested_at: string | null;
+  cancelled_at: string | null;
+  recovery: string | null;
+  recovery_reason: string | null;
+  created_at: string;
+}
+
+export interface ExternalRequestDetail extends ExternalRequest {
+  recoveries: Recovery[];
+  recovery_actions: RecoveryAction[];
+}
+
+/** What a pinned item runs on. */
+export interface Snapshot {
+  digest: string;
+  created_at: string;
+  root: string;
+  version: number;
+  processes: { process_id: string; name: string; version: number; current_version: number | null; digest: string; changed_since: boolean }[];
+  decisions: { decision_id: string; name: string; version: number; current_version: number | null; digest: string; changed_since: boolean }[];
+  /** The diagram the item runs on. */
+  graph: Graph;
+}
+
+export interface ReconcileBody {
+  operation_id: string;
+  action: RecoveryAction;
+  actor: string;
+  reason: string;
+  evidence: Evidence[];
+  result?: Record<string, unknown>;
+  prior_finished?: boolean;
+  external_run_id?: string;
 }
 
 export interface WorkerInfo {
@@ -431,6 +580,8 @@ export interface AvailableAction {
   child: ChildItem | null;
   /** Set for one run of a multi-instance or loop action. */
   instance: Instance | null;
+  /** For an external action: its request. */
+  request?: ExternalRequest;
 }
 
 /** An inner step of an open ad-hoc sub-process. */
@@ -555,6 +706,8 @@ export interface Item {
   parent_visit_id: string | null;
   /** How a completed item ended when not by reaching its end: "", "cancelled" or "error:<code>". */
   outcome: string;
+  /** Set when the item runs on a snapshot of its definitions. */
+  snapshot_id?: string | null;
 }
 
 export interface ItemView extends Item {
@@ -563,6 +716,9 @@ export interface ItemView extends Item {
   parent: { item_id: string; name: string; node_name: string | null } | null;
   tracking: Tracking;
   attachments: Record<string, AttachmentCount>;
+  /** For a pinned item: what it runs on. */
+  snapshot?: Snapshot;
+  external_requests?: ExternalRequest[];
 }
 
 export interface ItemRow extends Item {
@@ -600,6 +756,8 @@ export interface Doc {
   url: string | null;
   media_type: string | null;
   size: number | null;
+  /** Files: SHA-256 of the content. */
+  sha256?: string | null;
   author: string;
   created_at: string;
 }
@@ -623,6 +781,10 @@ export interface StateRef {
   seconds_in_state: number | null;
   performer: Performer | null;
   job_status: JobStatus | null;
+  /** A protected command in doubt: unresolved or blocked. */
+  recovery?: string | null;
+  /** The request of an external action. */
+  request?: { status: RequestStatus; type: string; external_run_id: string | null; owner: string | null; recovery: string | null } | null;
   /** The message or signal names the state listens for. */
   listens_for?: string[];
   /** The item a call activity sent out. */
@@ -652,6 +814,7 @@ export interface OverviewRow {
   notes: number;
   documents: number;
   outcome?: string;
+  pinned?: boolean;
   parent_item_id?: string | null;
   parent_name?: string | null;
   /** Names of the sub-processes and multi-instance actions the item is inside. */
@@ -660,7 +823,17 @@ export interface OverviewRow {
 
 export interface Overview {
   generated_at: string;
-  summary: { items: number; by_status: Record<ItemStatus, number>; processes: number; rework_loops: number; needs_attention: number };
+  summary: {
+    items: number;
+    by_status: Record<ItemStatus, number>;
+    processes: number;
+    rework_loops: number;
+    needs_attention: number;
+    /** Protected work in doubt that a person has to reconcile. */
+    in_doubt?: number;
+    /** External requests the outside has not answered yet. */
+    external_waiting?: number;
+  };
   items: OverviewRow[];
 }
 
@@ -770,7 +943,7 @@ export const api = {
   }) => call<Process>("POST", "/processes", body),
   processUpdate: (
     id: string,
-    body: { name?: string; description?: string; graph?: Graph; expected_version?: number },
+    body: { name?: string; description?: string; graph?: Graph; expected_version?: number; pin_items?: boolean },
   ) => call<Process>("PATCH", `/processes/${id}`, body),
   processDelete: (id: string, force: boolean) => call<unknown>("DELETE", `/processes/${id}`, undefined, { force }),
   processExport: (id: string, format: Format) =>
@@ -800,6 +973,8 @@ export const api = {
     external_ref?: string;
     variables?: Variables;
     start?: boolean;
+    /** Run on a snapshot of the definitions. Default: the process's pin_items. */
+    pin?: boolean;
   }) => call<ItemView>("POST", "/items", body),
   /** `variables` are merged into the item's; a null value removes one. Waiting gates are decided again. */
   itemUpdate: (id: string, body: { name?: string; description?: string; external_ref?: string; variables?: Variables; actor?: string }) =>
@@ -838,6 +1013,13 @@ export const api = {
   itemHistory: (id: string) =>
     call<{ visits: Visit[]; events: HistoryEvent[]; jobs: Job[]; subscriptions?: Subscription[]; children?: ChildItem[] }>("GET", `/items/${id}/history`),
 
+  job: (id: string) => call<JobDetail>("GET", `/jobs/${id}`),
+  jobReconcile: (id: string, body: ReconcileBody) => call<JobDetail>("POST", `/jobs/${id}/reconcile`, body),
+  externalRequest: (id: string) => call<ExternalRequestDetail>("GET", `/external-requests/${id}`),
+  externalCancel: (id: string, actor: string, reason: string) =>
+    call<ExternalRequestDetail>("POST", `/external-requests/${id}/cancel`, { actor, reason }),
+  externalReconcile: (id: string, body: ReconcileBody) =>
+    call<ExternalRequestDetail>("POST", `/external-requests/${id}/reconcile`, body),
   jobRetry: (id: string, actor?: string) => call<{ job: Job }>("POST", `/jobs/${id}/retry`, { actor }),
   jobCancel: (id: string, actor?: string) => call<{ job: Job }>("POST", `/jobs/${id}/cancel`, { actor }),
   jobLogUrl: (job: Job) => (job.log_document_id ? `/api/documents/${job.log_document_id}/content` : null),

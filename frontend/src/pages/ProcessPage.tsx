@@ -10,7 +10,7 @@ import { Attachments } from "../components/Attachments";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { edgeLanguage, roles, timerDuration } from "../diagram/performer";
 import { isExpanded, removeNode } from "../diagram/structure";
-import { CallFields, ComplexGateFields, DataObjectFields, DecisionFields, EventFields, EventGateFields, Field, MappingFields, ReceiveFields, RepeatFields, ScriptFields, SendFields, SplitField, SubProcessFields } from "./BpmnFields";
+import { CallFields, ComplexGateFields, ContractFields, DataObjectFields, DecisionFields, EventFields, EventGateFields, ExternalFields, Field, MappingFields, ReceiveFields, RepeatFields, ScriptFields, SendFields, SplitField, SubProcessFields } from "./BpmnFields";
 import { ErrorBox, Icon, ItemPill, Modal, ago, duration, errorText, parseValue } from "../util";
 
 type SaveState = "saved" | "dirty" | "saving" | "conflict" | "error";
@@ -19,6 +19,7 @@ interface Pending {
   graph?: Graph;
   name?: string;
   description?: string;
+  pin_items?: boolean;
 }
 
 export function ProcessPage() {
@@ -74,6 +75,7 @@ function Editor(props: {
   const [graph, setGraph] = useState<Graph>(process.graph);
   const [name, setName] = useState(process.name);
   const [description, setDescription] = useState(process.description);
+  const [pinItems, setPinItems] = useState(process.pin_items);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [saveError, setSaveError] = useState("");
@@ -300,6 +302,11 @@ function Editor(props: {
                 setDescription(d);
                 queue({ description: d });
               }}
+              pinItems={pinItems}
+              onPinItems={(pin) => {
+                setPinItems(pin);
+                queue({ pin_items: pin });
+              }}
               onGraph={changeGraph}
               onSelect={setSelection}
             />
@@ -351,8 +358,15 @@ function parseEnv(text: string): Record<string, string> | undefined {
 }
 
 /** Who performs an action: a person, or a worker that runs a command. */
-function RunFields({ node, onRun }: { node: GNode; onRun: (run: RunSpec | undefined) => void }) {
+function RunFields({ node, onNode }: { node: GNode; onNode: (change: Partial<GNode>) => void }) {
   const run = node.run;
+  const external = node.data?.external !== undefined;
+  const withoutExternal = () => {
+    const data = { ...(node.data ?? {}) };
+    delete data.external;
+    return data;
+  };
+  const onRun = (next: RunSpec | undefined) => onNode({ run: next });
   // Kept as typed, so that a half-written line does not disappear while typing.
   const [env, setEnv] = useState(() => envText(run?.env));
   const set = (change: Partial<RunSpec>) => {
@@ -361,6 +375,8 @@ function RunFields({ node, onRun }: { node: GNode; onRun: (run: RunSpec | undefi
     if (!next.retries) delete next.retries;
     if (!next.allow_failure) delete next.allow_failure;
     if (!next.env) delete next.env;
+    if (!next.result) delete next.result;
+    if (!next.protected || !next.result) delete next.protected;
     onRun(next);
   };
   return (
@@ -368,17 +384,31 @@ function RunFields({ node, onRun }: { node: GNode; onRun: (run: RunSpec | undefi
       <Field
         label="Performed by"
         hint={
-          run
-            ? "The engine queues the command when the state starts; a worker runs it and the state closes with the result."
-            : "A manual action: the state stays open until a person closes it (GUI, API or MCP)."
+          external
+            ? "A request to the outside is made when the state starts; the state closes when its result comes back."
+            : run
+              ? "The engine queues the command when the state starts; a worker runs it and the state closes with the result."
+              : "A manual action: the state stays open until a person closes it (GUI, API or MCP)."
         }
       >
-        <select value={run ? "worker" : "person"} onChange={(e) => onRun(e.target.value === "worker" ? { command: "" } : undefined)}>
+        <select
+          value={external ? "external" : run ? "worker" : "person"}
+          onChange={(e) => {
+            const choice = e.target.value;
+            if (choice === "external") {
+              onNode({ run: undefined, data: { ...(node.data ?? {}), external: { type: "", result: { version: 1, outcomes: {} } } } });
+            } else {
+              onNode({ run: choice === "worker" ? { command: "" } : undefined, data: withoutExternal() });
+            }
+          }}
+        >
           <option value="person">A person (manual action)</option>
           <option value="worker">A worker (runs a command)</option>
+          <option value="external">Outside Tracegate (a request a responder answers)</option>
         </select>
       </Field>
-      {run && (
+      {external && <ExternalFields node={node} onNode={onNode} />}
+      {run && !external && (
         <div className="run-fields">
           <Field label="Command" hint={(run.command ?? "").trim() ? undefined : "Without a command the action stays manual."}>
             <textarea
@@ -432,6 +462,15 @@ function RunFields({ node, onRun }: { node: GNode; onRun: (run: RunSpec | undefi
               }}
             />
           </Field>
+          <ContractFields key={`contract-${node.id}`} contract={run.result} commands onContract={(result) => set({ result })} />
+          <label className="check-field" title={run.result ? undefined : "Declare a result contract first: a protected command must say what it reports."}>
+            <input type="checkbox" disabled={!run.result} checked={!!run.protected && !!run.result} onChange={(e) => set({ protected: e.target.checked })} />
+            <span>
+              Protected: it has an effect outside Tracegate. Once it may have started it is never run again by itself; a person
+              reconciles it with evidence. Its inputs are frozen when it is queued, and <code>$TG_OPERATION_ID</code> stays the same
+              across attempts, for the outside system to deduplicate.
+            </span>
+          </label>
         </div>
       )}
     </>
@@ -445,6 +484,8 @@ function Properties(props: {
   selection: Selection | null;
   description: string;
   onDescription: (d: string) => void;
+  pinItems: boolean;
+  onPinItems: (pin: boolean) => void;
   onGraph: (g: Graph) => void;
   onSelect: (s: Selection | null) => void;
 }) {
@@ -555,7 +596,7 @@ function Properties(props: {
           </Field>
         ))}
         {kind?.category === "action" && !ownWork && (
-          <RunFields key={`run-${node.id}`} node={node} onRun={(run) => patchNode(node.id, { run })} />
+          <RunFields key={`run-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />
         )}
         {kind?.category === "action" && data.triggered_by_event !== true && <RepeatFields node={node} onNode={(change) => patchNode(node.id, change)} />}
         {kind?.category === "action" && data.triggered_by_event !== true && <MappingFields key={`mapping-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />}
@@ -761,6 +802,15 @@ function Properties(props: {
       <Field label="Description">
         <textarea value={props.description} rows={4} onChange={(e) => props.onDescription(e.target.value)} />
       </Field>
+      {process.kind === "process" && (
+        <label
+          className="check-field"
+          title="A pinned item keeps the diagram, the called processes and the decisions it started with, whatever is edited afterwards. Its snapshot is checked by SHA-256 before each use."
+        >
+          <input type="checkbox" checked={props.pinItems} onChange={(e) => props.onPinItems(e.target.checked)} />
+          <span>Pin new items to the definitions they start with (items already started keep how they run)</span>
+        </label>
+      )}
       {process.warnings.length > 0 && (
         <div className="warnings">
           <h4>

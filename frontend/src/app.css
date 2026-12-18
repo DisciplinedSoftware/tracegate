@@ -596,3 +596,26 @@ ol.visits li { display: flex; gap: 8px; }
 .paste-dmn { margin-bottom: 12px; }
 .imported-note { margin: 8px 0; }
 .decision-table.read-only th:last-child, .decision-table.read-only td:last-child { width: auto; }
+
+/* ---------------------------------------------------------------- reliable execution */
+.pinned-mark { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px; font-size: 11px; line-height: 16px; background: var(--accent-soft, var(--border)); color: var(--accent); vertical-align: middle; }
+.banner.pinned { background: var(--accent-soft, var(--border)); color: var(--accent); align-items: flex-start; }
+.banner.pinned > div { flex: 1; color: var(--text); }
+.contract-fields { margin-top: 10px; }
+.contract-table { width: 100%; border-collapse: collapse; margin: 4px 0 6px; }
+.contract-table th { text-align: left; font-weight: 500; font-size: 12px; color: var(--muted); padding: 2px 4px; }
+.contract-table td { padding: 2px 4px; }
+.contract-table input { width: 100%; box-sizing: border-box; }
+.recovery { margin: 6px 0; padding: 6px 8px; border-left: 3px solid var(--border); }
+.recovery.in-doubt { border-left-color: var(--danger); background: var(--danger-soft); }
+.recovery pre { max-height: 160px; overflow: auto; margin: 4px 0; }
+.recoveries { margin: 4px 0; padding-left: 18px; }
+.attempts { width: 100%; border-collapse: collapse; margin: 4px 0; }
+.attempts th, .attempts td { text-align: left; padding: 1px 4px; }
+.attempts td.danger { color: var(--danger); }
+.reconcile { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.reconcile-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.evidence-row { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 4px; }
+.evidence-row > * { flex: 1 1 120px; min-width: 0; }
+.in-doubt-list { margin-top: 10px; }
+.in-doubt-list h4 { color: var(--danger); margin: 4px 0; }

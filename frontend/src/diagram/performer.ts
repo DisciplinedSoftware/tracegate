@@ -163,6 +163,7 @@ export function roles(graph: Graph, meta: Meta, resolved: Record<string, Resolve
     let performer: Performer | undefined;
     if (n.kind === "bpmn:subProcess" && hasChildren.has(n.id)) performer = "steps";
     else if (n.kind === "bpmn:callActivity" && text(n.data?.called_process)) performer = "process";
+    else if (cat === "action" && isObject(n.data?.external)) performer = "external";
     else if (commanded) performer = "worker";
     else if (n.kind === "bpmn:boundaryEvent" || (cat === "event" && throws(n))) performer = "engine";
     else if (cat === "gate" && decides && mine.length > 1 && mine.some(scripted)) performer = "worker"; // a worker evaluates its conditions
@@ -176,7 +177,7 @@ export function roles(graph: Graph, meta: Meta, resolved: Record<string, Resolve
     else if (cat === "action" && n.data?.task_type === "send" && text(n.data?.message)) performer = "engine";
     else if (decides && mine.length > 1 && cat === "gate") performer = "engine"; // out of an action, conditions only pick the way once its work is done
     else if (!saved) performer = undefined;
-    else if (["worker", "timer", "event", "process", "steps"].includes(saved.performer)) performer = "person"; // removed here, not saved yet
+    else if (["worker", "timer", "event", "process", "steps", "external"].includes(saved.performer)) performer = "person"; // removed here, not saved yet
     else if (saved.decides && cat === "gate") performer = mine.length > 1 ? "person" : "engine";
     else performer = saved.performer;
     out.performer[n.id] = performer;

@@ -1,0 +1,122 @@
+# A release candidate for each push to main, called by CI once its tests pass:
+# portable x64 archives for Windows (zip), Linux and Intel macOS (tar.gz), each started on its own
+# platform before it is kept, with their SHA-256, published as a GitHub pre-release tagged
+# v<major>.<minor>.<build>: major and minor from backend/Cargo.toml, build the CI run number.
+# Nothing is signed (macOS and Windows warn about an unsigned program).
+name: Release candidate
+on:
+  workflow_call:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\.[0-9]*"$/\1.\2/p' backend/Cargo.toml | head -1)
+          [ -n "$base" ] || { echo "no version in backend/Cargo.toml" >&2; exit 1; }
+          echo "version=$base.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "Version $base.${{ github.run_number }}"
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - working-directory: frontend
+        run: npm ci --no-fund --no-audit && npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ui
+          path: frontend/dist
+          if-no-files-found: error
+  build:
+    needs: [version, ui]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux-x64, exe: "" }
+          - { os: windows-latest, platform: windows-x64, exe: ".exe" }
+          - { os: macos-15-intel, platform: macos-x64, exe: "" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - uses: actions/download-artifact@v8
+        with:
+          name: ui
+          path: frontend/dist
+      - name: Version
+        run: packaging/stamp-version.sh "$VERSION"
+      - name: Build
+        working-directory: backend
+        run: cargo build --locked --release
+      - name: Package
+        run: packaging/package.sh ${{ matrix.platform }} backend/target/release/tracegate${{ matrix.exe }} candidates
+      - name: Smoke test
+        run: packaging/smoke.sh "$PWD/$(ls candidates/*.zip candidates/*.tar.gz 2>/dev/null | head -1)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tracegate-${{ matrix.platform }}
+          path: candidates/
+          if-no-files-found: error
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tracegate-*
+          path: candidates
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: candidates
+        run: |
+          sha256sum --check *.sha256
+          cat *.sha256 > SHA256SUMS
+          cat SHA256SUMS
+      - name: Tag and publish
+        working-directory: candidates
+        run: |
+          cat > notes.md <<NOTES
+          Release candidate $VERSION, built from ${GITHUB_SHA} by CI run ${GITHUB_RUN_NUMBER}.
+
+          Portable x64 archives: unpack one and run \`tracegate serve --static-dir ui --seed\` in its directory
+          (see START.txt). Check a download against \`SHA256SUMS\`.
+
+          **Not signed.** Windows SmartScreen and macOS Gatekeeper warn about the program; on macOS run
+          \`xattr -d com.apple.quarantine tracegate\` after unpacking. Back up the data directory before upgrading.
+          NOTES
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Tracegate $VERSION (candidate)" --prerelease --notes-file notes.md --generate-notes \
+            tracegate-*.zip tracegate-*.tar.gz *.sha256 SHA256SUMS

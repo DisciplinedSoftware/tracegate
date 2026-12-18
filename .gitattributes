@@ -1,0 +1,2 @@
+# Keep LF everywhere, Windows checkouts included: tests pin the bytes of examples and fixtures.
+* text=auto eol=lf

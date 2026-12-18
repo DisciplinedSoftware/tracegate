@@ -21,6 +21,7 @@ use crate::error::{AppError, Result};
 pub mod attach;
 pub mod decision;
 pub mod event;
+pub mod external;
 pub mod item;
 pub mod job;
 pub mod process;
@@ -131,6 +132,7 @@ pub fn registry() -> &'static [Op] {
         ops.extend(item::ops());
         ops.extend(job::ops());
         ops.extend(event::ops());
+        ops.extend(external::ops());
         ops.extend(decision::ops());
         ops.extend(attach::ops());
         ops.extend(report::ops());

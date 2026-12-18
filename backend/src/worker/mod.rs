@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ use serde_json::{Map, Value, json};
 
 use crate::db::App;
 use crate::ops::{self, attach::MAX_DOCUMENT_BYTES, job::MAX_LOG_BYTES};
+
+pub mod tree;
 
 /// How the worker reaches the engine.
 pub enum Client {
@@ -165,14 +167,26 @@ pub fn host_name() -> String {
 pub fn run(client: &Client, options: &WorkerOptions, stop: &AtomicBool) {
     let host = host_name();
     let mut unreachable = false;
+    // A server older than result contracts does not know `capabilities` (and has no such jobs).
+    let mut plain = false;
     while !stop.load(Ordering::Relaxed) {
-        let claim = client.call(
-            "job_claim",
-            json!({
-                "worker": options.name, "pools": options.pools, "lease_seconds": options.lease_seconds,
-                "host": host, "version": env!("CARGO_PKG_VERSION"),
-            }),
-        );
+        let mut input = json!({
+            "worker": options.name, "pools": options.pools, "lease_seconds": options.lease_seconds,
+            "host": host, "version": env!("CARGO_PKG_VERSION"),
+        });
+        if !plain {
+            input["capabilities"] = json!(CAPABILITIES);
+        }
+        let claim = client.call("job_claim", input);
+        if let Err(e) = &claim
+            && !plain
+            && e.status == Some(400)
+            && e.message.contains("capabilities")
+        {
+            tracing::info!("the server does not know worker capabilities; asking for plain jobs only");
+            plain = true;
+            continue;
+        }
         match claim {
             Ok(v) if v["job"].is_object() => {
                 unreachable = false;
@@ -216,42 +230,6 @@ pub fn spawn(
         .collect()
 }
 
-#[cfg(unix)]
-fn signal_group(child: &Child, signal: i32) {
-    // The command runs in its own process group, so that everything it started stops with it.
-    unsafe {
-        libc::killpg(child.id() as i32, signal);
-    }
-}
-
-fn stop_command(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        signal_group(child, libc::SIGTERM);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        signal_group(child, libc::SIGKILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn exit_code(status: std::process::ExitStatus) -> i64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal as i64;
-        }
-    }
-    status.code().unwrap_or(-1) as i64
-}
-
 /// The end of a log file, at most `MAX_LOG_BYTES`.
 fn read_log(path: &Path) -> String {
     let Ok(mut file) = File::open(path) else { return String::new() };
@@ -290,8 +268,48 @@ enum Ended {
     TimedOut,
     /// The engine took the job away (cancelled, closed by hand, or given to someone else).
     Withdrawn,
+    /// No heartbeat got through for longer than the lease: the engine has taken the job back by now.
+    LeaseLost,
     /// This worker is shutting down.
     Stopped,
+}
+
+/// What this worker supports beyond plain commands; sent with every claim.
+pub const CAPABILITIES: [&str; 2] = ["result_contract", "protected"];
+
+/// Keeps the lease of a running job from a thread of its own, so that a server that is slow to
+/// answer never holds up stopping the command. Tells the job's thread when the job was taken away,
+/// or when no heartbeat has got through for longer than the lease.
+struct Heartbeat {
+    withdrawn: AtomicBool,
+    last_ok: std::sync::Mutex<Instant>,
+    done: AtomicBool,
+}
+
+impl Heartbeat {
+    fn new() -> Heartbeat {
+        Heartbeat {
+            withdrawn: AtomicBool::new(false),
+            last_ok: std::sync::Mutex::new(Instant::now()),
+            done: AtomicBool::new(false),
+        }
+    }
+    fn beat(&self, client: &Client, job_id: &str, token: &str, lease: f64) {
+        match client.call("job_heartbeat", json!({ "job_id": job_id, "token": token, "lease_seconds": lease })) {
+            Ok(v) => {
+                *self.last_ok.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                if v["continue"] == json!(false) {
+                    self.withdrawn.store(true, Ordering::Relaxed);
+                }
+            }
+            // The item or its process was deleted.
+            Err(e) if e.status == Some(404) => self.withdrawn.store(true, Ordering::Relaxed),
+            Err(_) => {} // not reachable right now: keep working while the lease lasts
+        }
+    }
+    fn silent_for(&self) -> Duration {
+        self.last_ok.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
 }
 
 fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicBool) {
@@ -301,12 +319,19 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
     let command = text(&spec["command"]);
     let node = text(&job["node"]["name"]);
     let item = text(&job["item"]["name"]);
+    // With a result contract the command reports an envelope and its artifacts are uploaded for this attempt.
+    let strict = spec.get("result").is_some_and(Value::is_object);
+    let protected = spec["protected"] == json!(true);
     tracing::info!("worker '{}' runs '{node}' for '{item}' ({job_id}, attempt {})", options.name, job["attempt"]);
-    let fail = |error: String, log: String| {
+    // `launched`: whether the command may have started. Only a protected job cares; an older
+    // server would refuse the field, and never hands out protected jobs.
+    let fail = |error: String, log: String, launched: bool| {
         tracing::warn!("job {job_id} failed: {error}");
-        if let Err(e) =
-            client.call_patiently("job_fail", json!({ "job_id": job_id, "token": token, "error": error, "log": log }), stop)
-        {
+        let mut report = json!({ "job_id": job_id, "token": token, "error": error, "log": log });
+        if strict || protected {
+            report["launched"] = json!(launched);
+        }
+        if let Err(e) = client.call_patiently("job_fail", report, stop) {
             tracing::warn!("job {job_id}: the failure could not be reported: {}", e.message);
         }
     };
@@ -327,14 +352,14 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
         .and_then(|log| Ok((log.try_clone()?, log)));
     let (out, err) = match prepared {
         Ok(pair) => pair,
-        Err(e) => return fail(format!("The worker could not prepare {}: {e}.", home.display()), String::new()),
+        Err(e) => return fail(format!("The worker could not prepare {}: {e}.", home.display()), String::new(), false),
     };
     let home = home.canonicalize().unwrap_or(home);
     let cwd = match spec["dir"].as_str().filter(|d| !d.is_empty()) {
         Some(dir) if Path::new(dir).is_dir() => PathBuf::from(dir),
         Some(dir) => {
             let _ = std::fs::remove_dir_all(&home);
-            return fail(format!("The directory '{dir}' does not exist on worker '{}'.", options.name), String::new());
+            return fail(format!("The directory '{dir}' does not exist on worker '{}'.", options.name), String::new(), false);
         }
         None => home.join("work"),
     };
@@ -359,6 +384,9 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
         ("TG_NODE_ID", text(&job["node"]["id"])),
         ("TG_RUN", job["run"].to_string()),
         ("TG_ATTEMPT", job["attempt"].to_string()),
+        ("TG_OPERATION_ID", text(&job["operation_id"])),
+        ("TG_ATTEMPT_ID", text(&job["attempt_id"])),
+        ("TG_DEFINITION_DIGEST", text(&job["definition_digest"])),
         ("TG_VARIABLES", home.join("variables.json").to_string_lossy().into_owned()),
         ("TG_OUTPUT", home.join("output.json").to_string_lossy().into_owned()),
         ("TG_SCRIPT", home.join(script_file).to_string_lossy().into_owned()),
@@ -366,20 +394,15 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
     ] {
         env.insert(k.into(), v);
     }
+    if strict {
+        env.insert("TG_RESULT_CONTRACT".into(), spec["result"].to_string());
+    }
     if let Some(extra) = spec["env"].as_object() {
         for (k, v) in extra {
             env.insert(k.clone(), text(v));
         }
     }
 
-    let mut process = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
-    process.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(&command);
-    process.current_dir(&cwd).envs(&env).stdin(Stdio::null()).stdout(out).stderr(err);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
     let started = Instant::now();
     let header = format!(
         "$ {command}\n# worker {} on {}, in {}, run {} attempt {}, started {}\n",
@@ -390,107 +413,214 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
         job["attempt"],
         crate::db::now()
     );
-    let mut child = match process.spawn() {
-        Ok(c) => c,
+    let mut tree = match tree::Tree::spawn(&command, |process| {
+        process.current_dir(&cwd).envs(&env).stdin(Stdio::null()).stdout(out).stderr(err);
+    }) {
+        Ok(t) => t,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&home);
-            return fail(format!("The command could not be started: {e}."), header);
+            return fail(format!("The command could not be started: {e}."), header, false);
         }
     };
 
     let timeout = Duration::from_secs_f64(spec["timeout_seconds"].as_f64().filter(|s| *s > 0.0).unwrap_or(3600.0));
     let lease = job["lease_seconds"].as_f64().unwrap_or(options.lease_seconds).max(1.0);
     let beat = Duration::from_secs_f64((lease / 3.0).clamp(0.2, 5.0));
-    let mut next_beat = Instant::now() + beat;
-    let held = |client: &Client| -> Option<bool> {
-        match client.call("job_heartbeat", json!({ "job_id": job_id, "token": token, "lease_seconds": lease })) {
-            Ok(v) => Some(v["continue"] != json!(false)),
-            Err(e) if e.status == Some(404) => Some(false), // the item or its process was deleted
-            Err(_) => None,                                 // not reachable right now: keep working
-        }
-    };
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ended::Exited(exit_code(status)),
-            Ok(None) => {}
-            Err(_) => break Ended::Exited(-1),
-        }
-        if stop.load(Ordering::Relaxed) {
-            stop_command(&mut child);
-            break Ended::Stopped;
-        }
-        if started.elapsed() > timeout {
-            stop_command(&mut child);
-            break Ended::TimedOut;
-        }
-        if Instant::now() >= next_beat {
-            next_beat = Instant::now() + beat;
-            if held(client) == Some(false) {
-                stop_command(&mut child);
+    let heartbeat = Heartbeat::new();
+    std::thread::scope(|scope| {
+        // Heartbeats go on while the command runs and while its artifacts are uploaded.
+        scope.spawn(|| {
+            let mut next = Instant::now() + beat;
+            while !heartbeat.done.load(Ordering::Relaxed) {
+                if Instant::now() >= next {
+                    heartbeat.beat(client, &job_id, &token, lease);
+                    next = Instant::now() + beat;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let ended = loop {
+            match tree.ended() {
+                Ok(Some(_)) => break Ended::Exited(tree.finish().map(tree::exit_code).unwrap_or(-1)),
+                Ok(None) => {}
+                Err(_) => break Ended::Exited(tree.finish().map(tree::exit_code).unwrap_or(-1)),
+            }
+            if stop.load(Ordering::Relaxed) {
+                tree.stop();
+                break Ended::Stopped;
+            }
+            if started.elapsed() > timeout {
+                tree.stop();
+                break Ended::TimedOut;
+            }
+            if heartbeat.withdrawn.load(Ordering::Relaxed) {
+                tree.stop();
                 break Ended::Withdrawn;
             }
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    };
+            if heartbeat.silent_for() > Duration::from_secs_f64(lease) {
+                tree.stop();
+                break Ended::LeaseLost;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        finish(client, options, job, stop, &home, &header, ended, started, timeout, strict, &heartbeat, &fail);
+        heartbeat.done.store(true, Ordering::Relaxed);
+    });
+    drop(tree);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// After the command: reports how it ended, with its log, its output and its artifacts.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    client: &Client,
+    options: &WorkerOptions,
+    job: &Value,
+    stop: &AtomicBool,
+    home: &Path,
+    header: &str,
+    ended: Ended,
+    started: Instant,
+    timeout: Duration,
+    strict: bool,
+    heartbeat: &Heartbeat,
+    fail: &dyn Fn(String, String, bool),
+) {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let (job_id, token) = (text(&job["id"]), text(&job["token"]));
+    let node = text(&job["node"]["name"]);
+    let protected = job["spec"]["protected"] == json!(true);
     let seconds = started.elapsed().as_secs_f64();
-    let mut log = header + &read_log(&home.join("output.log"));
+    let mut log = header.to_string() + &read_log(&home.join("output.log"));
     if !log.ends_with('\n') {
         log.push('\n');
     }
-
     match ended {
+        Ended::Stopped if protected => {
+            // A protected command stopped halfway may have had its effect: say so rather than let
+            // the lease run out, so that a person looks at it at once.
+            log.push_str(&format!("# stopped after {seconds:.1}s: the worker is shutting down\n"));
+            fail("The command was stopped because its worker is shutting down.".into(), log, true);
+        }
         Ended::Stopped => {
             tracing::info!("job {job_id}: stopped because the worker is shutting down; the engine will hand it out again")
         }
         Ended::Withdrawn => tracing::info!("job {job_id}: the engine withdrew the job; its command was stopped"),
+        Ended::LeaseLost => tracing::warn!(
+            "job {job_id}: no heartbeat reached the server for longer than the lease; the command was stopped, as the engine has taken the job back"
+        ),
         Ended::TimedOut => {
             log.push_str(&format!("# stopped after {seconds:.1}s: the time limit is {}s\n", timeout.as_secs_f64()));
-            fail(format!("The command was stopped after its time limit of {}s.", timeout.as_secs_f64()), log);
+            fail(format!("The command was stopped after its time limit of {}s.", timeout.as_secs_f64()), log, true);
         }
         Ended::Exited(code) => {
             log.push_str(&format!("# exit code {code} after {seconds:.1}s\n"));
             let mut output = Map::new();
+            let mut envelope: Option<Value> = None;
+            let mut result_problem: Option<String> = None;
             match std::fs::read_to_string(home.join("output.json")) {
-                Ok(text) if text.trim().is_empty() => {}
-                Ok(text) => match serde_json::from_str::<Value>(&text) {
-                    Ok(Value::Object(map)) => output = map,
-                    Ok(_) => log.push_str("# $TG_OUTPUT was ignored: it must hold a JSON object\n"),
-                    Err(e) => log.push_str(&format!("# $TG_OUTPUT was ignored: it is not valid JSON ({e})\n")),
-                },
-                Err(_) => {}
-            }
-            // Only attach artifacts for a job that is still ours.
-            if held(client) == Some(false) {
-                tracing::info!("job {job_id}: the engine withdrew the job; its result is discarded");
-            } else {
-                let mut files = Vec::new();
-                files_under(&home.join("artifacts"), &home.join("artifacts"), &mut files);
-                for (name, path) in files {
-                    let attached = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
-                        if bytes.len() > MAX_DOCUMENT_BYTES {
-                            return Err(format!("it is larger than {} MB", MAX_DOCUMENT_BYTES / 1024 / 1024));
-                        }
-                        let input = json!({
-                            "item_id": job["item"]["id"], "node_id": job["node"]["id"], "visit_id": job["visit_id"],
-                            "name": name, "content_base64": B64.encode(&bytes), "author": options.name,
-                            "description": format!("Produced by the command of '{node}', run {}.", job["run"]),
-                        });
-                        client.call_patiently("document_add", input, stop).map(|_| ()).map_err(|e| e.message)
-                    });
-                    match attached {
-                        Ok(()) => log.push_str(&format!("# attached {name}\n")),
-                        Err(why) => log.push_str(&format!("# {name} was not attached: {why}\n")),
+                Ok(text) if text.trim().is_empty() => {
+                    if strict {
+                        result_problem = Some("$TG_OUTPUT is empty".into());
                     }
                 }
-                let report = json!({ "job_id": job_id, "token": token, "exit_code": code, "output": output, "log": log });
-                match client.call_patiently("job_complete", report, stop) {
-                    Ok(v) => tracing::info!("job {job_id}: exit code {code}, now {}", v["job"]["status"].as_str().unwrap_or("?")),
-                    Err(e) => tracing::warn!("job {job_id}: the result was not accepted: {}", e.message),
+                Ok(text) => match serde_json::from_str::<Value>(&text) {
+                    Ok(Value::Object(map)) if strict => envelope = Some(Value::Object(map)),
+                    Ok(Value::Object(map)) => output = map,
+                    Ok(_) if strict => result_problem = Some("$TG_OUTPUT does not hold a JSON object".into()),
+                    Ok(_) => log.push_str("# $TG_OUTPUT was ignored: it must hold a JSON object\n"),
+                    Err(e) if strict => result_problem = Some(format!("$TG_OUTPUT is not valid JSON ({e})")),
+                    Err(e) => log.push_str(&format!("# $TG_OUTPUT was ignored: it is not valid JSON ({e})\n")),
+                },
+                Err(e) if strict && e.kind() == std::io::ErrorKind::NotFound => {
+                    result_problem = Some("the command wrote no $TG_OUTPUT".into())
                 }
+                Err(e) if strict => result_problem = Some(format!("$TG_OUTPUT cannot be read ({e})")),
+                Err(_) => {}
+            }
+            if let Some(problem) = &result_problem {
+                log.push_str(&format!("# no usable result: {problem}\n"));
+            }
+            // Only attach artifacts for a job that is still ours.
+            if heartbeat.withdrawn.load(Ordering::Relaxed) || still_ours(client, &job_id, &token) == Some(false) {
+                tracing::info!("job {job_id}: the engine withdrew the job; its result is discarded");
+                return;
+            }
+            let mut files = Vec::new();
+            files_under(&home.join("artifacts"), &home.join("artifacts"), &mut files);
+            let mut uploaded: BTreeMap<String, (String, String)> = BTreeMap::new();
+            let mut upload_failures = Vec::new();
+            for (name, path) in files {
+                let attached = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
+                    if bytes.len() > MAX_DOCUMENT_BYTES {
+                        return Err(format!("it is larger than {} MB", MAX_DOCUMENT_BYTES / 1024 / 1024));
+                    }
+                    let mut input = json!({
+                        "name": name, "content_base64": B64.encode(&bytes), "author": options.name,
+                        "description": format!("Produced by the command of '{node}', run {}.", job["run"]),
+                    });
+                    if strict {
+                        // Bound to this attempt: only this attempt's result may cite it.
+                        input["job_id"] = json!(job_id);
+                        input["token"] = json!(token);
+                    } else {
+                        input["item_id"] = job["item"]["id"].clone();
+                        input["node_id"] = job["node"]["id"].clone();
+                        input["visit_id"] = job["visit_id"].clone();
+                    }
+                    let sha = crate::snapshot::sha256_hex(&bytes);
+                    client
+                        .call_patiently("document_add", input, stop)
+                        .map(|doc| (doc["id"].as_str().unwrap_or_default().to_string(), sha))
+                        .map_err(|e| e.message)
+                });
+                match attached {
+                    Ok(doc) => {
+                        log.push_str(&format!("# attached {name}\n"));
+                        uploaded.insert(name, doc);
+                    }
+                    Err(why) => {
+                        log.push_str(&format!("# {name} was not attached: {why}\n"));
+                        upload_failures.push(format!("{name}: {why}"));
+                    }
+                }
+            }
+            let report = if strict {
+                // Evidence named by artifact gets the document it was uploaded as, and its digest.
+                if let Some(evidence) = envelope.as_mut().and_then(|e| e.get_mut("evidence")).and_then(Value::as_array_mut) {
+                    for entry in evidence.iter_mut() {
+                        let Some(artifact) = entry.get("artifact").and_then(Value::as_str).map(str::to_string) else { continue };
+                        if let Some((document_id, sha)) = uploaded.get(&artifact) {
+                            entry["document_id"] = json!(document_id);
+                            if entry.get("sha256").is_none() {
+                                entry["sha256"] = json!(sha);
+                            }
+                        }
+                    }
+                }
+                json!({ "job_id": job_id, "token": token, "exit_code": code, "log": log,
+                        "result": envelope, "result_problem": result_problem, "upload_failures": upload_failures })
+            } else {
+                json!({ "job_id": job_id, "token": token, "exit_code": code, "output": output, "log": log })
+            };
+            match client.call_patiently("job_complete", report, stop) {
+                Ok(v) if v["accepted"] == json!(false) => {
+                    tracing::warn!("job {job_id}: {}", v["message"].as_str().unwrap_or("the result was not accepted"))
+                }
+                Ok(v) => tracing::info!("job {job_id}: exit code {code}, now {}", v["job"]["status"].as_str().unwrap_or("?")),
+                Err(e) => tracing::warn!("job {job_id}: the result was not accepted: {}", e.message),
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Whether the job is still this worker's: `None` when the server cannot be reached.
+fn still_ours(client: &Client, job_id: &str, token: &str) -> Option<bool> {
+    match client.call("job_heartbeat", json!({ "job_id": job_id, "token": token })) {
+        Ok(v) => Some(v["continue"] != json!(false)),
+        Err(e) if e.status == Some(404) => Some(false),
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]

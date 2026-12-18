@@ -1,0 +1,82 @@
+# A headless check that reports a declared outcome with evidence, and a gate that routes on it.
+# The outcome names are this process's own; Tracegate gives none of them a meaning. The command
+# is synthetic: it reads the outcome to play from the item variable `scenario` (proven, partial,
+# blocked or unproven; default proven), writes a small report and nothing else.
+#
+# Try it:  tracegate serve --seed --workers 1, then register an item with { "scenario": "partial" }.
+# Turn on "Pin new items" on the process to run items on a snapshot of the definitions.
+name: Evidence check (example)
+description: >-
+  Executable example of a result contract: the command must report one of its declared
+  outcomes, its exit code must mean that outcome, and the outcomes that need a report must
+  cite one. A malformed result fails the attempt instead of moving the item on.
+nodes:
+  - id: registered
+    position: { x: 122, y: 122 }
+    kind: bpmn:startEvent
+    name: Registered
+  - id: check
+    position: { x: 305, y: 105 }
+    kind: bpmn:task
+    name: Run check
+    description: >-
+      Writes report.md to $TG_ARTIFACTS and a result envelope to $TG_OUTPUT. Exit codes: 0
+      proven, 3 partial, 4 blocked, 5 unproven.
+    data: { task_type: service }
+    run:
+      command: |
+        outcome="${TG_VAR_SCENARIO:-proven}"
+        case "$outcome" in
+          proven) code=0 ;;
+          partial) code=3 ;;
+          blocked) code=4 ;;
+          *) outcome=unproven; code=5 ;;
+        esac
+        printf '# Check of %s\n\nOutcome: %s\n' "$TG_ITEM_NAME" "$outcome" > "$TG_ARTIFACTS/report.md"
+        printf '{"tracegate_result":1,"operation_id":"%s","attempt_id":"%s","definition_digest":"%s","outcome":"%s","data":{"scenario":"%s"},"evidence":[{"role":"report","artifact":"report.md"}]}' \
+          "$TG_OPERATION_ID" "$TG_ATTEMPT_ID" "$TG_DEFINITION_DIGEST" "$outcome" "$outcome" > "$TG_OUTPUT"
+        exit $code
+      timeout: 5m
+      result:
+        version: 1
+        outcomes:
+          proven: { exit_codes: [0], evidence: [report] }
+          partial: { exit_codes: [3], evidence: [report] }
+          blocked: { exit_codes: [4] }
+          unproven: { exit_codes: [5], evidence: [report] }
+  - id: route
+    position: { x: 575, y: 115 }
+    kind: bpmn:exclusiveGateway
+    name: Outcome?
+    description: Decided by the engine from the outcome the check reported.
+  - id: accept
+    position: { x: 765, y: 105 }
+    kind: bpmn:task
+    name: Accept
+    description: A manual action. The check proved what it had to.
+    data: { task_type: user }
+  - id: review
+    position: { x: 765, y: 405 }
+    kind: bpmn:task
+    name: Review gaps
+    description: A manual action. The check proved part of it, or nothing; a person reads the report.
+    data: { task_type: user }
+  - id: unblock
+    position: { x: 765, y: 255 }
+    kind: bpmn:task
+    name: Unblock
+    description: A manual action. The check could not run to a conclusion.
+    data: { task_type: user }
+  - id: done
+    position: { x: 1042, y: 272 }
+    kind: bpmn:endEvent
+    name: Done
+edges:
+  - { from: registered, to: check, source_handle: right, target_handle: left }
+  - { from: check, to: route, source_handle: right, target_handle: left }
+  - { from: route, to: accept, name: proven, condition: "check.outcome = 'proven'", source_handle: right, target_handle: left }
+  - { from: route, to: unblock, name: blocked, condition: "check.outcome = 'blocked'", source_handle: bottom, target_handle: left }
+  - { from: route, to: review, name: gaps, source_handle: bottom, target_handle: left }
+  - { from: accept, to: done, source_handle: right, target_handle: top }
+  - { from: review, to: done, source_handle: right, target_handle: bottom }
+  - { from: unblock, to: done, source_handle: right, target_handle: left }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use rusqlite::OptionalExtension;
 use rusqlite::params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -115,10 +116,17 @@ pub struct ItemView {
     /// Notes and documents per node id ("" = on the item itself), split into
     /// definition-level (process_*) and this item's own (item_*).
     attachments: BTreeMap<String, AttachmentCount>,
+    /// For a pinned item: the snapshot it runs on, its digest, and per pinned definition the
+    /// version pinned next to the current one. `graph` is the diagram the item runs on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<Value>,
+    /// The requests of its external actions, oldest first (without their tokens).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    external_requests: Vec<Value>,
 }
 
 fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     let parent = match &item.parent_item_id {
         Some(id) => db::load_item(ctx.tx, id).ok().map(|parent| ParentRef {
             node_name: item.parent_visit_id.as_deref().and_then(|v| db::load_visit(ctx.tx, v).ok()).map(|v| v.node_name),
@@ -127,8 +135,19 @@ fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
         }),
         None => None,
     };
+    let item_id_for_requests = item.id.clone();
+    let snapshot = match &item.snapshot_id {
+        Some(id) => {
+            let mut summary = crate::snapshot::summary(ctx.tx, id)?;
+            summary["graph"] = serde_json::to_value(&p.graph)?;
+            Some(summary)
+        }
+        None => None,
+    };
     Ok(ItemView {
         parent,
+        snapshot,
+        external_requests: super::external::requests_of_item(ctx.tx, &item_id_for_requests)?,
         tracking: engine::tracking(ctx, &item, &p.graph)?,
         attachments: attachment_counts(ctx.tx, &p.id, Some(&item.id))?,
         process: ProcessRef { id: p.id, name: p.name, version: p.version },
@@ -147,7 +166,7 @@ struct ListInput {
 fn item_list(ctx: &Ctx, input: ListInput) -> Result<Value> {
     let mut rows = Vec::new();
     for item in db::list_items(ctx.tx, input.process_id.as_deref(), input.status.as_deref())? {
-        let p = db::load_process(ctx.tx, &item.process_id)?;
+        let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
         let t = engine::tracking(ctx, &item, &p.graph)?;
         let names = |v: &[Visit]| v.iter().map(|v| v.node_name.clone()).collect::<Vec<_>>();
         let mut row = serde_json::to_value(&item)?;
@@ -177,6 +196,11 @@ struct CreateInput {
     variables: Option<Map<String, Value>>,
     /// Place the item on the start of the process right away. Default true.
     start: Option<bool>,
+    /// Run the item on a snapshot of the definitions as they are now: its process, the processes
+    /// its call activities reach and the DMN decisions it names, resolved once and kept with their
+    /// SHA-256. Later edits then change only items created after them. Refused when a reference
+    /// cannot be resolved without doubt. Default: the process's `pin_items` setting (false).
+    pin: Option<bool>,
     /// Who registers the item, for the audit log.
     #[allow(dead_code)] // recorded by the audit log from the raw input
     actor: Option<String>,
@@ -210,10 +234,11 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
         parent_item_id: None,
         parent_visit_id: None,
         outcome: String::new(),
+        snapshot_id: if input.pin.unwrap_or(p.pin_items) { Some(crate::snapshot::pin(ctx.tx, &p.id)?) } else { None },
     };
     ctx.tx.execute(
-        "INSERT INTO items (id, process_id, name, description, external_ref, metadata, status, created_at, updated_at, variables)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO items (id, process_id, name, description, external_ref, metadata, status, created_at, updated_at, variables, snapshot_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             item.id,
             item.process_id,
@@ -224,12 +249,14 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
             item.status,
             item.created_at,
             item.updated_at,
-            item.variables.to_string()
+            item.variables.to_string(),
+            item.snapshot_id
         ],
     )?;
     ctx.touch(Some(&p.id), Some(&item.id));
     if input.start.unwrap_or(true) {
-        engine::start_item(ctx, &mut item, &p.graph)?;
+        let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
+        engine::start_item(ctx, &mut item, &graph)?;
     }
     view(ctx, item)
 }
@@ -285,7 +312,7 @@ fn item_update(ctx: &Ctx, input: UpdateInput) -> Result<ItemView> {
     ctx.touch(Some(&item.process_id), None);
     if let Some(v) = input.variables {
         engine::merge_variables(ctx, &mut item, &v)?;
-        let p = db::load_process(ctx.tx, &item.process_id)?;
+        let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
         engine::advance(ctx, &mut item, &p.graph)?;
     }
     view(ctx, item)
@@ -293,7 +320,7 @@ fn item_update(ctx: &Ctx, input: UpdateInput) -> Result<ItemView> {
 
 fn item_advance(ctx: &Ctx, input: StartItemInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     engine::advance(ctx, &mut item, &p.graph)?;
     view(ctx, item)
@@ -301,6 +328,31 @@ fn item_advance(ctx: &Ctx, input: StartItemInput) -> Result<ItemView> {
 
 fn item_delete(ctx: &Ctx, input: IdInput) -> Result<Value> {
     let item = db::load_item(ctx.tx, &input.item_id)?;
+    // Deleting would erase the only record of work that may have had an effect outside.
+    let outside: i64 = ctx.tx.query_row(
+        "SELECT COUNT(*) FROM external_requests WHERE item_id = ?1 AND status IN ('claimed', 'running', 'cancel_requested')
+           AND recovery != 'blocked'",
+        [&item.id],
+        |r| r.get(0),
+    )?;
+    if outside > 0 {
+        return Err(AppError::conflict(format!(
+            "'{}' has external requests that a responder still holds; cancel them and wait for the responder to confirm (external_cancelled), or block them with external_reconcile, before deleting it",
+            item.name
+        )));
+    }
+    let in_doubt: i64 = ctx.tx.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE item_id = ?1 AND (recovery = 'unresolved'
+            OR (status = 'running' AND json_extract(spec, '$.protected') = 1))",
+        [&item.id],
+        |r| r.get(0),
+    )?;
+    if in_doubt > 0 {
+        return Err(AppError::conflict(format!(
+            "'{}' has protected commands that are running or in doubt; reconcile them (job_reconcile) before deleting it",
+            item.name
+        )));
+    }
     let mut stmt = ctx.tx.prepare("SELECT id FROM documents WHERE item_id = ?1 AND kind = 'file'")?;
     let blobs = stmt.query_map([&item.id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
@@ -324,7 +376,7 @@ struct StartItemInput {
 
 fn item_start(ctx: &Ctx, input: StartItemInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     engine::start_item(ctx, &mut item, &p.graph)?;
     view(ctx, item)
@@ -385,7 +437,7 @@ struct StateStartInput {
 
 fn state_start(ctx: &Ctx, input: StateStartInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let visit = pick_visit(ctx, &item, input.visit_id.as_deref(), input.node_id.as_deref(), "pending")?;
     engine::start_state(ctx, &mut item, &p.graph, &visit, input.actor.as_deref().unwrap_or(""))?;
@@ -408,7 +460,7 @@ struct StepStartInput {
 
 fn step_start(ctx: &Ctx, input: StepStartInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let scope = match input.visit_id.as_deref() {
         Some(id) => db::load_visit(ctx.tx, id)
@@ -457,7 +509,7 @@ struct EventSubStartInput {
 
 fn event_sub_start(ctx: &Ctx, input: EventSubStartInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let wanted = input.event_sub.trim();
     let named = |n: &crate::model::Node| n.id == wanted || n.name.eq_ignore_ascii_case(wanted);
@@ -526,13 +578,44 @@ struct StateCloseInput {
 
 fn state_close(ctx: &Ctx, input: StateCloseInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let visit = pick_visit(ctx, &item, input.visit_id.as_deref(), input.node_id.as_deref(), "active")?;
     let mut outcomes = input.outcomes.unwrap_or_default();
     outcomes.extend(input.outcome);
     let actor = input.actor.as_deref().unwrap_or("");
-    engine::close_state(ctx, &mut item, &p.graph, &visit, &outcomes, actor, &input.variables.unwrap_or_default())?;
+    let variables = input.variables.unwrap_or_default();
+    // Protected work that may be under way, or whose outcome is in doubt, is settled with
+    // job_reconcile: closing the state by hand would let the item move on as if it were done.
+    let doubtful: Option<(String, String)> = ctx
+        .tx
+        .query_row(
+            "SELECT id, CASE WHEN status = 'running' THEN 'running' ELSE recovery END FROM jobs
+             WHERE visit_id = ?1 AND json_extract(spec, '$.protected') = 1 AND (status = 'running' OR recovery = 'unresolved')
+             LIMIT 1",
+            [&visit.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((job_id, why)) = doubtful {
+        return Err(AppError::conflict(format!(
+            "'{}' has a protected command that is {} (job '{job_id}'); it may have had its effect. Reconcile the job (job_reconcile) instead of closing the state by hand",
+            visit.node_name,
+            if why == "running" { "running" } else { "unresolved" }
+        )));
+    }
+    // The result of work with a result contract comes from the work: a person closing the state
+    // cannot write one.
+    if let Some(node) = p.graph.node(&visit.node_id)
+        && (node.run.as_ref().is_some_and(|r| r.result.is_some()) || node.external().is_some())
+        && variables.contains_key(&node.id)
+    {
+        return Err(AppError::invalid(format!(
+            "'{}' reports its result under its contract; closing it by hand cannot set `{}`",
+            visit.node_name, node.id
+        )));
+    }
+    engine::close_state(ctx, &mut item, &p.graph, &visit, &outcomes, actor, &variables)?;
     if let Some(body) = input.note.filter(|n| !n.trim().is_empty()) {
         let at = now();
         ctx.tx.execute(
@@ -558,7 +641,7 @@ struct Event {
 
 fn item_history(ctx: &Ctx, input: IdInput) -> Result<Value> {
     let item = db::load_item(ctx.tx, &input.item_id)?;
-    let p = db::load_process(ctx.tx, &item.process_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     let visits = db::item_visits(ctx.tx, &item.id)?;
     let mut events: Vec<Event> = Vec::new();
     for v in &visits {
