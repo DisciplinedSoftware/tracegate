@@ -2,6 +2,8 @@
 # portable x64 archives for Windows (zip), Linux and Intel macOS (tar.gz), each started on its own
 # platform before it is kept, with their SHA-256, published as a GitHub release (marked latest) tagged
 # v<major>.<minor>.<build>: major and minor from backend/Cargo.toml, build the CI run number.
+# Each archive gets a signed build provenance attestation (Sigstore, through GitHub), which
+# `gh attestation verify <archive> -R <repository>` checks.
 # Nothing is signed (macOS and Windows warn about an unsigned program).
 name: Release candidate
 on:
@@ -87,6 +89,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     concurrency:
       group: release
       cancel-in-progress: false
@@ -105,6 +109,12 @@ jobs:
           sha256sum --check *.sha256
           cat *.sha256 > SHA256SUMS
           cat SHA256SUMS
+      - name: Build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            candidates/tracegate-*.zip
+            candidates/tracegate-*.tar.gz
       - name: Tag and publish
         working-directory: candidates
         run: |
@@ -112,7 +122,8 @@ jobs:
           Tracegate $VERSION, built from ${GITHUB_SHA} by CI run ${GITHUB_RUN_NUMBER}.
 
           Portable x64 archives: unpack one and run \`tracegate serve --static-dir ui --seed\` in its directory
-          (see START.txt). Check a download against \`SHA256SUMS\`.
+          (see START.txt). Check a download against \`SHA256SUMS\`, and that this repository's CI built it with
+          \`gh attestation verify <archive> -R ${GITHUB_REPOSITORY}\`.
 
           **Not signed.** Windows SmartScreen and macOS Gatekeeper warn about the program; on macOS run
           \`xattr -d com.apple.quarantine tracegate\` after unpacking. Back up the data directory before upgrading.
