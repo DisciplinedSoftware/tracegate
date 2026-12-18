@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use tracegate::db::App;
 use tracegate::http::{HttpOptions, router};
 
+const TOKEN: &str = "a-test-token-of-this-run-0123456789";
+
 /// A server on a free local port, for as long as it is kept.
 struct Server {
     runtime: tokio::runtime::Runtime,
@@ -21,7 +23,7 @@ impl Server {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app_router = router(app, HttpOptions { static_dir: None, allowed_hosts: None, token: None });
+        let app_router = router(app, HttpOptions { static_dir: None, token: TOKEN.into() });
         runtime.spawn(async move { axum::serve(listener, app_router).await });
         Server { runtime, base }
     }
@@ -33,8 +35,8 @@ impl Server {
     fn rest(&self, method: &str, path: &str, body: Value) -> Value {
         let url = format!("{}/api{path}", self.base);
         let mut response = match method {
-            "GET" => ureq::get(&url).call(),
-            _ => ureq::post(&url).send_json(body),
+            "GET" => ureq::get(&url).header("authorization", format!("Bearer {TOKEN}")).call(),
+            _ => ureq::post(&url).header("authorization", format!("Bearer {TOKEN}")).send_json(body),
         }
         .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
         response.body_mut().read_json().unwrap()
@@ -49,8 +51,10 @@ struct Mcp {
 }
 
 fn mcp_post(url: &str, session: Option<&str>, body: Value) -> (Option<String>, Option<Value>) {
-    let mut request =
-        ureq::post(url).header("Accept", "application/json, text/event-stream").header("Content-Type", "application/json");
+    let mut request = ureq::post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("authorization", format!("Bearer {TOKEN}"));
     if let Some(s) = session {
         request = request.header("Mcp-Session-Id", s);
     }

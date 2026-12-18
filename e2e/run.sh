@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds everything, starts a server with one built-in worker on a throwaway data directory and
-# runs the end-to-end checks against it: REST, MCP (HTTP and stdio), execution with separate
-# worker processes, and the browser UI.
-#   E2E_PORT              port to use (default 8791; the next two are used for other servers)
+# Builds everything, starts the desktop (no window, one worker) on a throwaway workspace and runs
+# the end-to-end checks against it: REST, MCP (HTTP and stdio, the latter through the running
+# desktop), execution including a crash and restart of the desktop, and the browser UI.
+# Every check is run with auth.mjs preloaded: its calls carry the access token of the current run.
+#   E2E_PORT              port to use (default 8791)
 #   E2E_TRAY_PORT         port of the server whose tray icon is checked (default 8794), on a session
 #                         bus of its own; skipped, and says so, without dbus-run-session or python3-gi
 #   E2E_BROWSER_CHANNEL   Playwright browser channel for the UI check (default chrome)
@@ -23,24 +24,35 @@ BIN="$ROOT/backend/target/debug/tracegate"
 (cd "$ROOT/frontend" && { [ -d node_modules ] || npm install --no-fund --no-audit; } && npm run build --silent)
 (cd "$ROOT/e2e" && { [ -d node_modules/bpmn-js ] || npm install --no-fund --no-audit; })
 
-"$BIN" --data-dir "$WORK/data" serve --addr "127.0.0.1:$PORT" --static-dir "$ROOT/frontend/dist" --seed --workers 1 2>"$WORK/server.log" &
-SERVER=$!
-trap 'kill $SERVER 2>/dev/null || true' EXIT
-for _ in $(seq 50); do curl -fs "$TRACEGATE_URL/api/health" >/dev/null && break; sleep 0.1; done
+ARGS=(--data-dir "$WORK/data" --addr "127.0.0.1:$PORT" --ui "$ROOT/frontend/dist" --workers 1 --no-open)
+# How a check that crashes the desktop starts it again (desktop.mjs): the same program and arguments.
+export E2E_BIN="$BIN" E2E_DATA_DIR="$WORK/data"
+E2E_DESKTOP_ARGS=$(node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "${ARGS[@]}")
+export E2E_DESKTOP_ARGS
+"$BIN" "${ARGS[@]}" --seed 2>"$WORK/desktop.log" &
+# At the end, the desktop of the current run is stopped (a check may have started it again).
+stop_desktop() {
+  local pid
+  pid=$(node -e 'try { console.log(require(process.argv[1]).pid) } catch {}' "$WORK/data/owner.json" 2>/dev/null || true)
+  [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+}
+trap stop_desktop EXIT
+for _ in $(seq 100); do [ -f "$WORK/data/owner.json" ] && curl -fs "$TRACEGATE_URL/api/health" >/dev/null && break; sleep 0.1; done
 
 cd "$ROOT/e2e"
-echo "== REST";  node rest.mjs
-echo "== MCP";   node mcp.mjs "$BIN" "$WORK/data"
-echo "== EXEC";  node exec.mjs "$BIN"
-echo "== ELEMENTS"; node elements.mjs
-echo "== FULL";  node full.mjs
-echo "== REST2"; node rest2.mjs
-echo "== REST3"; node rest3.mjs
-echo "== RELIABLE"; node reliable.mjs "$BIN"
-echo "== BPMN";  node bpmn.mjs
+check() { node --import ./auth.mjs "$@"; }
+echo "== REST";  check rest.mjs
+echo "== MCP";   check mcp.mjs "$BIN" "$WORK/data"
+echo "== EXEC";  check exec.mjs "$BIN"
+echo "== ELEMENTS"; check elements.mjs
+echo "== FULL";  check full.mjs
+echo "== REST2"; check rest2.mjs
+echo "== REST3"; check rest3.mjs
+echo "== RELIABLE"; check reliable.mjs "$BIN"
+echo "== BPMN";  check bpmn.mjs
 echo "== FEEL";  node feel/run.mjs "$ROOT/backend/target/debug/examples/feel_cli"
-echo "== UI";    node ui.mjs
-echo "== MODELER"; node modeler.mjs
+echo "== UI";    check ui.mjs
+echo "== MODELER"; check modeler.mjs
 echo "== TRAY"
 # On a session bus of its own: nothing shows up on the panel of whoever runs this.
 if command -v dbus-run-session >/dev/null && python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2>/dev/null; then
@@ -49,5 +61,5 @@ else
   echo "tray: SKIPPED, this needs dbus-run-session and python3 with gi"
 fi
 echo "== CAMUNDA MODELER"
-if [ -n "${CAMUNDA_MODELER:-}" ]; then node camunda-modeler.mjs; else echo "camunda modeler: SKIPPED, CAMUNDA_MODELER does not name the program"; fi
+if [ -n "${CAMUNDA_MODELER:-}" ]; then check camunda-modeler.mjs; else echo "camunda modeler: SKIPPED, CAMUNDA_MODELER does not name the program"; fi
 echo "All end-to-end checks passed. Screenshots: $WORK/shots"

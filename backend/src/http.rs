@@ -1,6 +1,10 @@
-//! REST surface. Every route under `/api` is generated from the operation
-//! registry; the only hand-written routes are the two browser conveniences
-//! for documents (multipart upload, raw download) and the service endpoints.
+//! The owner's local API. Every route under `/api` is generated from the public operations of
+//! the registry; the only hand-written routes are the two browser conveniences for documents
+//! (multipart upload, raw download) and the service endpoints (health, sign-in).
+//!
+//! It listens on a loopback address only and answers only callers that present the access
+//! token of this run: programs in an `Authorization: Bearer` header, the browser in a cookie it
+//! gets from a one-time sign-in link the desktop opens.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,11 +29,8 @@ use crate::ops::{self, Op, attach::MAX_DOCUMENT_BYTES};
 pub struct HttpOptions {
     /// Directory with the built frontend, served at `/`.
     pub static_dir: Option<PathBuf>,
-    /// Host names (or host:port) requests may be addressed to. `None` accepts any.
-    /// Restricting it stops other web sites from reaching a local server through DNS rebinding.
-    pub allowed_hosts: Option<Vec<String>>,
-    /// When set, every API and MCP call must present this token.
-    pub token: Option<String>,
+    /// The access token of this run: every API and MCP call must present it.
+    pub token: String,
 }
 
 pub const LOCAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -43,18 +44,13 @@ fn host_name(host: &str) -> &str {
 
 /// Tracegate has no login, so the browser must not let another web site act on it:
 /// requests must be addressed to an expected host, and changes must come from this origin.
-async fn guard(State(allowed): State<Arc<Option<Vec<String>>>>, request: Request, next: Next) -> Response {
+async fn guard(request: Request, next: Next) -> Response {
     let headers = request.headers();
     let text = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
     let host = text(header::HOST).unwrap_or_default();
-    if let Some(allowed) = allowed.as_ref()
-        && !allowed.iter().any(|a| a == host || a == host_name(host))
-    {
-        return AppError::Forbidden(format!(
-            "host '{host}' is not allowed; start the server with --allowed-host {}",
-            host_name(host)
-        ))
-        .into_response();
+    if !LOCAL_HOSTS.iter().any(|a| *a == host || *a == host_name(host)) {
+        return AppError::Forbidden(format!("host '{host}' is not allowed: Tracegate answers on this machine only"))
+            .into_response();
     }
     if !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         // Browsers state where a request comes from in Sec-Fetch-Site, which page scripts cannot set.
@@ -94,34 +90,63 @@ fn presented_token(headers: &axum::http::HeaderMap) -> Option<String> {
         .map(|(_, value)| value.to_string())
 }
 
-/// With `--token`, the API and MCP only answer callers that present it: programs in an
-/// `Authorization: Bearer` header, the web UI in a cookie it gets from `POST /api/session`.
-async fn authenticate(State(token): State<Arc<Option<String>>>, request: Request, next: Next) -> Response {
+/// The access token of this run and the one-time sign-in tickets handed out so far.
+struct Sessions {
+    token: String,
+    tickets: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+}
+
+/// How long a sign-in link works, once.
+const TICKET_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn session_cookie(token: &str) -> Option<HeaderValue> {
+    // No Max-Age: the token changes with every run of the desktop, so the cookie ends with the browser session.
+    HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/")).ok()
+}
+
+/// The API and MCP answer only callers that present the token of this run.
+async fn authenticate(State(sessions): State<Arc<Sessions>>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let protected = (path.starts_with("/api/") || path.starts_with("/mcp")) && !matches!(path, "/api/health" | "/api/session");
-    if let Some(expected) = token.as_ref()
-        && protected
-        && !presented_token(request.headers()).is_some_and(|t| same_secret(&t, expected))
-    {
-        return AppError::Unauthorized("this server needs its access token".into()).into_response();
+    let protected = (path.starts_with("/api/") || path.starts_with("/mcp"))
+        && !matches!(path, "/api/health" | "/api/session" | "/api/session/open");
+    if protected && !presented_token(request.headers()).is_some_and(|t| same_secret(&t, &sessions.token)) {
+        return AppError::Unauthorized("sign in again: open Tracegate from its launcher".into()).into_response();
     }
     next.run(request).await
 }
 
-async fn session(State(token): State<Arc<Option<String>>>, Json(body): Json<Value>) -> Response {
+async fn session(State(sessions): State<Arc<Sessions>>, Json(body): Json<Value>) -> Response {
     let given = body["token"].as_str().unwrap_or_default();
-    match token.as_ref() {
-        Some(expected) if !same_secret(given, expected) => {
-            AppError::Unauthorized("that is not the access token".into()).into_response()
+    if !same_secret(given, &sessions.token) {
+        return AppError::Unauthorized("that is not the access token".into()).into_response();
+    }
+    match session_cookie(&sessions.token) {
+        Some(value) => ([(header::SET_COOKIE, value)], Json(json!({ "ok": true }))).into_response(),
+        None => AppError::Internal("the access token cannot be stored in a cookie".into()).into_response(),
+    }
+}
+
+/// A one-time sign-in ticket for a browser, for a caller that holds the token (the desktop, or
+/// a second launch of it).
+async fn ticket(State(sessions): State<Arc<Sessions>>) -> Response {
+    let ticket = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let mut tickets = sessions.tickets.lock().unwrap_or_else(|e| e.into_inner());
+    tickets.retain(|_, issued| issued.elapsed() < TICKET_LIFETIME);
+    tickets.insert(ticket.clone(), std::time::Instant::now());
+    Json(json!({ "ticket": ticket })).into_response()
+}
+
+/// Opens a sign-in link: the ticket is used up, the browser gets the session cookie and the UI.
+async fn open_session(State(sessions): State<Arc<Sessions>>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let given = query.get("ticket").map(String::as_str).unwrap_or_default();
+    let issued = sessions.tickets.lock().unwrap_or_else(|e| e.into_inner()).remove(given);
+    match (issued, session_cookie(&sessions.token)) {
+        (Some(at), Some(cookie)) if at.elapsed() < TICKET_LIFETIME => {
+            (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, HeaderValue::from_static("/"))])
+                .into_response()
         }
-        Some(expected) => {
-            let cookie = format!("{SESSION_COOKIE}={expected}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000");
-            match HeaderValue::from_str(&cookie) {
-                Ok(value) => ([(header::SET_COOKIE, value)], Json(json!({ "ok": true }))).into_response(),
-                Err(_) => AppError::Internal("the access token cannot be stored in a cookie".into()).into_response(),
-            }
-        }
-        None => Json(json!({ "ok": true })).into_response(),
+        _ => AppError::Unauthorized("this sign-in link was used already or is too old: open Tracegate from its launcher".into())
+            .into_response(),
     }
 }
 
@@ -250,21 +275,29 @@ async fn download(State(app): State<Arc<App>>, Path(document_id): Path<String>) 
     Ok(response)
 }
 
+/// What the owner says about itself at `/api/health`.
+pub fn health() -> tracegate_types::Health {
+    tracegate_types::Health {
+        status: "ok".into(),
+        name: "tracegate".into(),
+        role: "owner".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        schema_version: tracegate_types::SCHEMA_VERSION,
+    }
+}
+
 pub fn router(app: Arc<App>, options: HttpOptions) -> Router {
-    let token = Arc::new(options.token.clone().filter(|t| !t.is_empty()));
-    let needs_token = token.is_some();
+    assert!(options.token.len() >= 16, "the access token is too short");
+    let sessions = Arc::new(Sessions { token: options.token.clone(), tickets: Default::default() });
     let mut api: Router<Arc<App>> = Router::new()
-        .route(
-            "/health",
-            get(move || async move {
-                Json(json!({ "status": "ok", "name": "tracegate", "version": env!("CARGO_PKG_VERSION"), "token_required": needs_token }))
-            }),
-        )
-        .route("/session", post(session).with_state(token.clone()))
+        .route("/health", get(|| async { Json(health()) }))
+        .route("/session", post(session).with_state(sessions.clone()))
+        .route("/session/ticket", post(ticket).with_state(sessions.clone()))
+        .route("/session/open", get(open_session).with_state(sessions.clone()))
         .route("/openapi.json", get(|| async { Json(ops::openapi()) }))
         .route("/documents/upload", post(upload))
         .route("/documents/{document_id}/content", get(download));
-    for op in ops::registry() {
+    for op in ops::surface() {
         let handler =
             move |State(app): State<Arc<App>>,
                   path: Option<Path<HashMap<String, String>>>,
@@ -283,15 +316,15 @@ pub fn router(app: Arc<App>, options: HttpOptions) -> Router {
     let api = api
         .fallback(|| async { AppError::NotFound("no such API route; see /api/openapi.json".into()) })
         .layer(DefaultBodyLimit::max(MAX_DOCUMENT_BYTES * 3 / 2))
-        .layer(middleware::from_fn_with_state(Arc::new(options.allowed_hosts.clone()), guard));
+        .layer(middleware::from_fn(guard));
 
     let mut router = Router::new()
         .nest("/api", api)
         .with_state(app.clone())
-        .nest_service("/mcp", crate::mcp::http_service(app, options.allowed_hosts));
+        .nest_service("/mcp", crate::mcp::http_service(app, LOCAL_HOSTS.iter().map(|h| h.to_string()).collect()));
     if let Some(dir) = options.static_dir {
         let index = dir.join("index.html");
         router = router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
     }
-    router.layer(middleware::from_fn_with_state(token, authenticate)).layer(tower_http::trace::TraceLayer::new_for_http())
+    router.layer(middleware::from_fn_with_state(sessions, authenticate)).layer(tower_http::trace::TraceLayer::new_for_http())
 }

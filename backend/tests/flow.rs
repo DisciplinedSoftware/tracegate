@@ -32,13 +32,21 @@ fn close(app: &App, item_id: &str, outcome: Option<&str>) -> Value {
 
 #[test]
 fn every_operation_is_exposed_as_rest_route_and_mcp_tool() {
-    let registry = ops::registry();
+    let registry: Vec<_> = ops::surface().collect();
     let tools = tracegate::mcp::tools();
     let openapi = ops::openapi();
     assert!(registry.len() >= 40);
     let mut names = std::collections::HashSet::new();
-    for op in registry {
+    for op in ops::registry() {
         assert!(names.insert(op.name), "duplicate operation name {}", op.name);
+    }
+    // The desktop's own workers take and report jobs; no route or tool lets anyone else.
+    for internal in ["job_claim", "job_heartbeat", "job_complete", "job_fail"] {
+        assert!(ops::find(internal).is_some_and(|op| op.internal), "{internal} must be internal");
+        assert!(tools.iter().all(|t| t.name != internal), "{internal} is an MCP tool");
+        assert!(ops::find_public(internal).is_none());
+    }
+    for op in registry.iter().copied() {
         assert_eq!(op.schema["type"], "object", "{} input must be an object", op.name);
         for p in op.path_params() {
             assert!(op.schema["properties"].get(p).is_some(), "{}: path parameter {p} is not an input field", op.name);
@@ -51,7 +59,7 @@ fn every_operation_is_exposed_as_rest_route_and_mcp_tool() {
     assert_eq!(tools.len(), registry.len());
     // Building the router panics on conflicting or malformed routes.
     let app = std::sync::Arc::new(App::temporary().unwrap());
-    let _ = tracegate::http::router(app, tracegate::http::HttpOptions { static_dir: None, allowed_hosts: None, token: None });
+    let _ = tracegate::http::router(app, tracegate::http::HttpOptions { static_dir: None, token: "t".repeat(32) });
 }
 
 #[test]
@@ -704,7 +712,7 @@ edges:
         poll: std::time::Duration::from_millis(20),
         lease_seconds: 30.0,
     };
-    let threads = worker::spawn(Arc::new(Client::Local(app.clone())), options, 2, stop.clone());
+    let threads = worker::spawn(Arc::new(Client::local(app.clone())), options, 2, stop.clone());
     let wait_for = |what: &str, done: &dyn Fn() -> bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !done() {
@@ -799,36 +807,6 @@ fn conditions_commands_and_timers_survive_bpmn() {
     let done = item(&app, &id);
     assert_eq!(done["status"], "completed");
     assert_eq!(done["tracking"]["edges"]["f_yes"], 1);
-}
-
-/// A store written before items had variables opens and works.
-#[test]
-fn opens_a_store_from_before_the_engine() {
-    let dir = std::env::temp_dir().join(format!("tracegate-old-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    {
-        let old = rusqlite::Connection::open(dir.join("tracegate.db")).unwrap();
-        old.execute_batch(
-            "CREATE TABLE processes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
-                 graph TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, source_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE items (id TEXT PRIMARY KEY, process_id TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE, name TEXT NOT NULL,
-                 description TEXT NOT NULL DEFAULT '', external_ref TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}',
-                 status TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL);
-             INSERT INTO processes VALUES ('prc_old', 'process', 'Old', '',
-                 '{\"nodes\":[{\"id\":\"a\",\"kind\":\"bpmn:task\",\"name\":\"A\"}],\"edges\":[]}', 1, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
-             INSERT INTO items VALUES ('itm_old', 'prc_old', 'kept', '', '', '{}', 'not_started', '2026-01-01T00:00:00.000Z', NULL, NULL, '2026-01-01T00:00:00.000Z');",
-        )
-        .unwrap();
-    }
-    for _ in 0..2 {
-        let app = App::open(&dir).unwrap();
-        let old = run(&app, "item_update", json!({ "item_id": "itm_old", "variables": { "a": 1 } }));
-        assert_eq!((old["name"].as_str(), old["variables"]["a"].as_i64()), (Some("kept"), Some(1)));
-    }
-    let app = App::open(&dir).unwrap();
-    assert_eq!(current(&run(&app, "item_start", json!({ "item_id": "itm_old" }))), ["A"]);
-    drop(app);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

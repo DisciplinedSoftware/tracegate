@@ -1,12 +1,29 @@
-[package]
-name = "tracegate"
-version = "0.2.0"
+[workspace]
+members = [".", "types", "desktop", "share"]
+# A plain `cargo build` or `cargo test` covers every crate, the desktop program included.
+default-members = [".", "types", "desktop", "share"]
+resolver = "3"
+
+[workspace.package]
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.88"
-description = "Map a process, track items through its gates, keep the trace."
+rust-version = "1.89"
 license = "Apache-2.0"
 
+[workspace.dependencies]
+tracegate = { path = "." }
+tracegate-types = { path = "types" }
+
+[package]
+name = "tracegate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The local runtime of Tracegate: map a process, track items through its gates, keep the trace."
+
 [dependencies]
+tracegate-types.workspace = true
 anyhow = "1.0.105"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.23.1"
@@ -37,6 +54,3 @@ uuid = { version = "1.29.3", features = ["v4"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
-# The tray icon of `serve --tray`: the StatusNotifierItem protocol, spoken over D-Bus without any system library.
-[target.'cfg(target_os = "linux")'.dependencies]
-ksni = "0.3.8"

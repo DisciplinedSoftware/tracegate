@@ -1,5 +1,5 @@
 // Drives Tracegate through MCP only, with the official MCP client SDK:
-// node mcp.mjs <path to the tracegate binary> <data directory of the running server>
+// node --import ./auth.mjs mcp.mjs <path to the tracegate binary> <workspace of the running desktop>
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -84,8 +84,10 @@ view = await call("state_start", { item_id: hot.id, actor: "agent" });
 view = await call("state_close", { item_id: hot.id, outcome: "yes" });
 assert.equal(view.status, "completed");
 
-// Execution through MCP alone: map an executable process, then be the worker for its pool.
-// (The built-in worker of the server serves "default" and never sees the pool "agents".)
+// Execution through MCP: an agent maps an executable process; commands run only on the desktop's own
+// workers, so an MCP client cannot take a job. It steps in the way a person does.
+// (The desktop's worker serves "default" and never sees the pool "agents".)
+assert.ok(!names.some((n) => ["job_claim", "job_heartbeat", "job_complete", "job_fail"].includes(n)), "workers' operations are not tools");
 const runnable = await call("process_create", { source: `name: Reviewed change
 nodes:
   - {id: review, kind: "bpmn:task", name: Review, run: {command: "review the diff and report findings", pool: agents}}
@@ -100,18 +102,16 @@ edges:
 assert.equal(runnable.resolved.review.performer, "worker");
 assert.equal(runnable.resolved.clean.performer, "engine");
 const change = await call("item_create", { process_id: runnable.id, name: "PR 42" });
-assert.equal(change.tracking.actions[0].job.status, "queued");
-const { job } = await call("job_claim", { worker: "review-agent", pools: ["agents"] });
-assert.equal(job.spec.command, "review the diff and report findings");
-assert.equal((await call("job_heartbeat", { job_id: job.id, token: job.token })).continue, true);
-await call("job_complete", { job_id: job.id, token: job.token, exit_code: 0, output: { findings: 2 }, log: "2 findings: unused import, missing test" });
+const queued = change.tracking.actions[0].job;
+assert.equal(queued.status, "queued");
+const refused = await client.callTool({ name: "job_claim", arguments: { worker: "review-agent", pools: ["agents"] } }).catch((e) => ({ isError: true, e }));
+assert.ok(refused.isError, "job_claim is not served over MCP");
+await call("job_cancel", { job_id: queued.id, actor: "review-agent" });
+await call("state_close", { item_id: change.id, actor: "review-agent", variables: { review: { findings: 2 } } });
 view = await call("item_get", { item_id: change.id });
-assert.deepEqual(view.tracking.current.map((v) => v.node_name), ["Rework"], "the engine decided the gate from what the agent reported");
+assert.deepEqual(view.tracking.current.map((v) => v.node_name), ["Rework"], "the engine decided the gate from what the agent recorded");
 assert.equal(view.variables.review.findings, 2);
-assert.equal((await call("job_claim", { worker: "review-agent", pools: ["agents"] })).job, null);
-const fleet = await call("worker_list");
-assert.ok(fleet.workers.some((w) => w.name === "review-agent" && w.online));
-console.log("an MCP client worked as the worker of pool 'agents'; the engine decided the gate from its result");
+console.log("an MCP client cannot be a worker; it cancelled the job and recorded the result, and the engine decided the gate");
 
 const overview = await call("report_overview");
 console.log("overview:", overview.summary, overview.items.map((i) => `${i.name}: ${i.status} @ ${i.current.map((c) => c.node_name).join("+") || "-"}`));
@@ -119,7 +119,7 @@ const audit = await call("audit_list", { item_id: item.id, limit: 3 });
 assert.ok(audit.entries.every((e) => e.source === "mcp"));
 await client.close();
 
-// Same tools over stdio, on the same data directory while the server is running.
+// Same tools over stdio: `tracegate mcp` attaches to the desktop that runs the workspace.
 const stdio = new Client({ name: "tracegate-e2e-stdio", version: "1.0.0" });
 await stdio.connect(new StdioClientTransport({ command: bin, args: ["--data-dir", dataDir, "mcp"] }));
 assert.equal((await stdio.listTools()).tools.length, tools.length);
@@ -133,10 +133,10 @@ for (let i = 0; i < 40; i++) {
   writes.push(stdio.callTool({ name: "note_add", arguments: { item_id: item.id, body: `stdio ${i}` } }).then((r) => !r.isError));
   writes.push(post("/notes", { item_id: item.id, body: `rest ${i}` }).then((r) => r.ok));
 }
-assert.ok((await Promise.all(writes)).every(Boolean), "no write was lost to lock contention");
+assert.ok((await Promise.all(writes)).every(Boolean), "no write was lost");
 await stdio.close();
 const all = await (await fetch(`${base}/api/notes?item_id=${item.id}&node_id=`)).json();
 assert.equal(all.notes.filter((n) => /^(stdio|rest) \d+$/.test(n.body)).length, 80);
 const seen = await (await fetch(`${base}/api/notes?item_id=${item.id}&node_id=`)).json();
-assert.ok(seen.notes.some((n) => n.body === "Added over stdio."), "the HTTP server sees what the stdio server wrote");
+assert.ok(seen.notes.some((n) => n.body === "Added over stdio."), "the desktop holds what was written over stdio");
 console.log("stdio: ok");

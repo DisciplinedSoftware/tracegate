@@ -25,6 +25,7 @@ pub mod external;
 pub mod item;
 pub mod job;
 pub mod process;
+pub mod project;
 pub mod report;
 
 pub struct Ctx<'a> {
@@ -71,6 +72,9 @@ pub struct Op {
     pub schema: Value,
     /// Whether calls leave an audit record. Off for the calls workers repeat every few seconds.
     pub audit: bool,
+    /// Only for the runtime's own workers, in its process: not a REST route, MCP tool or
+    /// OpenAPI operation. Nothing outside the desktop can take or report a job.
+    pub internal: bool,
     run: Handler,
 }
 
@@ -81,6 +85,11 @@ impl Op {
     /// Keeps this operation out of the audit log.
     pub fn quiet(mut self) -> Op {
         self.audit = false;
+        self
+    }
+    /// Keeps this operation inside the runtime (see [`Op::internal`]).
+    pub fn internal(mut self) -> Op {
+        self.internal = true;
         self
     }
     pub fn path_params(&self) -> Vec<&'static str> {
@@ -117,6 +126,7 @@ where
         summary,
         schema,
         audit: true,
+        internal: false,
         run: Box::new(move |ctx, input| {
             let input: I = serde_json::from_value(input).map_err(|e| AppError::invalid(format!("invalid input: {e}")))?;
             Ok(serde_json::to_value(f(ctx, input)?)?)
@@ -128,6 +138,7 @@ pub fn registry() -> &'static [Op] {
     static REGISTRY: OnceLock<Vec<Op>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let mut ops = Vec::new();
+        ops.extend(project::ops());
         ops.extend(process::ops());
         ops.extend(item::ops());
         ops.extend(job::ops());
@@ -142,6 +153,27 @@ pub fn registry() -> &'static [Op] {
 
 pub fn find(name: &str) -> Option<&'static Op> {
     registry().iter().find(|o| o.name == name)
+}
+
+/// The operations callers outside the runtime may use: REST, MCP and OpenAPI are generated from these.
+pub fn surface() -> impl Iterator<Item = &'static Op> {
+    registry().iter().filter(|o| !o.internal)
+}
+
+/// An operation of the [`surface`] by name.
+pub fn find_public(name: &str) -> Option<&'static Op> {
+    surface().find(|o| o.name == name)
+}
+
+/// Runs operations by name: the store itself, or the API of the desktop that owns it.
+pub trait Runner: Send + Sync + 'static {
+    fn call(&self, name: &str, input: Value, source: &'static str) -> Result<Value>;
+}
+
+impl Runner for App {
+    fn call(&self, name: &str, input: Value, source: &'static str) -> Result<Value> {
+        self.run(name, input, source)
+    }
 }
 
 /// Shortens bulky fields so the audit log stays readable.
@@ -222,7 +254,7 @@ impl App {
 
 impl App {
     /// The engine's clock: fires the timers that are due and takes back the jobs of workers that
-    /// stopped reporting. Called every second by `serve` and `mcp`. Returns how much it did.
+    /// stopped reporting. Called twice a second by the desktop that owns the store. Returns how much it did.
     pub fn tick(&self) -> Result<usize> {
         let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
         let at = now();
@@ -260,7 +292,7 @@ impl App {
 pub fn openapi() -> Value {
     let mut paths = Map::new();
     let mut schemas = Map::new();
-    for op in registry() {
+    for op in surface() {
         let mut schema = op.schema.clone();
         if let Some(defs) = schema.as_object_mut().and_then(|o| o.remove("$defs"))
             && let Value::Object(defs) = defs

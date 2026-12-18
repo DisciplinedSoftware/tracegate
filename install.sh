@@ -3,15 +3,13 @@
 #   the `tracegate` program          in ~/.cargo/bin (cargo install)
 #   the web UI                       in ~/.local/share/tracegate/ui
 #   a launcher "Tracegate"           in the applications menu
-# The launcher starts the server on http://127.0.0.1:8787 with its data in
-# ~/.local/share/tracegate/data, shows an icon in the tray and opens the UI in the browser.
-# Started again while it runs, it only opens the UI.
-#   --workers N   let the installed server run the commands of executable actions itself, with N
-#                 workers, as you. Default 0: it runs no commands (start `tracegate worker` when
-#                 you want them run).
+# The launcher starts Tracegate with its workspace in ~/.local/share/tracegate/workspace, shows an
+# icon in the tray and opens the UI in the browser, signed in. Started again while it runs, it only
+# opens the UI. It runs the commands of executable actions itself, on this machine, as you.
+#   --workers N   how many commands it runs at once (default 2)
 #   --stop        stop a running Tracegate without asking (see below)
 #   --autostart   also start it (without opening the browser) when you log in
-#   --uninstall   remove the program, the UI and the launcher; the data is left where it is
+#   --uninstall   remove the program, the UI and the launcher; the workspace is left where it is
 # A Tracegate that is running from an earlier installation would go on running the old version:
 # the script names it and asks whether to stop it, and installs nothing when the answer is no.
 # Where nobody can be asked (no terminal), it stops there too, unless --stop is given.
@@ -26,7 +24,7 @@ LAUNCHER="$DATA_HOME/applications/tracegate.desktop"
 AUTOSTART="$CONFIG_HOME/autostart/tracegate.desktop"
 ICON="$DATA_HOME/icons/hicolor/scalable/apps/tracegate.svg"
 
-WORKERS=0
+WORKERS=2
 AUTO=
 UNINSTALL=
 STOP=
@@ -52,8 +50,8 @@ running() {
   return 0
 }
 
-# Asks to stop what is running, and stops it: asked to end, the server finishes what it is
-# answering and is gone within a few seconds.
+# Asks to stop what is running, and stops it: asked to end, Tracegate finishes what it is
+# answering and is gone within a few seconds (a command it was running is run again next time).
 stop_running() {
   local pids pid answer
   pids=$(running)
@@ -89,17 +87,17 @@ if [ -n "$UNINSTALL" ]; then
   cargo uninstall tracegate 2>/dev/null || true
   rm -rf "$SHARE/ui"
   rm -f "$LAUNCHER" "$AUTOSTART" "$ICON"
-  echo "Tracegate is removed. Its data is still in $SHARE/data."
+  echo "Tracegate is removed. Its workspace is still in $SHARE/workspace."
   exit 0
 fi
 
 (cd "$ROOT/frontend" && { [ -d node_modules ] || npm install --no-fund --no-audit; } && npm run build --silent)
-cargo install --path "$ROOT/backend" --locked
+cargo install --path "$ROOT/backend/desktop" --locked
 
-# A first installation gets the example templates; later ones leave the data alone.
-[ -e "$SHARE/data" ] || FIRST=yes
-mkdir -p "$SHARE/data" "$(dirname "$LAUNCHER")" "$(dirname "$ICON")"
-[ -z "${FIRST:-}" ] || "$BIN" --data-dir "$SHARE/data" seed
+# A first installation gets the example templates; later ones leave the workspace alone.
+[ -e "$SHARE/workspace/workspace.json" ] || FIRST=yes
+mkdir -p "$(dirname "$LAUNCHER")" "$(dirname "$ICON")"
+[ -z "${FIRST:-}" ] || "$BIN" --data-dir "$SHARE/workspace" seed
 rm -rf "$SHARE/ui"
 cp -r "$ROOT/frontend/dist" "$SHARE/ui"
 cp "$ROOT/frontend/public/favicon.svg" "$ICON"
@@ -110,22 +108,22 @@ entry() {
 Type=Application
 Name=Tracegate
 Comment=Map a process, run items through its gates, keep the trace
-Exec="$BIN" --data-dir "$SHARE/data" serve --static-dir "$SHARE/ui" --workers $WORKERS --tray $1
+Exec="$BIN" --data-dir "$SHARE/workspace" --ui "$SHARE/ui" --workers $WORKERS --tray $1
 Icon=tracegate
 Terminal=false
 Categories=Office;ProjectManagement;
 ENTRY
 }
-entry --open > "$LAUNCHER"
+entry "" > "$LAUNCHER"
 if [ -n "$AUTO" ]; then
   mkdir -p "$(dirname "$AUTOSTART")"
-  entry "" > "$AUTOSTART"
+  entry --no-open > "$AUTOSTART"
 fi
 command -v update-desktop-database >/dev/null && update-desktop-database "$(dirname "$LAUNCHER")" 2>/dev/null || true
 
 echo "Tracegate $("$BIN" --version | cut -d' ' -f2) is installed."
 echo "  Start it from the applications menu (\"Tracegate\"), or run:"
 echo "    $(grep '^Exec=' "$LAUNCHER" | cut -d= -f2-)"
-echo "  Its icon in the tray opens the UI and quits the server. Data: $SHARE/data"
+echo "  Its icon in the tray opens the UI and quits it. Workspace: $SHARE/workspace"
 [ -z "${STOPPED:-}" ] || echo "  The Tracegate that was running was stopped: start it again to use the new version."
-[ "$WORKERS" -gt 0 ] || echo "  It runs no commands itself; ./install.sh --workers 1 makes it run those of executable actions."
+[ ! -e "$SHARE/data" ] || echo "  $SHARE/data holds the data of a Tracegate before 0.3: this version does not open it."

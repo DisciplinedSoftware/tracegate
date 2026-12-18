@@ -47,7 +47,7 @@ jobs:
           workspaces: backend
       - name: Format
         working-directory: backend
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Clippy
         working-directory: backend
         run: cargo clippy --locked --all-targets

@@ -1,5 +1,4 @@
-//! A tray icon for a server that runs on someone's desktop: it opens the web UI in the browser
-//! and stops the server. Linux only, over the StatusNotifierItem protocol (KDE, and GNOME with
+//! The tray icon of the desktop: it opens the UI (signed in) and stops Tracegate. Linux only, over the StatusNotifierItem protocol (KDE, and GNOME with
 //! the AppIndicator extension, which Ubuntu ships switched on).
 
 use std::sync::Arc;
@@ -9,6 +8,7 @@ use tokio::sync::Notify;
 /// The Tracegate mark as a panel wants it: `size` x `size` pixels, ARGB32 in network byte order.
 /// The same drawing as `frontend/public/favicon.svg`: a blue square with round corners, and in
 /// white a gate (a diamond) with the line that runs into it and out of it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // drawn only for the Linux tray (and its test)
 pub fn icon(size: usize) -> Vec<u8> {
     const BLUE: [f64; 3] = [29.0, 78.0, 216.0];
     const STROKE: f64 = 1.3;
@@ -84,20 +84,23 @@ pub struct Shown(#[allow(dead_code)] ksni::Handle<linux::Mark>);
 #[cfg(not(target_os = "linux"))]
 pub struct Shown;
 
-/// Shows the tray icon of a server reached at `url`. Its menu opens the web UI in the browser,
-/// and stops the server by waking `quit`. An error says why there is no icon (there is no
+/// Opens the UI, signed in: makes a fresh sign-in link and shows it.
+pub type Open = Arc<dyn Fn() + Send + Sync>;
+
+/// Shows the tray icon of the desktop reached at `url`. Its menu opens the UI with `open`, and
+/// stops Tracegate by waking `quit`. An error says why there is no icon (there is no
 /// desktop session, or this is not Linux); the server does without. On a desktop whose panel
 /// shows no such icons, or does not yet (a server started at login may be up before the panel),
 /// this succeeds, says so in the log, and the icon appears when the panel is ready for it.
-pub async fn show(url: String, quit: Arc<Notify>) -> Result<Shown, String> {
+pub async fn show(url: String, open: Open, quit: Arc<Notify>) -> Result<Shown, String> {
     #[cfg(target_os = "linux")]
     {
         use ksni::TrayMethods;
-        linux::Mark { url, quit }.assume_sni_available(true).spawn().await.map(Shown).map_err(|e| e.to_string())
+        linux::Mark { url, open, quit }.assume_sni_available(true).spawn().await.map(Shown).map_err(|e| e.to_string())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (url, quit);
+        let _ = (url, open, quit);
         Err("a tray icon is only shown on Linux desktops".into())
     }
 }
@@ -110,7 +113,17 @@ pub mod linux {
 
     pub struct Mark {
         pub url: String,
+        pub open: super::Open,
         pub quit: Arc<Notify>,
+    }
+
+    impl Mark {
+        /// Opens the UI from a thread of its own: making the sign-in link asks the API, which must
+        /// not wait on the tray's D-Bus handler (the panel waits for its answer).
+        fn open_ui(&self) {
+            let open = self.open.clone();
+            std::thread::spawn(move || open());
+        }
     }
 
     impl ksni::Tray for Mark {
@@ -137,14 +150,14 @@ pub mod linux {
         }
         /// A click on the icon itself, on desktops that tell it from opening the menu.
         fn activate(&mut self, _x: i32, _y: i32) {
-            super::open_in_browser(&self.url);
+            self.open_ui();
         }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::StandardItem;
             vec![
                 StandardItem {
                     label: "Open Tracegate".into(),
-                    activate: Box::new(|this: &mut Self| super::open_in_browser(&this.url)),
+                    activate: Box::new(|this: &mut Self| this.open_ui()),
                     ..Default::default()
                 }
                 .into(),

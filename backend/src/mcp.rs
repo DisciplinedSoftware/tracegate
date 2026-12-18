@@ -1,5 +1,7 @@
-//! MCP surface: every operation of the registry is a tool of the same name,
-//! over Streamable HTTP (`/mcp` on the server) or stdio (`tracegate mcp`).
+//! MCP surface: every public operation of the registry is a tool of the same name. The desktop
+//! that owns the workspace serves it over Streamable HTTP at `/mcp` on its loopback address;
+//! `tracegate mcp` serves it on stdio for clients that start a program, forwarding each call to
+//! that running desktop rather than opening the store itself.
 
 use std::sync::Arc;
 
@@ -15,7 +17,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde_json::Value;
 
 use crate::db::App;
-use crate::ops;
+use crate::ops::{self, Runner};
 
 const INSTRUCTIONS: &str = "Tracegate maps processes and tracks items through them. \
 A process is a diagram of nodes (actions, gates, events; BPMN 2.0 and VSM kinds can be mixed) joined by edges. \
@@ -29,8 +31,8 @@ Scripts a BPMN file keeps in files of their own go in `resources` (file name -> 
 Processes can execute: an action with `run` (a command) is queued as a job for a pool of workers, a flow with a `condition` lets its gate decide from the item's variables, \
 a timer event closes by itself, and everything else waits for a person (a manual action, closed with state_close). \
 Each action in tracking.actions says who it waits for (`performer`), shows its `job`, and gives a `problem` when a person has to step in; job_retry, job_cancel and item_update (variables) are the ways to step in. \
-To be a worker yourself: job_claim with your pools, do what `spec.command` says (for a script task, `spec.script` is the script the command runs as $TG_SCRIPT, and the `output` you report becomes variables; \
-a job with `spec.conditions` asks for the conditions in `spec.env.TG_CONDITIONS`, a JSON object of flow id and condition text: report `output` as { flow id: true or false }; with `spec.asks` the one condition is the state's own, keyed by that word), then job_complete (exit_code, output) or job_fail. \
+Commands run on the desktop's own workers, on the owner's machine; nothing outside it takes jobs. Work done outside is modeled as an external action, which a responder claims and answers (external_*). \
+Processes belong to projects (project_list, project_create); process_create takes a `project_id`, and items may join a campaign of their project (campaign_create, `campaign_id` on item_create). \
 BPMN beyond tasks and gates executes too: sub-processes (nodes with `parent`), boundary events (`attached_to`), call activities (child items in another process), \
 message and signal events (message_publish with a `key` to pick the item and a `ttl` to keep it, signal_publish, subscription_list), event-based gates, multi-instance and loop actions, compensation, error and terminate end events, \
 event sub-processes (tracking.event_subs lists the ones that can start; event_sub_start starts one by hand), events with several definitions (`data.events`, with `parallel` when all are needed), transactions with cancel events, ad-hoc sub-processes (step_start starts one of the `steps` listed in tracking.actions), complex gates, \
@@ -42,18 +44,17 @@ meta_kinds explains the settings under `bpmn`. A state in tracking.inside only h
 
 #[derive(Clone)]
 pub struct TracegateMcp {
-    app: Arc<App>,
+    runner: Arc<dyn Runner>,
 }
 
 impl TracegateMcp {
-    pub fn new(app: Arc<App>) -> Self {
-        TracegateMcp { app }
+    pub fn new(runner: Arc<dyn Runner>) -> Self {
+        TracegateMcp { runner }
     }
 }
 
 pub fn tools() -> Vec<Tool> {
-    ops::registry()
-        .iter()
+    ops::surface()
         .map(|op| {
             let schema = op.schema.as_object().cloned().unwrap_or_default();
             let annotations = ToolAnnotations::new()
@@ -86,12 +87,12 @@ impl ServerHandler for TracegateMcp {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let Some(op) = ops::find(&request.name) else {
+        let Some(op) = ops::find_public(&request.name) else {
             return Err(McpError::invalid_params(format!("unknown tool '{}'", request.name), None));
         };
         let input = Value::Object(request.arguments.unwrap_or_default());
-        let app = self.app.clone();
-        let outcome = tokio::task::spawn_blocking(move || app.run(op.name, input, "mcp"))
+        let runner = self.runner.clone();
+        let outcome = tokio::task::spawn_blocking(move || runner.call(op.name, input, "mcp"))
             .await
             .map_err(|e| McpError::internal_error(format!("operation panicked: {e}"), None))?;
         Ok(match outcome {
@@ -103,22 +104,19 @@ impl ServerHandler for TracegateMcp {
     }
 }
 
-pub fn http_service(
-    app: Arc<App>,
-    allowed_hosts: Option<Vec<String>>,
-) -> StreamableHttpService<TracegateMcp, LocalSessionManager> {
-    let config = StreamableHttpServerConfig::default().with_max_request_body_bytes(ops::attach::MAX_DOCUMENT_BYTES * 3 / 2);
-    let config = match allowed_hosts {
-        Some(hosts) => config.with_allowed_hosts(hosts),
-        None => config.disable_allowed_hosts(),
-    };
+/// The MCP endpoint of the owner: it answers only requests addressed to a local host name.
+pub fn http_service(app: Arc<App>, allowed_hosts: Vec<String>) -> StreamableHttpService<TracegateMcp, LocalSessionManager> {
+    let config = StreamableHttpServerConfig::default()
+        .with_max_request_body_bytes(ops::attach::MAX_DOCUMENT_BYTES * 3 / 2)
+        .with_allowed_hosts(allowed_hosts);
     StreamableHttpService::new(move || Ok(TracegateMcp::new(app.clone())), Default::default(), config)
 }
 
-/// Serves MCP on stdin/stdout until the client disconnects.
-pub async fn serve_stdio(app: Arc<App>) -> anyhow::Result<()> {
+/// Serves MCP on stdin/stdout until the client disconnects. Each call goes to `runner`: for
+/// `tracegate mcp`, the desktop that owns the workspace.
+pub async fn serve_stdio(runner: Arc<dyn Runner>) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
-    let service = TracegateMcp::new(app).serve(rmcp::transport::stdio()).await?;
+    let service = TracegateMcp::new(runner).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
 }

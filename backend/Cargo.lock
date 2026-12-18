@@ -2181,7 +2181,7 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracegate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2191,7 +2191,6 @@ dependencies = [
  "chrono-tz",
  "clap",
  "fancy-regex",
- "ksni",
  "libc",
  "regex",
  "rmcp",
@@ -2205,11 +2204,54 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower-http",
+ "tracegate-types",
  "tracing",
  "tracing-subscriber",
  "ureq",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tracegate-desktop"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "ksni",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracegate",
+ "tracegate-types",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "tracegate-share"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "serde_json",
+ "tokio",
+ "tracegate-types",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
+name = "tracegate-types"
+version = "0.3.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

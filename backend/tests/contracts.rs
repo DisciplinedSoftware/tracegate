@@ -376,7 +376,7 @@ fn a_worker_reports_the_envelope_and_the_artifacts_of_a_strict_command() {
         poll: std::time::Duration::from_millis(20),
         lease_seconds: 30.0,
     };
-    let threads = worker::spawn(Arc::new(Client::Local(app.clone())), options, 1, stop.clone());
+    let threads = worker::spawn(Arc::new(Client::local(app.clone())), options, 1, stop.clone());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let done = || {
         run(&app, "job_list", json!({}))["jobs"]

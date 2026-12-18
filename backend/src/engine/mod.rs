@@ -2362,12 +2362,12 @@ impl<'a> Run<'a> {
                 }
                 bound
             }
-            None => match crate::snapshot::resolve_called(tx, target)? {
+            None => match crate::snapshot::resolve_called(tx, &self.item.process_id, target)? {
                 crate::snapshot::Called::Found(id) => id,
                 crate::snapshot::Called::Missing => {
                     return self.problem(
                         visit,
-                        format!("'{}' calls the process '{target}', which does not exist (templates cannot be called; create a process from the template).", node.label()),
+                        format!("'{}' calls the process '{target}', which does not exist in this project (a process calls processes of its own project; templates cannot be called: create a process from the template).", node.label()),
                     );
                 }
                 crate::snapshot::Called::Ambiguous(n) => {
@@ -2405,8 +2405,8 @@ impl<'a> Run<'a> {
         let given = Value::Object(if node.hands_all() { self.vars_at(visit)? } else { self.locals_at(visit)? });
         tx.execute(
             "INSERT INTO items (id, process_id, name, description, external_ref, metadata, status, created_at, updated_at,
-                                variables, parent_item_id, parent_visit_id, snapshot_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?10, 'not_started', ?6, ?6, ?7, ?8, ?9, ?11)",
+                                variables, parent_item_id, parent_visit_id, snapshot_id, campaign_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?10, 'not_started', ?6, ?6, ?7, ?8, ?9, ?11, ?12)",
             params![
                 child_id,
                 process_id,
@@ -2420,7 +2420,9 @@ impl<'a> Run<'a> {
                 // What it was given, so that only what it changed is handed back.
                 json!({ "called_with": given }).to_string(),
                 // A pinned item's called items run on the same snapshot.
-                self.item.snapshot_id
+                self.item.snapshot_id,
+                // and are part of the same campaign.
+                self.item.campaign_id
             ],
         )?;
         set_meta(self.ctx, &visit.id, |m| {
@@ -3662,7 +3664,7 @@ fn event_at_start(
 /// For every process (not template), the first start whose event definition `wanted` accepts.
 fn starts_where(ctx: &Ctx, wanted: impl Fn(&Node) -> bool) -> Result<Vec<(db::Process, Start, Node)>> {
     let mut starts = Vec::new();
-    for process in db::list_processes(ctx.tx, Some("process"))? {
+    for process in db::list_processes(ctx.tx, Some("process"), None)? {
         if let Some((start, definition)) = start_points(&process.graph).into_iter().find(|(_, d)| wanted(d)) {
             starts.push((process, start, definition));
         }

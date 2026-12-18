@@ -1329,36 +1329,3 @@ fn a_dmn_file_that_imports_another_finds_it_whichever_is_imported_first() {
     );
     assert_eq!(run(&app, "decision_get", json!({ "decision_id": "pricing" }))["imports"][0]["file"], Value::Null);
 }
-
-#[test]
-fn a_dmn_file_stored_before_imports_were_followed_is_read_again_when_the_store_is_opened() {
-    let dir = std::env::temp_dir().join(format!("tracegate-dmn-imports-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    {
-        let app = App::open(&dir).unwrap();
-        run(&app, "decision_import", json!({ "source": RATES }));
-        run(&app, "decision_import", json!({ "source": PRICING }));
-        // What the earlier version kept: no imports, and references without their namespace.
-        let changed = app
-            .db
-            .lock()
-            .unwrap()
-            .execute("UPDATE decisions SET model = replace(json_remove(model, '$.imports'), 'urn:test:rates#', '') WHERE key = 'pricing'", [])
-            .unwrap();
-        assert_eq!(changed, 1);
-        assert_eq!(
-            total(&app, json!({ "Amount": 100, "rates": { "Region": "north" } })),
-            Value::Null,
-            "read the old way, the import is not found"
-        );
-    }
-    let app = App::open(&dir).unwrap();
-    assert_eq!(total(&app, json!({ "Amount": 100, "rates": { "Region": "north" } })), json!(130));
-    assert_eq!(
-        run(&app, "decision_get", json!({ "decision_id": "pricing" }))["version"],
-        1,
-        "it is the same version of the file"
-    );
-    drop(app);
-    std::fs::remove_dir_all(&dir).ok();
-}

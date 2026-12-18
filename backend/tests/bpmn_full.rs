@@ -1198,37 +1198,6 @@ edges:
 }
 
 #[test]
-fn a_store_with_the_old_remark_is_rewritten_when_it_is_opened() {
-    let dir = std::env::temp_dir().join(format!("tracegate-remark-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let id = {
-        let app = App::open(&dir).unwrap();
-        let p = process(
-            &app,
-            "name: Old trip\nnodes:\n  - { id: box, kind: \"bpmn:subProcess\", name: Box, data: { transaction: true } }\n  - { id: a, kind: \"bpmn:task\", name: A, parent: box }\n",
-        );
-        let id = p["id"].as_str().unwrap().to_string();
-        let changed = app
-            .db
-            .lock()
-            .unwrap()
-            .execute("UPDATE processes SET graph = replace(graph, '\"transaction\":true', '\"not_executed\":\"a transaction\"') WHERE id = ?1", [&id])
-            .unwrap();
-        assert_eq!(changed, 1);
-        id
-    };
-    let app = App::open(&dir).unwrap();
-    let stored = run(&app, "process_get", json!({ "process_id": id }));
-    assert_eq!(
-        stored["graph"]["nodes"][0]["data"],
-        json!({ "transaction": true }),
-        "what the editor reads is the setting, not the remark"
-    );
-    drop(app);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn review_points_old_conditional_waits_absorbed_arrivals_idle_ad_hoc_and_cancelled_timers() {
     let app = App::temporary().unwrap();
     // An item that waited on a conditional event before conditions were watched has nothing

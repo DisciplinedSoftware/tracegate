@@ -2,10 +2,12 @@
 // indicators, driving a gate from the GUI, attaching a note, editing a diagram,
 // and following the engine: commands run by a worker, gates it decides, and the
 // manual action it stops at. The server must run with `--seed --workers 1`.
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import fs from "node:fs";
 import assert from "node:assert/strict";
 import { crossings, drawn, measure, untidy } from "./geometry.mjs";
+import { signIn } from "./desktop.mjs";
 const base = process.env.TRACEGATE_URL ?? "http://127.0.0.1:8791";
 const dir = process.env.E2E_DIR ?? ".";
 const out = `${dir}/shots/`;
@@ -16,6 +18,7 @@ const api = async (path, init) => (await fetch(`${base}/api${path}`, init)).json
 const post = (path, body) => api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 const browser = await chromium.launch({ channel: process.env.E2E_BROWSER_CHANNEL ?? "chrome", headless: true });
 const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+await signIn(ctx);
 const page = await ctx.newPage();
 const errors = [];
 page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
@@ -1074,7 +1077,7 @@ assert.deepEqual([gold.discount, gold.approver, small.discount, silver.discount,
 
 // --- decisions from a DMN file: imported on the Decisions page, tried out, named by a business-rule task
 // (The seed holds the dinner example already: importing the same file again replaces it.)
-const dinnerFile = new URL("../examples/dinner.dmn", import.meta.url).pathname;
+const dinnerFile = fileURLToPath(new URL("../examples/dinner.dmn", import.meta.url));
 const seeded = (await api("/decisions")).decisions;
 const seededDinner = seeded.find((f) => f.key === "dinner");
 assert.ok(seededDinner, "the seed holds the dinner example");

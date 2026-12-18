@@ -56,7 +56,7 @@ fn the_examples_run_with_a_worker_and_a_responder() {
         poll: std::time::Duration::from_millis(20),
         lease_seconds: 30.0,
     };
-    let threads = worker::spawn(Arc::new(Client::Local(app.clone())), options, 2, stop.clone());
+    let threads = worker::spawn(Arc::new(Client::local(app.clone())), options, 2, stop.clone());
 
     // Evidence check, pinned: each declared outcome takes its own way.
     let p = process_from(&app, "Evidence check (example)", "Checks", true);

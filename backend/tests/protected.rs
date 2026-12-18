@@ -424,7 +424,7 @@ fn a_worker_shutting_down_leaves_protected_work_unresolved() {
         poll: std::time::Duration::from_millis(20),
         lease_seconds: 30.0,
     };
-    let threads = worker::spawn(Arc::new(Client::Local(app.clone())), options, 1, stop.clone());
+    let threads = worker::spawn(Arc::new(Client::local(app.clone())), options, 1, stop.clone());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while ledger_lines(&ledger).is_empty() {
         assert!(std::time::Instant::now() < deadline, "the command did not start");

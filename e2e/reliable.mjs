@@ -1,18 +1,19 @@
-// Reliable execution against the running server, with real worker processes and a browser:
-//   node reliable.mjs <path to the tracegate binary>
-// Expects the server at TRACEGATE_URL to run with `--seed --workers 1`.
+// Reliable execution against the running desktop, with real commands and a browser:
+//   node --import ./auth.mjs reliable.mjs <path to the tracegate binary>
+// Expects the desktop at TRACEGATE_URL to run its seeded workspace with `--workers 1`, started
+// by run.sh (this check kills it and starts it again).
 //   1. Result contracts: the seeded evidence example, pinned, routes on each declared outcome.
-//   2. Protected work: a worker process killed with SIGKILL right after the side effect; nothing
-//      runs it again, its late report is only recorded, and a person confirms it with evidence.
+//   2. Protected work: the desktop killed with SIGKILL right after the side effect; started again,
+//      nothing runs it again, and a person confirms it with evidence.
 //   3. External actions: a request taken over MCP, acknowledged and answered over REST.
 //   4. The browser shows the pinned banner, the request, and the reconciliation form.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { crash, signIn, startAgain } from "./desktop.mjs";
 
 const base = process.env.TRACEGATE_URL ?? "http://127.0.0.1:8791";
 const dir = fs.realpathSync(process.env.E2E_DIR ?? ".");
@@ -51,8 +52,6 @@ const fromTemplate = async (prefix, name) => {
   assert.deepEqual(p.warnings, [], `${prefix}: ${p.warnings}`);
   return p;
 };
-const children = [];
-process.on("exit", () => children.forEach((c) => c.kill("SIGKILL")));
 
 // 1. Result contracts, pinned. -------------------------------------------------------------------
 const checks = await fromTemplate("Evidence check", "Evidence checks");
@@ -79,7 +78,7 @@ assert.equal(pinned.snapshot.graph.nodes.find((n) => n.id === "review").name, "R
 assert.equal(pinned.snapshot.processes[0].changed_since, true);
 console.log("contracts: the four declared outcomes routed by the engine, pinned items kept their diagram after an edit");
 
-// 2. Protected work: the worker dies right after the side effect. ---------------------------------
+// 2. Protected work: the desktop dies right after the side effect. ---------------------------------
 const ledger = path.join(dir, "ledger.txt");
 const marker = path.join(dir, "posted.marker");
 const pidFile = path.join(dir, "posted.pid");
@@ -99,7 +98,7 @@ const payments = await ok("POST", "/processes", {
         id: "post",
         kind: "bpmn:task",
         name: "Post payment",
-        run: { command: postCommand, pool: "pay", retries: 2, protected: true, result: { version: 1, outcomes: { posted: { exit_codes: [0] } } } },
+        run: { command: postCommand, retries: 2, protected: true, result: { version: 1, outcomes: { posted: { exit_codes: [0] } } } },
       },
       { id: "after", kind: "bpmn:task", name: "After" },
       { id: "end", kind: "bpmn:endEvent" },
@@ -112,23 +111,13 @@ const payments = await ok("POST", "/processes", {
   }),
 });
 const pay = await ok("POST", "/items", { process_id: payments.id, name: "payment-7", variables: { amount: "100" } });
-const startWorker = (name) => {
-  const log = fs.openSync(path.join(dir, `${name}.log`), "w");
-  const child = spawn(bin, ["worker", "--server", base, "--pool", "pay", "--name", name, "--poll-seconds", "0.2", "--lease-seconds", "2", "--workdir", path.join(dir, name)], {
-    stdio: ["ignore", log, log],
-  });
-  children.push(child);
-  return child;
-};
-const doomed = startWorker("pay-1");
 await until("the side effect", () => fs.existsSync(marker));
-doomed.kill("SIGKILL");
+await startAgain(await crash());
 const inDoubt = await until("the job to be in doubt", async () => {
   const jobs = (await ok("GET", `/jobs?item_id=${pay.id}`)).jobs;
   return jobs[0]?.recovery === "unresolved" && jobs[0];
 });
-// Another worker comes along, and the server is asked to retry: nothing runs it again.
-startWorker("pay-2");
+// The desktop is up again with its worker, and is asked to retry: nothing runs it again.
 const refused = await call("POST", `/jobs/${inDoubt.id}/retry`, {});
 assert.equal(refused.status, 409, JSON.stringify(refused.body));
 await sleep(3000);
@@ -136,7 +125,7 @@ assert.equal(fs.readFileSync(ledger, "utf8").trim().split("\n").length, 1, "no s
 const detail = await ok("GET", `/jobs/${inDoubt.id}`);
 assert.deepEqual(detail.recovery_actions, ["confirm", "retry", "block"]);
 assert.equal(detail.attempts[0].status, "lost");
-console.log(`protected: the worker was killed after the write; the job is in doubt (${detail.recovery_reason}), nobody ran it again`);
+console.log(`protected: the desktop was killed after the write; the job is in doubt (${detail.recovery_reason}), nobody ran it again`);
 
 // 3. External actions over MCP and REST. -------------------------------------------------------------
 const batches = await fromTemplate("External batch", "Nightly batches");
@@ -160,7 +149,9 @@ assert.ok(workers.workers.every((w) => w.running.every((r) => r.item_id !== nigh
 
 // 4. The browser: the pinned item, the request outside, the reconciliation. --------------------------
 const browser = await chromium.launch({ channel: process.env.E2E_BROWSER_CHANNEL ?? "chrome", headless: true });
-const page = await (await browser.newContext({ viewport: { width: 1600, height: 900 } })).newPage();
+const context = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+await signIn(context);
+const page = await context.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 fs.mkdirSync(path.join(dir, "shots"), { recursive: true });
@@ -263,8 +254,7 @@ assert.equal(replay.duplicate, true);
 assert.deepEqual(current(await item(night.id)), ["triage"]);
 await mcp.close();
 console.log("external: taken over MCP, acknowledged and answered, replayed over REST; the UI showed the request and settled the payment");
-children.forEach((c) => c.kill("SIGTERM"));
-// The command of the killed worker outlived it (see the README); it is stopped here, with its group.
+// The command of the killed desktop outlived it (see the README); it is stopped here, with its group.
 try {
   process.kill(-Number(fs.readFileSync(pidFile, "utf8").trim()), "SIGKILL");
 } catch {}

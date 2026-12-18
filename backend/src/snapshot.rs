@@ -132,14 +132,18 @@ pub enum Called {
 
 /// The process a call activity names: by id, else by its name if exactly one process has it.
 /// The engine and pinning share this rule.
-pub fn resolve_called(tx: &Transaction, target: &str) -> Result<Called> {
-    let by_id: Option<String> =
-        tx.query_row("SELECT id FROM processes WHERE id = ?1 AND kind = 'process'", [target], |r| r.get(0)).optional()?;
+/// The process `caller` calls by `target` (an id or a name). A process calls processes of its
+/// own project only: those of other projects are not found, by id or by name.
+pub fn resolve_called(tx: &Transaction, caller: &str, target: &str) -> Result<Called> {
+    const SAME_PROJECT: &str = "kind = 'process' AND project_id IS (SELECT project_id FROM processes WHERE id = ?1)";
+    let by_id: Option<String> = tx
+        .query_row(&format!("SELECT id FROM processes WHERE id = ?2 AND {SAME_PROJECT}"), [caller, target], |r| r.get(0))
+        .optional()?;
     if let Some(id) = by_id {
         return Ok(Called::Found(id));
     }
-    let mut stmt = tx.prepare("SELECT id FROM processes WHERE kind = 'process' AND name = ?1 COLLATE NOCASE")?;
-    let named: Vec<String> = stmt.query_map([target], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut stmt = tx.prepare(&format!("SELECT id FROM processes WHERE name = ?2 COLLATE NOCASE AND {SAME_PROJECT}"))?;
+    let named: Vec<String> = stmt.query_map([caller, target], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(match named.as_slice() {
         [one] => Called::Found(one.clone()),
         [] => Called::Missing,
@@ -196,13 +200,13 @@ pub fn pin(tx: &Transaction, root: &str) -> Result<String> {
                         process.name
                     )));
                 }
-                let why = match resolve_called(tx, target)? {
+                let why = match resolve_called(tx, &process.id, target)? {
                     Called::Found(called) => {
                         manifest.calls.insert(binding_key(&process.id, &node.id), called.clone());
                         queue.push_back(called);
                         None
                     }
-                    Called::Missing => Some(format!("the process '{target}' does not exist")),
+                    Called::Missing => Some(format!("the process '{target}' does not exist in this project")),
                     Called::Ambiguous(n) => Some(format!("{n} processes have the name '{target}'; use the id")),
                 };
                 if let Some(why) = why {

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""The tray icon of `tracegate serve --tray`, checked without a desktop.
+"""The tray icon of `tracegate --tray`, checked without a desktop.
 
 Run on a session bus of its own, so that nothing shows up on a real panel:
 
     dbus-run-session -- python3 e2e/tray.py backend/target/debug/tracegate
 
-It plays the part of the panel (the StatusNotifierWatcher the icon registers with), starts the
-server the way the desktop launcher does (`--tray --open`), and then does what a person would:
+It plays the part of the panel (the StatusNotifierWatcher the icon registers with), starts
+Tracegate the way its launcher does (`--tray`), and then does what a person would:
 starts it a second time, reads the icon and its menu, chooses "Open Tracegate" and chooses "Quit"
 while a connection to the server is still open. A stand-in for xdg-open notes what the browser was
-asked to open. All of it is done twice: with the panel there before the server, and with a panel
+asked to open: each time, a one-time sign-in link of the running desktop. All of it is done twice: with the panel there before the server, and with a panel
 that only comes up after it, as happens to a server started at login.
 """
 import socket
@@ -86,7 +86,7 @@ def check(bus, binary, work, panel):
         f.write(f'#!/bin/sh\necho "$1" >> "{opened}"\n')
     os.chmod(os.path.join(stand_in, "xdg-open"), 0o755)
     env = dict(os.environ, PATH=stand_in + os.pathsep + os.environ["PATH"])
-    launch = [binary, "--data-dir", os.path.join(work, "data"), "serve", "--addr", f"127.0.0.1:{PORT}", "--tray", "--open"]
+    launch = [binary, "--data-dir", os.path.join(work, "data"), "--addr", f"127.0.0.1:{PORT}", "--tray"]
     server = subprocess.Popen(launch, env=env, stderr=subprocess.PIPE, text=True)
 
     def asked(times):
@@ -95,7 +95,9 @@ def check(bus, binary, work, panel):
                 break
             time.sleep(0.1)
         found = open(opened).read().split() if os.path.exists(opened) else []
-        assert found == [URL] * times, f"the browser was asked for the server's address {times} time(s): {found}"
+        links = [link for link in found if link.startswith(URL + "/api/session/open?ticket=")]
+        assert len(found) == times and links == found, f"the browser was asked for a sign-in link {times} time(s): {found}"
+        assert len(set(found)) == times, "each sign-in link is a new one"
 
     try:
         assert healthy(), "the server answers"
@@ -197,7 +199,7 @@ def main():
                 check(bus, binary, work, panel)
             result["ok"] = (
                 "tray: ok (icon registered with a panel that was there and with one that came later, menu read, "
-                f"started twice, 'Open Tracegate' asked the browser for {URL}, 'Quit' stopped the server with a connection open)"
+                f"started twice, 'Open Tracegate' gave the browser a sign-in link of {URL}, 'Quit' stopped it with a connection open)"
             )
         except BaseException as e:  # reported below, on the main thread
             result["error"] = e

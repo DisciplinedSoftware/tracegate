@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import { api, type Format, type ProcessSummary } from "../api";
+import { useProject } from "../project";
 import { ErrorBox, Icon, Modal, ago } from "../util";
 
 type Start = "blank" | "template" | "file";
@@ -15,6 +16,7 @@ function CreateDialog(props: { kind: "process" | "template"; templates: ProcessS
   const navigate = useNavigate();
   const client = useQueryClient();
   const isTemplate = props.kind === "template";
+  const { projectId, project } = useProject();
   const [start, setStart] = useState<Start>(props.preset ? "template" : isTemplate || props.templates.length === 0 ? "blank" : "template");
   const [templateId, setTemplateId] = useState(props.preset ?? props.templates[0]?.id ?? "");
   const [name, setName] = useState("");
@@ -24,8 +26,13 @@ function CreateDialog(props: { kind: "process" | "template"; templates: ProcessS
 
   const create = useMutation({
     mutationFn: async () => {
-      if (start === "template") return api.processFromTemplate(templateId, name.trim(), description.trim() || undefined);
-      const base = { name: name.trim() || undefined, description: description.trim() || undefined, is_template: isTemplate };
+      if (start === "template") return api.processFromTemplate(templateId, name.trim(), description.trim() || undefined, projectId);
+      const base = {
+        name: name.trim() || undefined,
+        description: description.trim() || undefined,
+        is_template: isTemplate,
+        project_id: isTemplate ? undefined : (projectId ?? undefined),
+      };
       if (start === "file" && file) return api.processCreate({ ...base, source: await file.text(), format: formatOf(file.name) });
       return api.processCreate(base);
     },
@@ -45,6 +52,11 @@ function CreateDialog(props: { kind: "process" | "template"; templates: ProcessS
           if (ready) create.mutate();
         }}
       >
+        {!isTemplate && project && (
+          <p className="muted">
+            In the project <strong>{project.name}</strong>.
+          </p>
+        )}
         <fieldset className="choices">
           <legend>Start from</legend>
           {!isTemplate && (
@@ -104,7 +116,13 @@ function CreateDialog(props: { kind: "process" | "template"; templates: ProcessS
 
 /** List of processes or of templates, with the ways to create one. */
 export function Processes({ kind }: { kind: "process" | "template" }) {
-  const list = useQuery({ queryKey: ["processes", kind], queryFn: () => api.processes(kind) });
+  const { projectId, project } = useProject();
+  const scope = kind === "process" ? projectId : null;
+  const list = useQuery({
+    queryKey: ["processes", kind, scope],
+    queryFn: () => api.processes(kind, scope),
+    enabled: kind === "template" || !!projectId,
+  });
   const templates = useQuery({ queryKey: ["processes", "template"], queryFn: () => api.processes("template") });
   const [dialog, setDialog] = useState<{ kind: "process" | "template"; preset?: string } | null>(null);
   const isTemplate = kind === "template";
@@ -116,8 +134,8 @@ export function Processes({ kind }: { kind: "process" | "template" }) {
           <h1>{isTemplate ? "Templates" : "Processes"}</h1>
           <p className="muted">
             {isTemplate
-              ? "Reusable process definitions. Create a process from one, then adapt it to the project."
-              : "Each process is a mapped workflow that items are tracked through."}
+              ? "Reusable process definitions, shared by all projects. Create a process from one, then adapt it to the project."
+              : `Each process is a mapped workflow that items are tracked through. These are the processes of ${project?.name ?? "this project"}.`}
           </p>
         </div>
         <button className="btn primary" onClick={() => setDialog({ kind })}>

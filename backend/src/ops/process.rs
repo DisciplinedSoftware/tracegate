@@ -251,6 +251,7 @@ struct ProcessSummary {
     source_id: Option<String>,
     created_at: String,
     updated_at: String,
+    project_id: Option<String>,
     node_count: usize,
     pin_items: bool,
     item_count: i64,
@@ -258,9 +259,9 @@ struct ProcessSummary {
     items_completed: i64,
 }
 
-fn summaries(ctx: &Ctx, kind: Option<&str>) -> Result<Vec<ProcessSummary>> {
+fn summaries(ctx: &Ctx, kind: Option<&str>, project_id: Option<&str>) -> Result<Vec<ProcessSummary>> {
     let mut out = Vec::new();
-    for p in db::list_processes(ctx.tx, kind)? {
+    for p in db::list_processes(ctx.tx, kind, project_id)? {
         let (total, running, done): (i64, i64, i64) = ctx.tx.query_row(
             "SELECT COUNT(*), COALESCE(SUM(status = 'in_progress'), 0), COALESCE(SUM(status = 'completed'), 0) FROM items WHERE process_id = ?1",
             [&p.id],
@@ -277,6 +278,7 @@ fn summaries(ctx: &Ctx, kind: Option<&str>) -> Result<Vec<ProcessSummary>> {
             source_id: p.source_id,
             created_at: p.created_at,
             updated_at: p.updated_at,
+            project_id: p.project_id,
             item_count: total,
             items_in_progress: running,
             items_completed: done,
@@ -345,6 +347,8 @@ fn meta_kinds(_: &Ctx, _: Empty) -> Result<Value> {
 struct ListInput {
     /// `process` (default), `template` or `all`.
     kind: Option<String>,
+    /// Only the processes of this project.
+    project_id: Option<String>,
 }
 
 fn process_list(ctx: &Ctx, input: ListInput) -> Result<Value> {
@@ -353,11 +357,11 @@ fn process_list(ctx: &Ctx, input: ListInput) -> Result<Value> {
         k @ ("process" | "template") => Some(k),
         other => return Err(AppError::invalid(format!("kind '{other}' is not valid: use process, template or all"))),
     };
-    Ok(json!({ "processes": summaries(ctx, kind)? }))
+    Ok(json!({ "processes": summaries(ctx, kind, input.project_id.as_deref())? }))
 }
 
 fn template_list(ctx: &Ctx, _: Empty) -> Result<Value> {
-    Ok(json!({ "templates": summaries(ctx, Some("template"))? }))
+    Ok(json!({ "templates": summaries(ctx, Some("template"), None)? }))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -366,9 +370,11 @@ struct CreateInput {
     /// Required unless `source` carries a name.
     name: Option<String>,
     description: Option<String>,
-    /// Create a template instead of a process.
+    /// Create a template instead of a process. Templates belong to the workspace, not to a project.
     #[serde(default)]
     is_template: bool,
+    /// The project the process goes to. Default: the workspace's default project.
+    project_id: Option<String>,
     /// Copy the diagram, notes and documents of this template (or process).
     template_id: Option<String>,
     /// The diagram as structured data.
@@ -388,7 +394,19 @@ struct CreateInput {
 }
 
 /// Copies a definition, including its definition-level notes and documents.
-fn copy_definition(ctx: &Ctx, from: &Process, kind: &str, name: String, description: String) -> Result<Process> {
+fn copy_definition(
+    ctx: &Ctx,
+    from: &Process,
+    kind: &str,
+    project_id: Option<&str>,
+    name: String,
+    description: String,
+) -> Result<Process> {
+    let project_id = match kind {
+        "template" if project_id.is_some() => return Err(AppError::invalid("a template belongs to no project")),
+        "template" => None,
+        _ => Some(db::project_for_new_process(ctx.tx, project_id)?),
+    };
     let at = now();
     let p = Process {
         id: new_id(if kind == "template" { "tpl" } else { "prc" }),
@@ -401,6 +419,7 @@ fn copy_definition(ctx: &Ctx, from: &Process, kind: &str, name: String, descript
         updated_at: at.clone(),
         graph: from.graph.clone(),
         pin_items: from.pin_items,
+        project_id,
     };
     db::insert_process(ctx.tx, &p)?;
     ctx.tx.execute(
@@ -439,7 +458,7 @@ fn process_create(ctx: &Ctx, input: CreateInput) -> Result<ProcessView> {
         let from = db::load_process(ctx.tx, template_id)?;
         let name = input.name.unwrap_or_else(|| from.name.clone());
         let description = input.description.unwrap_or_else(|| from.description.clone());
-        let p = copy_definition(ctx, &from, kind, name, description)?;
+        let p = copy_definition(ctx, &from, kind, input.project_id.as_deref(), name, description)?;
         return view(ctx, p, vec![]);
     }
     let (mut name, mut description, mut graph, mut warnings) =
@@ -456,6 +475,11 @@ fn process_create(ctx: &Ctx, input: CreateInput) -> Result<ProcessView> {
     }
     let name = name.filter(|n| !n.trim().is_empty()).ok_or_else(|| AppError::invalid("name is required"))?;
     graph.normalize()?;
+    let project_id = match kind {
+        "template" if input.project_id.is_some() => return Err(AppError::invalid("a template belongs to no project")),
+        "template" => None,
+        _ => Some(db::project_for_new_process(ctx.tx, input.project_id.as_deref())?),
+    };
     let at = now();
     let p = Process {
         id: new_id(if input.is_template { "tpl" } else { "prc" }),
@@ -468,6 +492,7 @@ fn process_create(ctx: &Ctx, input: CreateInput) -> Result<ProcessView> {
         updated_at: at,
         graph,
         pin_items: input.pin_items.unwrap_or(false),
+        project_id,
     };
     db::insert_process(ctx.tx, &p)?;
     ctx.touch(Some(&p.id), None);
@@ -478,6 +503,8 @@ fn process_create(ctx: &Ctx, input: CreateInput) -> Result<ProcessView> {
 #[serde(deny_unknown_fields)]
 struct FromTemplateInput {
     template_id: String,
+    /// The project the process goes to. Default: the workspace's default project.
+    project_id: Option<String>,
     /// Defaults to the template's name.
     name: Option<String>,
     description: Option<String>,
@@ -487,7 +514,7 @@ fn process_create_from_template(ctx: &Ctx, input: FromTemplateInput) -> Result<P
     let from = db::load_process(ctx.tx, &input.template_id)?;
     let name = input.name.unwrap_or_else(|| from.name.clone());
     let description = input.description.unwrap_or_else(|| from.description.clone());
-    let p = copy_definition(ctx, &from, "process", name, description)?;
+    let p = copy_definition(ctx, &from, "process", input.project_id.as_deref(), name, description)?;
     view(ctx, p, vec![])
 }
 
@@ -504,7 +531,7 @@ fn template_create_from_process(ctx: &Ctx, input: ToTemplateInput) -> Result<Pro
     let from = db::load_process(ctx.tx, &input.process_id)?;
     let name = input.name.unwrap_or_else(|| format!("{} template", from.name));
     let description = input.description.unwrap_or_else(|| from.description.clone());
-    let p = copy_definition(ctx, &from, "template", name, description)?;
+    let p = copy_definition(ctx, &from, "template", None, name, description)?;
     view(ctx, p, vec![])
 }
 

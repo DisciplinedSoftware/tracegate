@@ -11,6 +11,33 @@ use crate::error::{AppError, Result};
 use crate::model::Graph;
 
 const SCHEMA: &str = r#"
+-- The workspace this store holds: one row. Its id is also in workspace.json beside the database.
+CREATE TABLE IF NOT EXISTS workspace (
+    id                 TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    default_project_id TEXT NOT NULL,
+    created_at         TEXT NOT NULL
+);
+-- Projects own process definitions, items, executions and reports. Ids never change; a project
+-- is archived, never deleted, so that its history stays.
+CREATE TABLE IF NOT EXISTS projects (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    archived_at TEXT
+);
+-- A campaign groups related runs (items) of one project for reporting.
+CREATE TABLE IF NOT EXISTS campaigns (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL REFERENCES projects(id),
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS campaigns_project ON campaigns(project_id);
 CREATE TABLE IF NOT EXISTS processes (
     id          TEXT PRIMARY KEY,
     kind        TEXT NOT NULL CHECK (kind IN ('process', 'template')),
@@ -20,8 +47,13 @@ CREATE TABLE IF NOT EXISTS processes (
     version     INTEGER NOT NULL DEFAULT 1,
     source_id   TEXT,
     created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    pin_items    INTEGER NOT NULL DEFAULT 0,
+    -- The project the process belongs to. Templates belong to the workspace's library (NULL).
+    project_id  TEXT REFERENCES projects(id),
+    CHECK (kind = 'template' OR project_id IS NOT NULL)
 );
+CREATE INDEX IF NOT EXISTS processes_project ON processes(project_id);
 CREATE TABLE IF NOT EXISTS items (
     id           TEXT PRIMARY KEY,
     process_id   TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
@@ -33,8 +65,16 @@ CREATE TABLE IF NOT EXISTS items (
     created_at   TEXT NOT NULL,
     started_at   TEXT,
     completed_at TEXT,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    variables    TEXT NOT NULL DEFAULT '{}',
+    parent_item_id TEXT,
+    parent_visit_id TEXT,
+    outcome      TEXT NOT NULL DEFAULT '',
+    snapshot_id  TEXT,
+    -- The campaign this run is part of, if any: a campaign of the process's project.
+    campaign_id  TEXT REFERENCES campaigns(id)
 );
+CREATE INDEX IF NOT EXISTS items_campaign ON items(campaign_id);
 CREATE INDEX IF NOT EXISTS items_process ON items(process_id);
 -- Append-only log of every state an item entered. Current state, traversed
 -- path and rework counts are all derived from it.
@@ -55,7 +95,9 @@ CREATE TABLE IF NOT EXISTS visits (
     start_actor   TEXT NOT NULL DEFAULT '',
     close_actor   TEXT NOT NULL DEFAULT '',
     outcome       TEXT NOT NULL DEFAULT '[]',
-    outcome_label TEXT NOT NULL DEFAULT ''
+    outcome_label TEXT NOT NULL DEFAULT '',
+    scope_id     TEXT,
+    meta         TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS visits_item ON visits(item_id, seq);
 CREATE TABLE IF NOT EXISTS notes (
@@ -87,7 +129,9 @@ CREATE TABLE IF NOT EXISTS documents (
     size        INTEGER,
     sha256      TEXT,
     author      TEXT NOT NULL DEFAULT '',
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    job_id       TEXT,
+    attempt_id   TEXT
 );
 CREATE INDEX IF NOT EXISTS documents_process ON documents(process_id, scope);
 CREATE INDEX IF NOT EXISTS documents_item ON documents(item_id);
@@ -118,7 +162,15 @@ CREATE TABLE IF NOT EXISTS jobs (
     exit_code       INTEGER,
     error           TEXT NOT NULL DEFAULT '',
     output          TEXT NOT NULL DEFAULT '{}',
-    log_document_id TEXT
+    log_document_id TEXT,
+    operation_id TEXT,
+    attempt_id   TEXT,
+    inputs       TEXT,
+    fingerprint  TEXT,
+    requires     TEXT NOT NULL DEFAULT '[]',
+    recovery     TEXT NOT NULL DEFAULT '',
+    recovery_reason TEXT NOT NULL DEFAULT '',
+    outcome      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS jobs_item ON jobs(item_id, created_at);
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, pool, created_at);
@@ -318,14 +370,50 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 "#;
 
+/// What `workspace.json` says a store is. A data directory without it, or with another format or
+/// version, is refused and left as it is.
+pub const STORE_FORMAT: &str = "tracegate-workspace";
+pub const STORE_VERSION: u32 = 1;
+/// The file beside the database that names the store's format.
+pub const MARKER_FILE: &str = "workspace.json";
+/// The file whose lock says which process owns the store.
+pub const LOCK_FILE: &str = "owner.lock";
+/// SQLite `application_id` of a Tracegate workspace database ("TGW1").
+const APPLICATION_ID: i32 = 0x5447_5731;
+
+/// Another process owns this data directory: only one Tracegate runs a workspace at a time.
+#[derive(Debug, thiserror::Error)]
+#[error("another Tracegate already runs the workspace in {}", .0.display())]
+pub struct StoreBusy(pub PathBuf);
+
+/// The data directory holds something this version does not read. Nothing in it was changed.
+#[derive(Debug, thiserror::Error)]
+#[error("{} {reason}. Nothing in it was changed; choose another data directory.", dir.display())]
+pub struct StoreIncompatible {
+    pub dir: PathBuf,
+    pub reason: String,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct Marker {
+    format: String,
+    version: u32,
+    workspace_id: String,
+    created_at: String,
+}
+
 pub struct App {
     pub db: Mutex<Connection>,
     pub data_dir: PathBuf,
+    /// The workspace this store holds.
+    pub workspace_id: String,
     /// How long a message nobody waits for is kept when its sender does not say (seconds).
     /// Zero, the default: it is not kept.
     pub message_ttl: f64,
     /// Set for throwaway stores: the data directory is deleted when the store is dropped.
     temporary: bool,
+    /// Held for as long as the store is open: no other process can open it meanwhile.
+    _lock: Option<std::fs::File>,
 }
 
 impl Drop for App {
@@ -336,102 +424,171 @@ impl Drop for App {
     }
 }
 
+/// Files that may be in a directory that holds no store yet.
+fn is_bookkeeping(name: &std::ffi::OsStr) -> bool {
+    name == LOCK_FILE || name == "owner.json"
+}
+
+fn read_marker(dir: &Path) -> anyhow::Result<Option<Marker>> {
+    let path = dir.join(MARKER_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let incompatible = |reason: String| StoreIncompatible { dir: dir.to_path_buf(), reason };
+    let marker: Marker =
+        serde_json::from_str(&text).map_err(|e| incompatible(format!("has a {MARKER_FILE} that cannot be read ({e})")))?;
+    if marker.format != STORE_FORMAT {
+        return Err(incompatible(format!("holds a '{}', not a Tracegate workspace", marker.format)).into());
+    }
+    if marker.version != STORE_VERSION {
+        return Err(incompatible(format!(
+            "holds a workspace of store version {}, and this Tracegate reads version {STORE_VERSION} only",
+            marker.version
+        ))
+        .into());
+    }
+    Ok(Some(marker))
+}
+
+/// Refuses a directory that holds anything but a workspace: notably the store of an earlier
+/// Tracegate, which is neither read nor changed.
+fn refuse_foreign(dir: &Path) -> anyhow::Result<()> {
+    if dir.join(MARKER_FILE).exists() {
+        return Ok(());
+    }
+    let incompatible = |reason: &str| StoreIncompatible { dir: dir.to_path_buf(), reason: reason.into() };
+    if dir.join("tracegate.db").exists() {
+        return Err(
+            incompatible("holds the store of an earlier Tracegate (0.2 or before), which this version does not read").into()
+        );
+    }
+    if std::fs::read_dir(dir)?.flatten().any(|e| !is_bookkeeping(&e.file_name())) {
+        return Err(incompatible("is not empty and holds no Tracegate workspace").into());
+    }
+    Ok(())
+}
+
+/// Writes a file so that a reader sees either nothing or all of it.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes)?;
+    std::fs::File::open(&temporary)?.sync_all()?;
+    std::fs::rename(&temporary, path)
+}
+
 impl App {
+    /// Opens the workspace in `data_dir`, creating it when the directory is missing or empty.
+    /// The calling process owns it until the `App` is dropped: opening it again meanwhile, here
+    /// or in any other process, fails with [`StoreBusy`]. A directory that holds anything else
+    /// fails with [`StoreIncompatible`] and is left untouched.
     pub fn open(data_dir: &Path) -> anyhow::Result<App> {
+        std::fs::create_dir_all(data_dir)?;
+        refuse_foreign(data_dir)?;
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join(LOCK_FILE))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(StoreBusy(data_dir.to_path_buf()).into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        // Owned now: look again, another process may have created the workspace meanwhile.
+        refuse_foreign(data_dir)?;
+        let marker = match read_marker(data_dir)? {
+            Some(marker) => marker,
+            None => {
+                let marker =
+                    Marker { format: STORE_FORMAT.into(), version: STORE_VERSION, workspace_id: new_id("ws"), created_at: now() };
+                write_atomically(&data_dir.join(MARKER_FILE), serde_json::to_string_pretty(&marker)?.as_bytes())?;
+                marker
+            }
+        };
         std::fs::create_dir_all(data_dir.join("blobs"))?;
         let conn = Connection::open(data_dir.join("tracegate.db"))?;
+        let application_id: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        if application_id != 0 && application_id != APPLICATION_ID {
+            return Err(StoreIncompatible {
+                dir: data_dir.to_path_buf(),
+                reason: "has a database that is not a Tracegate workspace".into(),
+            }
+            .into());
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        Self::init(conn, data_dir.to_path_buf(), false)
+        let app = Self::init(conn, data_dir.to_path_buf(), &marker.workspace_id, false, Some(lock))?;
+        app.recover_after_restart()?;
+        Ok(app)
     }
 
     /// Throwaway store for tests: in-memory database, blobs in a fresh temp directory.
     pub fn temporary() -> anyhow::Result<App> {
         let dir = std::env::temp_dir().join(format!("tracegate-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("blobs"))?;
-        Self::init(Connection::open_in_memory()?, dir, true)
+        Self::init(Connection::open_in_memory()?, dir, &new_id("ws"), true, None)
     }
 
-    fn init(conn: Connection, data_dir: PathBuf, temporary: bool) -> anyhow::Result<App> {
+    fn init(
+        conn: Connection,
+        data_dir: PathBuf,
+        workspace_id: &str,
+        temporary: bool,
+        lock: Option<std::fs::File>,
+    ) -> anyhow::Result<App> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+        conn.pragma_update(None, "user_version", STORE_VERSION)?;
         conn.execute_batch(SCHEMA)?;
-        // Columns added after the first release: a store created by an older version gains them here.
-        let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> {
-            conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2", [table, column], |r| r.get::<_, i64>(0))
-                .map(|n| n > 0)
-        };
-        for (table, column, definition) in [
-            ("items", "variables", "TEXT NOT NULL DEFAULT '{}'"),
-            // Call activities: the item and state that sent this item through its process.
-            ("items", "parent_item_id", "TEXT"),
-            ("items", "parent_visit_id", "TEXT"),
-            // How a completed item ended when not by reaching its end: cancelled, error.
-            ("items", "outcome", "TEXT NOT NULL DEFAULT ''"),
-            // The sub-process, multi-instance or compensation state a state runs inside.
-            ("visits", "scope_id", "TEXT"),
-            ("visits", "meta", "TEXT NOT NULL DEFAULT '{}'"),
-            // Pinned executions: the snapshot the item runs on (NULL: the live definitions).
-            ("items", "snapshot_id", "TEXT"),
-            // Items this process creates by itself (timer, message, signal, condition starts) are pinned.
-            ("processes", "pin_items", "INTEGER NOT NULL DEFAULT 0"),
-            // The logical action a command job performs: the same across its retries, new for a new visit.
-            ("jobs", "operation_id", "TEXT"),
-            // The attempt running now (a new one at each claim).
-            ("jobs", "attempt_id", "TEXT"),
-            // Protected jobs: the variables the command was queued with, kept for every attempt,
-            // and the SHA-256 of the command and those variables.
-            ("jobs", "inputs", "TEXT"),
-            ("jobs", "fingerprint", "TEXT"),
-            // What a worker must support to be given the job: result_contract, protected.
-            ("jobs", "requires", "TEXT NOT NULL DEFAULT '[]'"),
-            // Protected jobs whose outcome is in doubt: unresolved, then confirmed, retry_authorized or blocked.
-            ("jobs", "recovery", "TEXT NOT NULL DEFAULT ''"),
-            ("jobs", "recovery_reason", "TEXT NOT NULL DEFAULT ''"),
-            // The outcome of the result contract the job ended with.
-            ("jobs", "outcome", "TEXT NOT NULL DEFAULT ''"),
-            // Documents a worker uploaded for one attempt of a job, which its result may cite as evidence.
-            ("documents", "job_id", "TEXT"),
-            ("documents", "attempt_id", "TEXT"),
-        ] {
-            if !has_column(table, column)? {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;
-            }
-        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS visits_scope ON visits(scope_id); CREATE INDEX IF NOT EXISTS items_parent ON items(parent_item_id);
              CREATE INDEX IF NOT EXISTS items_snapshot ON items(snapshot_id);",
         )?;
-        // Sub-processes stored before their kind was executed carried a remark; they get the setting instead.
-        let stored: Vec<(String, String)> = {
-            let mut stmt = conn.prepare("SELECT id, graph FROM processes WHERE graph LIKE '%\"not_executed\"%'")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        for (id, text) in stored {
-            let Ok(mut graph) = serde_json::from_str::<crate::model::Graph>(&text) else { continue };
-            let mut changed = false;
-            for node in graph.nodes.iter_mut() {
-                changed |= node.migrate();
+        let stored: Option<String> = conn.query_row("SELECT id FROM workspace", [], |r| r.get(0)).optional()?;
+        match stored {
+            Some(id) if id != workspace_id => {
+                return Err(StoreIncompatible {
+                    dir: data_dir,
+                    reason: format!("has a database of workspace {id}, but its {MARKER_FILE} names {workspace_id}"),
+                }
+                .into());
             }
-            if changed {
-                conn.execute("UPDATE processes SET graph = ?2 WHERE id = ?1", params![id, serde_json::to_string(&graph)?])?;
-            }
-        }
-        // DMN files stored before the files they import were followed were read without their
-        // imports: they are read again from their XML, so that they need not be imported again.
-        let stored: Vec<(String, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, source FROM decisions WHERE source LIKE '%import%' AND json_extract(model, '$.imports') IS NULL",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        for (id, source) in stored {
-            if let Ok((model, _)) = crate::dmn::import(&source)
-                && model.get("imports").is_some()
-            {
-                conn.execute("UPDATE decisions SET model = ?2 WHERE id = ?1", params![id, model.to_string()])?;
+            Some(_) => {}
+            None => {
+                // A new workspace starts with one project, which new processes go to unless told otherwise.
+                let (project, at) = (new_id("prj"), now());
+                conn.execute(
+                    "INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, 'First project', ?2, ?2)",
+                    params![project, at],
+                )?;
+                conn.execute(
+                    "INSERT INTO workspace (id, name, default_project_id, created_at) VALUES (?1, 'Workspace', ?2, ?3)",
+                    params![workspace_id, project, at],
+                )?;
             }
         }
-        Ok(App { db: Mutex::new(conn), data_dir, message_ttl: 0.0, temporary })
+        Ok(App {
+            db: Mutex::new(conn),
+            data_dir,
+            workspace_id: workspace_id.to_string(),
+            message_ttl: 0.0,
+            temporary,
+            _lock: lock,
+        })
+    }
+
+    /// The store was owned by a process that is gone (it stopped, or crashed): nothing of its
+    /// runs any more, so the commands it was running are lost now rather than when their lease
+    /// runs out. The engine's next tick handles them as it handles any lost attempt: ordinary
+    /// commands are queued again, protected ones wait for someone to reconcile them.
+    fn recover_after_restart(&self) -> anyhow::Result<()> {
+        let conn = self.db.lock().map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+        let n = conn.execute(
+            "UPDATE jobs SET lease_until = '1970-01-01T00:00:00.000Z' WHERE status = 'running' AND kind = 'command'",
+            [],
+        )?;
+        if n > 0 {
+            tracing::info!("{n} command(s) were running when Tracegate last stopped; they are handled as lost");
+        }
+        Ok(())
     }
 
     pub fn blob_path(&self, document_id: &str) -> PathBuf {
@@ -486,9 +643,12 @@ pub struct Process {
     /// Items this process creates by itself (timer, message, signal and condition starts) run on a
     /// snapshot of its definitions taken when they are created. Items created by a call can ask for it.
     pub pin_items: bool,
+    /// The project the process belongs to; `None` for a template (the workspace's library).
+    pub project_id: Option<String>,
 }
 
-const PROCESS_COLS: &str = "id, kind, name, description, version, source_id, created_at, updated_at, graph, pin_items";
+const PROCESS_COLS: &str =
+    "id, kind, name, description, version, source_id, created_at, updated_at, graph, pin_items, project_id";
 
 fn process_from_row(r: &Row) -> rusqlite::Result<Process> {
     let graph: String = r.get(8)?;
@@ -503,6 +663,7 @@ fn process_from_row(r: &Row) -> rusqlite::Result<Process> {
         updated_at: r.get(7)?,
         graph: serde_json::from_str(&graph).unwrap_or_default(),
         pin_items: r.get::<_, i64>(9)? != 0,
+        project_id: r.get(10)?,
     })
 }
 
@@ -512,18 +673,19 @@ pub fn load_process(tx: &Transaction, id: &str) -> Result<Process> {
         .ok_or_else(|| AppError::not_found("process", id))
 }
 
-pub fn list_processes(tx: &Transaction, kind: Option<&str>) -> Result<Vec<Process>> {
+pub fn list_processes(tx: &Transaction, kind: Option<&str>, project_id: Option<&str>) -> Result<Vec<Process>> {
     let mut stmt = tx.prepare(&format!(
-        "SELECT {PROCESS_COLS} FROM processes WHERE (?1 IS NULL OR kind = ?1) ORDER BY name COLLATE NOCASE, created_at"
+        "SELECT {PROCESS_COLS} FROM processes WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR project_id = ?2)
+         ORDER BY name COLLATE NOCASE, created_at"
     ))?;
-    let rows = stmt.query_map([kind], process_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = stmt.query_map(params![kind, project_id], process_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
 pub fn insert_process(tx: &Transaction, p: &Process) -> Result<()> {
     tx.execute(
-        "INSERT INTO processes (id, kind, name, description, graph, version, source_id, created_at, updated_at, pin_items)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO processes (id, kind, name, description, graph, version, source_id, created_at, updated_at, pin_items, project_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             p.id,
             p.kind,
@@ -534,7 +696,8 @@ pub fn insert_process(tx: &Transaction, p: &Process) -> Result<()> {
             p.source_id,
             p.created_at,
             p.updated_at,
-            p.pin_items
+            p.pin_items,
+            p.project_id
         ],
     )?;
     crate::engine::sync_schedules(tx, p)
@@ -579,10 +742,12 @@ pub struct Item {
     pub outcome: String,
     /// The snapshot of definitions this item runs on; `None`: the live definitions.
     pub snapshot_id: Option<String>,
+    /// The campaign this run is part of, if any.
+    pub campaign_id: Option<String>,
 }
 
 const ITEM_COLS: &str = "id, process_id, name, description, external_ref, metadata, status, created_at, started_at, completed_at, updated_at, variables, \
-     parent_item_id, parent_visit_id, outcome, snapshot_id";
+     parent_item_id, parent_visit_id, outcome, snapshot_id, campaign_id";
 
 fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
     let metadata: String = r.get(5)?;
@@ -606,6 +771,7 @@ fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
         parent_visit_id: r.get(13)?,
         outcome: r.get(14)?,
         snapshot_id: r.get(15)?,
+        campaign_id: r.get(16)?,
     })
 }
 
@@ -1110,4 +1276,24 @@ pub struct AttachmentCount {
     pub process_documents: i64,
     pub item_notes: i64,
     pub item_documents: i64,
+}
+
+/// The project new processes go to when none is named.
+pub fn default_project_id(tx: &Transaction) -> Result<String> {
+    Ok(tx.query_row("SELECT default_project_id FROM workspace", [], |r| r.get(0))?)
+}
+
+/// The project a new process goes to: the one named, which must be open, or the default one.
+pub fn project_for_new_process(tx: &Transaction, project_id: Option<&str>) -> Result<String> {
+    let id = match project_id {
+        Some(id) => id.to_string(),
+        None => default_project_id(tx)?,
+    };
+    let archived: Option<Option<String>> =
+        tx.query_row("SELECT archived_at FROM projects WHERE id = ?1", [&id], |r| r.get(0)).optional()?;
+    match archived {
+        None => Err(AppError::not_found("project", &id)),
+        Some(Some(_)) => Err(AppError::conflict(format!("project '{id}' is archived: nothing new goes into it"))),
+        Some(None) => Ok(id),
+    }
 }

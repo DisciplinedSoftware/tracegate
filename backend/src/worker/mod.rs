@@ -1,11 +1,9 @@
 //! The worker: takes jobs from the engine, runs their commands, reports back.
 //!
-//! The same loop runs in two places. Inside the server (`tracegate serve
-//! --workers N`) it calls the operations directly. As its own process
-//! (`tracegate worker --server URL`) it calls them over REST, so it can run on
-//! any machine that reaches the server: the laptop that holds the code, or one
-//! VM of many. Either way it uses only `job_claim`, `job_heartbeat`,
-//! `job_complete`, `job_fail` and `document_add`.
+//! Workers run inside the desktop that owns the workspace, on threads of its process, and
+//! call the operations directly. Commands therefore run on the owner's machine, as the owner.
+//! There are no remote workers: nothing outside this process can take a job. A worker uses only
+//! `job_claim`, `job_heartbeat`, `job_complete`, `job_fail` and `document_add`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -21,98 +19,30 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Map, Value, json};
 
 use crate::db::App;
-use crate::ops::{self, attach::MAX_DOCUMENT_BYTES, job::MAX_LOG_BYTES};
+use crate::ops::{attach::MAX_DOCUMENT_BYTES, job::MAX_LOG_BYTES};
 
 pub mod tree;
 
-/// How the worker reaches the engine.
-pub enum Client {
-    /// In the same process, on the same data directory.
-    Local(Arc<App>),
-    /// Over the REST API of a Tracegate server.
-    Remote { base: String, token: Option<String>, agent: ureq::Agent },
-}
+/// How the worker reaches the engine: in the same process, on the same store.
+pub struct Client(pub Arc<App>);
 
 pub struct CallError {
-    /// HTTP status (or its equivalent for a local call). `None` when the server could not be reached.
+    /// HTTP status equivalent of the failure.
     pub status: Option<u16>,
     pub message: String,
 }
 
 impl Client {
-    pub fn remote(server: &str, token: Option<String>) -> Client {
-        let config =
-            ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(120))).build();
-        Client::Remote { base: server.trim_end_matches('/').to_string(), token, agent: config.into() }
+    pub fn local(app: Arc<App>) -> Client {
+        Client(app)
     }
 
-    /// Calls one operation by name. Over HTTP the route comes from the same registry the server uses.
+    /// Calls one operation by name.
     pub fn call(&self, name: &str, input: Value) -> Result<Value, CallError> {
-        match self {
-            Client::Local(app) => {
-                app.run(name, input, "worker").map_err(|e| CallError { status: Some(e.status()), message: e.to_string() })
-            }
-            Client::Remote { base, token, agent } => {
-                let op = ops::find(name)
-                    .ok_or_else(|| CallError { status: Some(404), message: format!("unknown operation '{name}'") })?;
-                let mut body = input.as_object().cloned().unwrap_or_default();
-                let mut path = String::new();
-                for part in op.path.split('/').filter(|p| !p.is_empty()) {
-                    path.push('/');
-                    match part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
-                        Some(param) => path.push_str(body.remove(param).as_ref().and_then(Value::as_str).unwrap_or_default()),
-                        None => path.push_str(part),
-                    }
-                }
-                let url = format!("{base}/api{path}");
-                let unreachable = |e: ureq::Error| CallError { status: None, message: format!("{url}: {e}") };
-                let mut request = match op.method {
-                    "POST" => agent.post(&url),
-                    other => {
-                        return Err(CallError {
-                            status: Some(400),
-                            message: format!("the worker does not call {other} operations"),
-                        });
-                    }
-                };
-                if let Some(t) = token {
-                    request = request.header("authorization", format!("Bearer {t}"));
-                }
-                let mut response = request.send_json(Value::Object(body)).map_err(unreachable)?;
-                let status = response.status().as_u16();
-                let value: Value = response.body_mut().read_json().unwrap_or(Value::Null);
-                if (200..300).contains(&status) {
-                    Ok(value)
-                } else {
-                    let message =
-                        value["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("HTTP {status}"));
-                    Err(CallError { status: Some(status), message })
-                }
-            }
-        }
+        self.0.run(name, input, "worker").map_err(|e| CallError { status: Some(e.status()), message: e.to_string() })
     }
 
-    /// What the server says about itself (`GET /api/health`). Always fine for a local client.
-    pub fn health(&self) -> Result<Value, CallError> {
-        match self {
-            Client::Local(_) => Ok(json!({ "status": "ok", "token_required": true })),
-            Client::Remote { base, agent, .. } => {
-                let url = format!("{base}/api/health");
-                let mut response =
-                    agent.get(&url).call().map_err(|e| CallError { status: None, message: format!("{url}: {e}") })?;
-                let status = response.status().as_u16();
-                match response.body_mut().read_json::<Value>() {
-                    Ok(v) if status == 200 && v["name"] == "tracegate" => Ok(v),
-                    _ => Err(CallError {
-                        status: Some(status),
-                        message: format!("{url} is not a Tracegate server (HTTP {status})"),
-                    }),
-                }
-            }
-        }
-    }
-
-    /// For results that must not be lost: tries again while the server cannot be reached.
+    /// For results that must not be lost: tries again while the store is busy.
     fn call_patiently(&self, name: &str, input: Value, stop: &AtomicBool) -> Result<Value, CallError> {
         let mut wait = Duration::from_secs(1);
         loop {
@@ -142,18 +72,6 @@ pub struct WorkerOptions {
     pub lease_seconds: f64,
 }
 
-/// Whether a server URL points at this machine itself.
-pub fn is_local_server(server: &str) -> bool {
-    let rest = server.split_once("://").map(|(_, r)| r).unwrap_or(server);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.rsplit_once(':').map(|(h, _)| h).unwrap_or(host_port),
-    };
-    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
 pub fn host_name() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -167,26 +85,12 @@ pub fn host_name() -> String {
 pub fn run(client: &Client, options: &WorkerOptions, stop: &AtomicBool) {
     let host = host_name();
     let mut unreachable = false;
-    // A server older than result contracts does not know `capabilities` (and has no such jobs).
-    let mut plain = false;
     while !stop.load(Ordering::Relaxed) {
-        let mut input = json!({
+        let input = json!({
             "worker": options.name, "pools": options.pools, "lease_seconds": options.lease_seconds,
-            "host": host, "version": env!("CARGO_PKG_VERSION"),
+            "host": host, "version": env!("CARGO_PKG_VERSION"), "capabilities": CAPABILITIES,
         });
-        if !plain {
-            input["capabilities"] = json!(CAPABILITIES);
-        }
         let claim = client.call("job_claim", input);
-        if let Err(e) = &claim
-            && !plain
-            && e.status == Some(400)
-            && e.message.contains("capabilities")
-        {
-            tracing::info!("the server does not know worker capabilities; asking for plain jobs only");
-            plain = true;
-            continue;
-        }
         match claim {
             Ok(v) if v["job"].is_object() => {
                 unreachable = false;
@@ -620,26 +524,5 @@ fn still_ours(client: &Client, job_id: &str, token: &str) -> Option<bool> {
         Ok(v) => Some(v["continue"] != json!(false)),
         Err(e) if e.status == Some(404) => Some(false),
         Err(_) => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_local_server;
-
-    #[test]
-    fn tells_local_servers_from_others() {
-        for local in ["http://127.0.0.1:8787", "http://localhost:8787/", "https://LOCALHOST", "http://[::1]:8787", "127.0.0.1:1"]
-        {
-            assert!(is_local_server(local), "{local}");
-        }
-        for other in [
-            "https://tracegate.example.org",
-            "http://10.0.0.5:8787",
-            "http://localhost.example.org",
-            "http://127.0.0.1@evil.example",
-        ] {
-            assert!(!is_local_server(other), "{other}");
-        }
     }
 }

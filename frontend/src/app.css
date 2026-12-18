@@ -90,6 +90,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 .topbar nav a.active { background: var(--accent-soft); color: var(--accent); }
 .actor { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); }
 .actor input { width: 130px; }
+.project-switch { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); }
+.project-switch select { max-width: 200px; color: var(--text); }
 main { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 
 /* ---------------------------------------------------------------- forms */

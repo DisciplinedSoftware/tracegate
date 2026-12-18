@@ -19,7 +19,7 @@ pub fn ops() -> Vec<Op> {
             "report_overview",
             "GET",
             "/reports/overview",
-            "Status report across all items (or one process): where each item is, since when, progress, rework loops taken, and counts per status.",
+            "Status report across all items (or one project, or one process): where each item is, since when, progress, rework loops taken, and counts per status.",
             report_overview,
         ),
         op(
@@ -44,12 +44,16 @@ pub fn ops() -> Vec<Op> {
 struct OverviewInput {
     /// Limit the report to one process.
     process_id: Option<String>,
+    /// Limit the report to the processes of one project.
+    project_id: Option<String>,
 }
 
 fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
     let at = now();
-    let processes: HashMap<String, db::Process> =
-        db::list_processes(ctx.tx, Some("process"))?.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let processes: HashMap<String, db::Process> = db::list_processes(ctx.tx, Some("process"), input.project_id.as_deref())?
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
     let mut rows = Vec::new();
     let mut by_status: BTreeMap<String, i64> =
         [("not_started", 0), ("in_progress", 0), ("completed", 0)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();

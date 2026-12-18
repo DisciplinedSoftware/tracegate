@@ -201,6 +201,8 @@ struct CreateInput {
     /// SHA-256. Later edits then change only items created after them. Refused when a reference
     /// cannot be resolved without doubt. Default: the process's `pin_items` setting (false).
     pin: Option<bool>,
+    /// The campaign this run is part of: a campaign of the process's project.
+    campaign_id: Option<String>,
     /// Who registers the item, for the audit log.
     #[allow(dead_code)] // recorded by the audit log from the raw input
     actor: Option<String>,
@@ -216,6 +218,20 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
     }
     if input.name.trim().is_empty() {
         return Err(AppError::invalid("name is required"));
+    }
+    if let Some(campaign_id) = &input.campaign_id {
+        let project: Option<String> =
+            ctx.tx.query_row("SELECT project_id FROM campaigns WHERE id = ?1", [campaign_id], |r| r.get(0)).optional()?;
+        match project {
+            None => return Err(AppError::not_found("campaign", campaign_id)),
+            Some(project) if Some(&project) != p.project_id.as_ref() => {
+                return Err(AppError::invalid(format!(
+                    "campaign '{campaign_id}' belongs to another project than the process '{}'",
+                    p.name
+                )));
+            }
+            Some(_) => {}
+        }
     }
     let at = now();
     let mut item = Item {
@@ -235,10 +251,11 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
         parent_visit_id: None,
         outcome: String::new(),
         snapshot_id: if input.pin.unwrap_or(p.pin_items) { Some(crate::snapshot::pin(ctx.tx, &p.id)?) } else { None },
+        campaign_id: input.campaign_id,
     };
     ctx.tx.execute(
-        "INSERT INTO items (id, process_id, name, description, external_ref, metadata, status, created_at, updated_at, variables, snapshot_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO items (id, process_id, name, description, external_ref, metadata, status, created_at, updated_at, variables, snapshot_id, campaign_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             item.id,
             item.process_id,
@@ -250,7 +267,8 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
             item.created_at,
             item.updated_at,
             item.variables.to_string(),
-            item.snapshot_id
+            item.snapshot_id,
+            item.campaign_id
         ],
     )?;
     ctx.touch(Some(&p.id), Some(&item.id));

@@ -10,7 +10,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLATFORM=$1
 BINARY=$2
 OUT=$3
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/backend/Cargo.toml" | head -1)
+VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$ROOT/backend/Cargo.toml" | head -1)
 NAME="tracegate-$VERSION-$PLATFORM"
 [ -f "$ROOT/frontend/dist/index.html" ] || { echo "build the web UI first (frontend: npm run build)" >&2; exit 1; }
 [ -f "$BINARY" ] || { echo "no binary at $BINARY" >&2; exit 1; }
@@ -26,9 +26,12 @@ cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/$NAME/"
 cat > "$STAGE/$NAME/START.txt" <<TXT
 Tracegate $VERSION ($PLATFORM), a release candidate. Not signed.
 
-Run the server with the web UI and the example templates, its data in ./tracegate-data:
-  ./tracegate serve --static-dir ui --seed          (Windows: tracegate.exe serve --static-dir ui --seed)
-then open http://127.0.0.1:8787. Add --workers 1 to let it run the commands of executable actions.
+Start it, with the example templates the first time:
+  ./tracegate --seed          (Windows: tracegate.exe --seed)
+It opens Tracegate in the browser, signed in, and runs the commands of executable actions on this
+machine, as you. Its workspace is in your application data (~/.local/share/tracegate/workspace,
+~/Library/Application Support/Tracegate/workspace, %LOCALAPPDATA%\Tracegate\workspace); it does
+not open the data directory of a version before 0.3. Run ./tracegate again to open it once more.
 See README.md.
 TXT
 cd "$STAGE"

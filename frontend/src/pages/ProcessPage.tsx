@@ -5,12 +5,13 @@ import CodeMirror from "@uiw/react-codemirror";
 import { json } from "@codemirror/lang-json";
 import { xml } from "@codemirror/lang-xml";
 import { yaml } from "@codemirror/lang-yaml";
-import { ApiError, api, type Format, type GEdge, type GNode, type Graph, type Meta, type Process, type RunSpec, type Side } from "../api";
+import { ApiError, api, type Campaign, type Format, type GEdge, type GNode, type Graph, type Meta, type Process, type RunSpec, type Side } from "../api";
 import { Attachments } from "../components/Attachments";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { edgeLanguage, roles, timerDuration } from "../diagram/performer";
 import { isExpanded, removeNode } from "../diagram/structure";
 import { CallFields, ComplexGateFields, ContractFields, DataObjectFields, DecisionFields, EventFields, EventGateFields, ExternalFields, Field, MappingFields, ReceiveFields, RepeatFields, ScriptFields, SendFields, SplitField, SubProcessFields } from "./BpmnFields";
+import { useProject } from "../project";
 import { ErrorBox, Icon, ItemPill, Modal, ago, duration, errorText, parseValue } from "../util";
 
 type SaveState = "saved" | "dirty" | "saving" | "conflict" | "error";
@@ -948,11 +949,49 @@ function CodeTab(props: {
 
 // ------------------------------------------------------------------ items
 
+/** The campaign a new item joins: none, one of the project's, or a new one. */
+function CampaignPicker(props: { projectId: string; campaigns: Campaign[]; value: string; onChange: (id: string) => void }) {
+  const client = useQueryClient();
+  const add = useMutation({
+    mutationFn: (name: string) => api.campaignCreate(props.projectId, name),
+    onSuccess: (c) => {
+      void client.invalidateQueries({ queryKey: ["campaigns", props.projectId] });
+      props.onChange(c.id);
+    },
+  });
+  return (
+    <select
+      value={props.value}
+      aria-label="Campaign"
+      title="A campaign groups related runs for reporting"
+      onChange={(e) => {
+        if (e.target.value !== "+") return props.onChange(e.target.value);
+        const name = window.prompt("Name of the new campaign")?.trim();
+        if (name) add.mutate(name);
+      }}
+    >
+      <option value="">No campaign</option>
+      {props.campaigns.map((c) => (
+        <option key={c.id} value={c.id}>
+          {c.name}
+        </option>
+      ))}
+      <option value="+">New campaign…</option>
+    </select>
+  );
+}
+
 function ItemsTab({ process }: { process: Process }) {
   const client = useQueryClient();
   const items = useQuery({ queryKey: ["items", process.id], queryFn: () => api.items(process.id), refetchInterval: 8_000 });
   const [name, setName] = useState("");
   const [ref, setRef] = useState("");
+  const [campaignId, setCampaignId] = useState("");
+  const campaigns = useQuery({
+    queryKey: ["campaigns", process.project_id],
+    queryFn: () => api.campaigns(process.project_id!),
+    enabled: !!process.project_id,
+  });
   // What the commands of the process expect, by name, then whatever else the person adds.
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [extra, setExtra] = useState<{ key: string; value: string }[]>([]);
@@ -964,7 +1003,13 @@ function ItemsTab({ process }: { process: Process }) {
   };
   const create = useMutation({
     mutationFn: () =>
-      api.itemCreate({ process_id: process.id, name: name.trim(), external_ref: ref.trim() || undefined, variables: variables() }),
+      api.itemCreate({
+        process_id: process.id,
+        name: name.trim(),
+        external_ref: ref.trim() || undefined,
+        variables: variables(),
+        campaign_id: campaignId || undefined,
+      }),
     onSuccess: () => {
       setName("");
       setRef("");
@@ -987,6 +1032,14 @@ function ItemsTab({ process }: { process: Process }) {
         <div className="inline-form">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Item name, e.g. solver-core" aria-label="Item name" />
           <input value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Reference (repository URL…), optional" aria-label="External reference" />
+          {process.project_id && (
+            <CampaignPicker
+              projectId={process.project_id}
+              campaigns={campaigns.data ?? []}
+              value={campaignId}
+              onChange={setCampaignId}
+            />
+          )}
           <button className="btn primary" disabled={!name.trim() || create.isPending}>
             <Icon name="plus" /> Register item
           </button>
@@ -1182,11 +1235,14 @@ function CopyDialog(props: { process: Process; mode: "template" | "instantiate";
   const navigate = useNavigate();
   const client = useQueryClient();
   const toTemplate = props.mode === "template";
+  const { projectId } = useProject();
   const [name, setName] = useState(toTemplate ? `${props.process.name} template` : "");
   const copy = useMutation({
     mutationFn: async () => {
       await props.flush();
-      return toTemplate ? api.templateFromProcess(props.process.id, name.trim()) : api.processFromTemplate(props.process.id, name.trim());
+      return toTemplate
+        ? api.templateFromProcess(props.process.id, name.trim())
+        : api.processFromTemplate(props.process.id, name.trim(), undefined, projectId);
     },
     onSuccess: (p) => {
       void client.invalidateQueries({ queryKey: ["processes"] });

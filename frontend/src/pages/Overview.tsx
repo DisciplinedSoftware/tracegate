@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
+import { useProject } from "../project";
 import { api, type Delivery, type OverviewRow, type Receiver, type StateRef, type Variables, type Workers } from "../api";
 import { ErrorBox, Icon, ItemPill, Modal, Spinner, ago, duration, useActor } from "../util";
 
@@ -309,12 +310,20 @@ export function Overview() {
   const [processId, setProcessId] = useState("");
   const [status, setStatus] = useState("");
   const [search, setSearch] = useState("");
+  const { projectId } = useProject();
   const overview = useQuery({
-    queryKey: ["overview", processId],
-    queryFn: () => api.overview(processId || undefined),
+    queryKey: ["overview", processId, projectId],
+    queryFn: () => api.overview(processId || undefined, projectId),
     refetchInterval: 8_000,
+    enabled: !!projectId,
   });
-  const processes = useQuery({ queryKey: ["processes", "process"], queryFn: () => api.processes("process") });
+  const processes = useQuery({
+    queryKey: ["processes", "process", projectId],
+    queryFn: () => api.processes("process", projectId),
+    enabled: !!projectId,
+  });
+  // A process of another project is not one to filter on once the project changes.
+  useEffect(() => setProcessId(""), [projectId]);
   const workers = useQuery({ queryKey: ["workers"], queryFn: api.workers, refetchInterval: 8_000 });
   const [attention, setAttention] = useState(false);
   const [sending, setSending] = useState(false);

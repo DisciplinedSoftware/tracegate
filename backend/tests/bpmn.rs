@@ -723,54 +723,6 @@ edges:
     );
 }
 
-/// A store from the previous version, with an item in the middle of a process, keeps working.
-#[test]
-fn opens_a_store_from_the_previous_version_with_an_item_under_way() {
-    let dir = std::env::temp_dir().join(format!("tracegate-prev-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    {
-        let old = rusqlite::Connection::open(dir.join("tracegate.db")).unwrap();
-        old.execute_batch(
-            "CREATE TABLE processes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
-                 graph TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, source_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE items (id TEXT PRIMARY KEY, process_id TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE, name TEXT NOT NULL,
-                 description TEXT NOT NULL DEFAULT '', external_ref TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}',
-                 status TEXT NOT NULL CHECK (status IN ('not_started', 'in_progress', 'completed')), created_at TEXT NOT NULL,
-                 started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL, variables TEXT NOT NULL DEFAULT '{}');
-             CREATE TABLE visits (id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
-                 node_id TEXT NOT NULL, node_name TEXT NOT NULL, node_kind TEXT NOT NULL, via_edge_id TEXT, from_visit_id TEXT,
-                 status TEXT NOT NULL CHECK (status IN ('pending', 'waiting', 'active', 'closed')), entered_at TEXT NOT NULL,
-                 started_at TEXT, closed_at TEXT, started_by TEXT, start_actor TEXT NOT NULL DEFAULT '',
-                 close_actor TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '[]', outcome_label TEXT NOT NULL DEFAULT '');
-             INSERT INTO processes VALUES ('prc_old', 'process', 'Old', '',
-                 '{\"nodes\":[{\"id\":\"a\",\"kind\":\"bpmn:task\",\"name\":\"A\"},{\"id\":\"s\",\"kind\":\"bpmn:subProcess\",\"name\":\"Plain sub-process\"},{\"id\":\"w\",\"kind\":\"bpmn:intermediateEvent\",\"name\":\"Wait\",\"data\":{\"event_type\":\"message\"}}],
-                   \"edges\":[{\"id\":\"e1\",\"kind\":\"bpmn:sequenceFlow\",\"source\":\"a\",\"target\":\"s\"},{\"id\":\"e2\",\"kind\":\"bpmn:sequenceFlow\",\"source\":\"s\",\"target\":\"w\"}]}',
-                 1, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
-             INSERT INTO items VALUES ('itm_old', 'prc_old', 'kept', '', '', '{}', 'in_progress', '2026-01-01T00:00:00.000Z',
-                 '2026-01-01T00:00:00.000Z', NULL, '2026-01-01T00:00:00.000Z', '{\"x\":1}');
-             INSERT INTO visits VALUES ('vis_old', 'itm_old', 1, 'a', 'A', 'bpmn:task', NULL, NULL, 'active', '2026-01-01T00:00:00.000Z',
-                 '2026-01-01T00:00:00.000Z', NULL, 'automatic', '', '', '[]', '');",
-        )
-        .unwrap();
-    }
-    for _ in 0..2 {
-        let app = App::open(&dir).unwrap();
-        assert_eq!(current(&app, "itm_old"), ["A"]);
-    }
-    let app = App::open(&dir).unwrap();
-    // A sub-process without inner steps and a message event without a message name behave as before:
-    // each is one state that a person closes.
-    assert_eq!(names(&run(&app, "state_close", json!({ "item_id": "itm_old" }))["tracking"]["current"]), ["Plain sub-process"]);
-    assert_eq!(names(&run(&app, "state_close", json!({ "item_id": "itm_old" }))["tracking"]["current"]), ["Wait"]);
-    let done = run(&app, "state_close", json!({ "item_id": "itm_old" }));
-    assert_eq!(
-        (done["status"].as_str(), done["outcome"].as_str(), done["variables"]["x"].as_i64()),
-        (Some("completed"), Some(""), Some(1))
-    );
-    drop(app);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 #[test]
 fn layout_puts_inner_steps_inside_their_sub_process_and_boundary_events_on_the_border() {
     let app = App::temporary().unwrap();
@@ -845,7 +797,7 @@ fn the_module_checks_example_runs() {
         poll: std::time::Duration::from_millis(20),
         lease_seconds: 30.0,
     };
-    let threads = worker::spawn(Arc::new(Client::Local(app.clone())), options, 2, stop.clone());
+    let threads = worker::spawn(Arc::new(Client::local(app.clone())), options, 2, stop.clone());
     let wait_for = |what: &str, done: &dyn Fn() -> bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !done() {

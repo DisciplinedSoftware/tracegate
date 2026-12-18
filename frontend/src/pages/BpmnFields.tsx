@@ -495,7 +495,14 @@ export function EventGateFields({ node, incoming, onNode }: { node: GNode; incom
 
 export function CallFields({ node, processId, onNode }: { node: GNode; processId: string; onNode: (change: Partial<GNode>) => void }) {
   const set = dataSetter(node, onNode);
-  const processes = useQuery({ queryKey: ["processes", "process"], queryFn: () => api.processes("process") });
+  // A process calls processes of its own project only.
+  const self = useQuery({ queryKey: ["process", processId], queryFn: () => api.process(processId) });
+  const projectId = self.data?.project_id ?? null;
+  const processes = useQuery({
+    queryKey: ["processes", "process", projectId],
+    queryFn: () => api.processes("process", projectId),
+    enabled: !!projectId,
+  });
   const called = text(node.data?.called_process).trim();
   const known = (processes.data ?? []).filter((p) => p.id !== processId);
   const listed = known.some((p) => p.name === called || p.id === called);

@@ -8,6 +8,7 @@ import { chromium } from "playwright-core";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import assert from "node:assert/strict";
+import { signIn } from "./desktop.mjs";
 const require = createRequire(import.meta.url);
 const base = process.env.TRACEGATE_URL ?? "http://127.0.0.1:8791";
 const out = `${process.env.E2E_DIR ?? "."}/shots/modeler/`;
@@ -15,7 +16,9 @@ fs.mkdirSync(out, { recursive: true });
 const api = async (path) => (await fetch(`${base}/api${path}`)).json();
 
 const browser = await chromium.launch({ channel: process.env.E2E_BROWSER_CHANNEL ?? "chrome", headless: true });
-const page = await (await browser.newContext({ viewport: { width: 1600, height: 900 } })).newPage();
+const context = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+await signIn(context);
+const page = await context.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 await page.setContent('<!doctype html><html><body style="margin:0"><div id="canvas" style="width:1600px;height:900px"></div></body></html>');

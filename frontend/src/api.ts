@@ -264,6 +264,31 @@ export interface ProcessSummary {
   items_completed: number;
   /** New items run on a snapshot of the definitions they were started with. */
   pin_items: boolean;
+  /** The project the process belongs to; null for a template. */
+  project_id: string | null;
+}
+
+/** A project: it owns its processes and their items. Its id never changes. */
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
+  process_count: number;
+  item_count: number;
+}
+
+/** A campaign groups related runs of one project for reporting. */
+export interface Campaign {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  item_count?: number;
 }
 
 /** Where a text is written: the point, and which point of the text's box sits there (`top`: the middle of its upper edge). */
@@ -303,6 +328,8 @@ export interface Process {
   graph: Graph;
   /** New items run on a snapshot of the definitions they were started with. */
   pin_items: boolean;
+  /** The project the process belongs to; null for a template. */
+  project_id: string | null;
   resolved: Record<string, Resolved>;
   warnings: string[];
   rework_edges: string[];
@@ -875,8 +902,8 @@ export class ApiError extends Error {
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
-// A server started with --token answers 401 until the browser holds its session cookie.
-// Whoever shows the token prompt registers here.
+// The desktop answers 401 until the browser holds the session cookie of its current run (it
+// gets one from the sign-in link the desktop opens). Whoever shows the sign-in prompt registers here.
 let unauthorized: () => void = () => {};
 export function onUnauthorized(listener: () => void): () => void {
   unauthorized = listener;
@@ -930,13 +957,25 @@ export interface Target {
 export const api = {
   meta: () => call<Meta>("GET", "/meta/kinds"),
 
-  processes: (kind: "process" | "template" | "all") =>
-    call<{ processes: ProcessSummary[] }>("GET", "/processes", undefined, { kind }).then((r) => r.processes),
+  projects: () => call<{ projects: Project[]; default_project_id: string }>("GET", "/projects"),
+  projectCreate: (name: string, description?: string) => call<Project>("POST", "/projects", { name, description }),
+  projectUpdate: (id: string, body: { name?: string; description?: string; archived?: boolean }) =>
+    call<Project>("PATCH", `/projects/${id}`, body),
+  campaigns: (projectId: string) =>
+    call<{ campaigns: Campaign[] }>("GET", `/projects/${projectId}/campaigns`).then((r) => r.campaigns),
+  campaignCreate: (projectId: string, name: string) => call<Campaign>("POST", `/projects/${projectId}/campaigns`, { name }),
+
+  /** Processes of one project (templates belong to none). */
+  processes: (kind: "process" | "template" | "all", projectId?: string | null) =>
+    call<{ processes: ProcessSummary[] }>("GET", "/processes", undefined, { kind, project_id: projectId ?? undefined }).then(
+      (r) => r.processes,
+    ),
   process: (id: string) => call<Process>("GET", `/processes/${id}`),
   processCreate: (body: {
     name?: string;
     description?: string;
     is_template?: boolean;
+    project_id?: string;
     template_id?: string;
     source?: string;
     format?: Format;
@@ -959,8 +998,8 @@ export const api = {
   processDrawing: (graph: Graph) => call<Drawing>("POST", "/drawing", { graph }),
   templateFromProcess: (id: string, name?: string) =>
     call<Process>("POST", `/processes/${id}/template`, { name }),
-  processFromTemplate: (templateId: string, name: string, description?: string) =>
-    call<Process>("POST", `/templates/${templateId}/processes`, { name, description }),
+  processFromTemplate: (templateId: string, name: string, description?: string, projectId?: string | null) =>
+    call<Process>("POST", `/templates/${templateId}/processes`, { name, description, project_id: projectId ?? undefined }),
   processReport: (id: string) => call<ProcessReport>("GET", `/reports/processes/${id}`),
 
   items: (processId?: string) =>
@@ -975,6 +1014,8 @@ export const api = {
     start?: boolean;
     /** Run on a snapshot of the definitions. Default: the process's pin_items. */
     pin?: boolean;
+    /** A campaign of the process's project. */
+    campaign_id?: string;
   }) => call<ItemView>("POST", "/items", body),
   /** `variables` are merged into the item's; a null value removes one. Waiting gates are decided again. */
   itemUpdate: (id: string, body: { name?: string; description?: string; external_ref?: string; variables?: Variables; actor?: string }) =>
@@ -1045,5 +1086,6 @@ export const api = {
   documentDelete: (id: string) => call<unknown>("DELETE", `/documents/${id}`),
   documentUrl: (doc: Doc) => (doc.kind === "link" ? (doc.url ?? "#") : `/api/documents/${doc.id}/content`),
 
-  overview: (processId?: string) => call<Overview>("GET", "/reports/overview", undefined, { process_id: processId }),
+  overview: (processId?: string, projectId?: string | null) =>
+    call<Overview>("GET", "/reports/overview", undefined, { process_id: processId, project_id: projectId ?? undefined }),
 };

@@ -1,0 +1,322 @@
+//! The Tracegate desktop: owns one workspace on this machine and runs everything for it.
+//!
+//! `tracegate` opens the workspace (creating it on first use), runs its engine clock and its
+//! workers in this process, serves the UI, the REST API and MCP on a loopback address, and
+//! shows the UI. Only one process owns a workspace: started again while it runs, `tracegate`
+//! only shows the running one. When it stops, nothing of Tracegate keeps running.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use tracegate::db::{App, StoreBusy};
+use tracegate::http::{self, HttpOptions};
+use tracegate::owner::{self, OwnerClient, OwnerInfo};
+use tracegate::worker::{self, Client, WorkerOptions};
+
+mod shell;
+mod tray;
+
+use shell::{BrowserShell, Shell};
+
+#[derive(Parser)]
+#[command(name = "tracegate", version, about = "Map a process, track items through its gates, keep the trace.")]
+struct Cli {
+    /// Where the workspace is kept: its database, documents and evidence. Default: Tracegate's
+    /// folder in this user's application data.
+    #[arg(long, env = "TRACEGATE_DATA_DIR", global = true)]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    desktop: DesktopArgs,
+}
+
+#[derive(Args, Clone)]
+struct DesktopArgs {
+    /// Loopback address to serve the UI, the API and MCP on. When the port is taken, another
+    /// free one is used. Tracegate never listens on other addresses.
+    #[arg(long, env = "TRACEGATE_ADDR", default_value = "127.0.0.1:8787")]
+    addr: SocketAddr,
+    /// Directory with the built UI. Default: `ui` beside the program.
+    #[arg(long, env = "TRACEGATE_UI_DIR")]
+    ui: Option<PathBuf>,
+    /// How many commands of executable actions may run at the same time, on this machine, as
+    /// the current user.
+    #[arg(long, default_value_t = 2)]
+    workers: usize,
+    /// Pools the workers serve. Repeatable. Default: `default`. `*` serves every pool.
+    #[arg(long = "pool")]
+    pools: Vec<String>,
+    /// Where each command gets its scratch directory. Default: <data-dir>/work.
+    #[arg(long)]
+    workdir: Option<PathBuf>,
+    /// How long a message nobody waits for is kept for whoever comes to wait, when its sender
+    /// does not say (`30s`, `10m`, `PT1H`). Default: it is not kept.
+    #[arg(long, env = "TRACEGATE_MESSAGE_TTL")]
+    message_ttl: Option<String>,
+    /// Add the example templates when they are missing.
+    #[arg(long)]
+    seed: bool,
+    /// Show an icon in the tray: its menu opens the UI and stops Tracegate. Linux desktops only.
+    #[arg(long)]
+    tray: bool,
+    /// Do not show the UI on start (for a start at login, or under a test).
+    #[arg(long)]
+    no_open: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// MCP on stdin/stdout for clients that start a program. It works through the Tracegate
+    /// that runs this workspace, which must be started first.
+    Mcp,
+    /// Add the example templates when they are missing. Needs the workspace not to be running.
+    Seed,
+    /// Print the OpenAPI description of the local REST API.
+    Openapi,
+}
+
+/// Tracegate's folder in this user's application data.
+fn default_data_dir() -> PathBuf {
+    let env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA").or_else(|| env("APPDATA")).map(|d| d.join("Tracegate"))
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library/Application Support/Tracegate"))
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("tracegate"))
+    };
+    base.unwrap_or_else(|| PathBuf::from(".")).join("workspace")
+}
+
+/// The built UI: the one named, or `ui` beside the program.
+fn ui_dir(named: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(dir) = named {
+        if !dir.join("index.html").exists() {
+            anyhow::bail!("{} has no index.html; build the UI first (npm run build in frontend/)", dir.display());
+        }
+        return Ok(Some(dir));
+    }
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ui")));
+    Ok(beside.filter(|d| d.join("index.html").exists()))
+}
+
+/// Resolves on Ctrl-C or, on Unix, when the process is asked to terminate (logout, shutdown).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// A fresh access token for one run: 256 random bits.
+fn new_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+/// Removes `owner.json` when the owner stops, however it stops.
+struct Advertised(PathBuf);
+impl Drop for Advertised {
+    fn drop(&mut self) {
+        owner::remove_owner_info(&self.0);
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Logs go to stderr: in `mcp` mode stdout carries the protocol.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "tracegate=info,tower_http=warn".into()),
+        )
+        .init();
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    match cli.command {
+        Some(Command::Openapi) => {
+            println!("{}", serde_json::to_string_pretty(&tracegate::ops::openapi())?);
+            Ok(())
+        }
+        Some(Command::Mcp) => {
+            let owner = OwnerClient::find(&data_dir).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no Tracegate runs the workspace in {}: start Tracegate first, then connect again",
+                    data_dir.display()
+                )
+            })?;
+            tracing::info!("MCP on stdio, through the Tracegate at {}", owner.base);
+            tracegate::mcp::serve_stdio(Arc::new(owner)).await
+        }
+        Some(Command::Seed) => {
+            let app = open_or_explain(&data_dir)?;
+            seed(&app)
+        }
+        None => desktop(data_dir, cli.desktop).await,
+    }
+}
+
+fn seed(app: &App) -> anyhow::Result<()> {
+    for name in tracegate::seed::seed(app).map_err(|e| anyhow::anyhow!("{e}"))? {
+        tracing::info!("added example template '{name}'");
+    }
+    Ok(())
+}
+
+fn open_or_explain(data_dir: &Path) -> anyhow::Result<App> {
+    App::open(data_dir).map_err(|e| {
+        if e.downcast_ref::<StoreBusy>().is_some() { anyhow::anyhow!("{e}: stop it first, or do this from its UI") } else { e }
+    })
+}
+
+async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
+    if !args.addr.ip().is_loopback() {
+        anyhow::bail!("{} is not a loopback address: Tracegate serves this machine only", args.addr);
+    }
+    let shell: Arc<dyn Shell> = Arc::new(BrowserShell);
+    let mut app = match App::open(&data_dir) {
+        Ok(app) => app,
+        Err(e) if e.downcast_ref::<StoreBusy>().is_some() => {
+            // Started again while it runs (a second click on the launcher): the running one is shown.
+            let owner = OwnerClient::find(&data_dir)
+                .ok_or_else(|| anyhow::anyhow!("{e}, but it does not answer yet; try again in a moment"))?;
+            tracing::info!("Tracegate already runs this workspace at {}", owner.base);
+            if !args.no_open {
+                shell.show(&owner.sign_in_link().map_err(|e| anyhow::anyhow!("{e}"))?);
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(text) = args.message_ttl.as_deref() {
+        app.message_ttl = tracegate::model::parse_duration_seconds(&serde_json::Value::String(text.to_string()))
+            .filter(|s| *s >= 0.0)
+            .ok_or_else(|| anyhow::anyhow!("--message-ttl '{text}' is not a duration such as 30s, 10m or PT1H"))?;
+    }
+    let app = Arc::new(app);
+    if args.seed {
+        seed(&app)?;
+    }
+    let static_dir = ui_dir(args.ui.clone())?;
+    if static_dir.is_none() {
+        tracing::warn!("no built UI beside the program and none named with --ui: only the API and MCP are served");
+    }
+    let listener = match tokio::net::TcpListener::bind(args.addr).await {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let any = SocketAddr::new(args.addr.ip(), 0);
+            tracing::info!("{} is taken; using another free port", args.addr);
+            tokio::net::TcpListener::bind(any).await.map_err(|e| anyhow::anyhow!("cannot listen on {any}: {e}"))?
+        }
+        Err(e) => return Err(anyhow::anyhow!("cannot listen on {}: {e}", args.addr)),
+    };
+    let addr = listener.local_addr()?;
+    let url = format!("http://{addr}");
+    let token = new_token();
+    let stop = Arc::new(AtomicBool::new(false));
+    // The engine's clock: timers, schedules, and jobs whose worker went away.
+    let clock = {
+        let (app, stop) = (app.clone(), stop.clone());
+        std::thread::Builder::new().name("clock".into()).spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Err(e) = app.tick() {
+                    tracing::warn!("engine clock: {e}");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })?
+    };
+    let options = WorkerOptions {
+        name: "desktop".into(),
+        pools: if args.pools.is_empty() { vec!["default".into()] } else { args.pools.clone() },
+        workdir: args.workdir.clone().unwrap_or_else(|| data_dir.join("work")),
+        poll: Duration::from_millis(500),
+        lease_seconds: 60.0,
+    };
+    tracing::info!(
+        "{} worker(s) for pool(s) {}: commands of executable actions run on this machine, as this user",
+        args.workers,
+        options.pools.join(", ")
+    );
+    let workers = worker::spawn(Arc::new(Client::local(app.clone())), options, args.workers, stop.clone());
+    let router = http::router(app.clone(), HttpOptions { static_dir, token: token.clone() });
+    owner::write_owner_info(
+        &data_dir,
+        &OwnerInfo {
+            pid: std::process::id(),
+            url: url.clone(),
+            token: token.clone(),
+            workspace_id: app.workspace_id.clone(),
+            started_at: tracegate::db::now(),
+        },
+    )?;
+    let advertised = Advertised(data_dir.clone());
+    tracing::info!("Tracegate runs the workspace in {} at {url} (API /api, MCP /mcp)", data_dir.display());
+    // Shows the UI signed in: a fresh one-time link each time.
+    let open: tray::Open = {
+        let (shell, data_dir) = (shell.clone(), data_dir.clone());
+        Arc::new(move || match OwnerClient::find(&data_dir).map(|o| o.sign_in_link()) {
+            Some(Ok(link)) => shell.show(&link),
+            Some(Err(e)) => tracing::warn!("cannot open the UI: {e}"),
+            None => tracing::warn!("cannot open the UI: Tracegate does not answer"),
+        })
+    };
+    let quit = Arc::new(tokio::sync::Notify::new());
+    let _shown = if args.tray {
+        match tray::show(url.clone(), open.clone(), quit.clone()).await {
+            Ok(shown) => Some(shown),
+            Err(e) => {
+                tracing::warn!("no tray icon: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if !args.no_open {
+        // Asked once the server accepts connections, from a thread: the link is made over the API.
+        let open = open.clone();
+        tokio::task::spawn_blocking(move || open());
+    }
+    let (asked, was_asked) = tokio::sync::oneshot::channel::<()>();
+    let stopped = async move {
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = quit.notified() => tracing::info!("stopped from the tray"),
+        }
+        let _ = asked.send(());
+    };
+    // Asked to stop, it finishes what it is answering. A connection that stays open beyond that
+    // (a stream someone listens on) does not keep it alive for long.
+    let patience = async {
+        if was_asked.await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        served = axum::serve(listener, router).with_graceful_shutdown(stopped) => served?,
+        _ = patience => tracing::info!("connections still open after 3 seconds were dropped"),
+    }
+    tracing::info!("stopping: running commands are ended and handed back");
+    stop.store(true, Ordering::Relaxed);
+    for t in workers {
+        let _ = t.join();
+    }
+    let _ = clock.join();
+    drop(advertised);
+    Ok(())
+}

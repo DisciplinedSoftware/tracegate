@@ -33,32 +33,36 @@ pub fn ops() -> Vec<Op> {
             "job_claim",
             "POST",
             "/jobs/claim",
-            "For workers: take the oldest queued job of the given pools. Returns the command to run with the item's variables and a token for reporting back, or job=null when there is no work. For a script task, `spec.script` is the script: write it to a file and run `spec.command` with the environment variable TG_SCRIPT set to that file's path. A job with `spec.conditions` evaluates conditions written in a scripting language for a gate: run it the same way (its script reads `spec.env.TG_CONDITIONS`, a JSON object of flow id and condition text), or work the conditions out yourself, and report `output` as { flow id: true or false }. With `spec.asks` the job asks for a condition of the state itself (`loop`, `completion` or `event:<part>`): the object in TG_CONDITIONS and the output are keyed by that word instead of a flow id.",
+            "For the desktop's own workers: take the oldest queued job of the given pools. Returns the command to run with the item's variables and a token for reporting back, or job=null when there is no work. For a script task, `spec.script` is the script: write it to a file and run `spec.command` with the environment variable TG_SCRIPT set to that file's path. A job with `spec.conditions` evaluates conditions written in a scripting language for a gate: run it the same way (its script reads `spec.env.TG_CONDITIONS`, a JSON object of flow id and condition text), or work the conditions out yourself, and report `output` as { flow id: true or false }. With `spec.asks` the job asks for a condition of the state itself (`loop`, `completion` or `event:<part>`): the object in TG_CONDITIONS and the output are keyed by that word instead of a flow id.",
             job_claim,
         )
-        .quiet(),
+        .quiet()
+        .internal(),
         op(
             "job_heartbeat",
             "POST",
             "/jobs/{job_id}/heartbeat",
-            "For workers: say the job is still running, which extends its lease. `continue` is false when the job was cancelled or given to another worker; stop working on it then.",
+            "For the desktop's own workers: say the job is still running, which extends its lease. `continue` is false when the job was cancelled or given to another worker; stop working on it then.",
             job_heartbeat,
         )
-        .quiet(),
+        .quiet()
+        .internal(),
         op(
             "job_complete",
             "POST",
             "/jobs/{job_id}/complete",
-            "For workers: report that the command ran, with its exit code, output variables and captured log. The engine stores the result under the node's id and moves the item on. A job with a result contract (`spec.result`) reports its result envelope in `result` instead (or says in `result_problem` why it has none); the engine checks it against the contract before the item moves on. An identical report sent again (an answer that was lost) gets the same answer.",
+            "For the desktop's own workers: report that the command ran, with its exit code, output variables and captured log. The engine stores the result under the node's id and moves the item on. A job with a result contract (`spec.result`) reports its result envelope in `result` instead (or says in `result_problem` why it has none); the engine checks it against the contract before the item moves on. An identical report sent again (an answer that was lost) gets the same answer.",
             job_complete,
-        ),
+        )
+        .internal(),
         op(
             "job_fail",
             "POST",
             "/jobs/{job_id}/fail",
-            "For workers: report that the command could not be run to the end (it timed out, could not start...). It is tried again while retries are left; after that it waits for a person. Say `launched: false` when the command is known not to have started: only then is a protected job tried again by itself.",
+            "For the desktop's own workers: report that the command could not be run to the end (it timed out, could not start...). It is tried again while retries are left; after that it waits for a person. Say `launched: false` when the command is known not to have started: only then is a protected job tried again by itself.",
             job_fail,
-        ),
+        )
+        .internal(),
         op(
             "job_retry",
             "POST",

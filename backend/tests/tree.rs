@@ -236,7 +236,7 @@ fn start_worker(app: &Arc<App>, workdir: &Path, lease: f64) -> (Arc<AtomicBool>,
         poll: Duration::from_millis(20),
         lease_seconds: lease,
     };
-    let threads = worker::spawn(Arc::new(Client::Local(app.clone())), options, 1, stop.clone());
+    let threads = worker::spawn(Arc::new(Client::local(app.clone())), options, 1, stop.clone());
     (stop, threads)
 }
 

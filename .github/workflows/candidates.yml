@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
       - id: version
         run: |
-          base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\.[0-9]*"$/\1.\2/p' backend/Cargo.toml | head -1)
+          base=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([0-9]*\)\.\([0-9]*\)\.[0-9]*"$/\1.\2/p' backend/Cargo.toml | head -1)
           [ -n "$base" ] || { echo "no version in backend/Cargo.toml" >&2; exit 1; }
           echo "version=$base.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
           echo "Version $base.${{ github.run_number }}"
@@ -132,12 +132,12 @@ jobs:
           cat > notes.md <<NOTES
           Tracegate $VERSION, built from ${GITHUB_SHA} by CI run ${GITHUB_RUN_NUMBER}.
 
-          Portable x64 archives: unpack one and run \`tracegate serve --static-dir ui --seed\` in its directory
+          Portable x64 archives: unpack one and run \`tracegate --seed\` in its directory
           (see START.txt). Check a download against \`SHA256SUMS\`, and that this repository's CI built it with
           \`gh attestation verify <archive> -R ${GITHUB_REPOSITORY}\`.
 
           **Not signed.** Windows SmartScreen and macOS Gatekeeper warn about the program; on macOS run
-          \`xattr -d com.apple.quarantine tracegate\` after unpacking. Back up the data directory before upgrading.
+          \`xattr -d com.apple.quarantine tracegate\` after unpacking. Back up the workspace before upgrading.
           NOTES
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Tracegate $VERSION" --latest --notes-file notes.md --generate-notes \
