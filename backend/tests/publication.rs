@@ -631,3 +631,28 @@ fn sharing_is_decided_by_a_person_not_by_agents() {
     assert!(tracegate::publish::check_service_url("http://127.0.0.1:9000").is_ok());
     assert!(tracegate::publish::check_service_url("https://share.example.org/").is_ok());
 }
+
+#[test]
+fn a_viewer_reads_published_history_with_the_desktop_gone() {
+    let (svc, desk, credential, _) = setup("gone");
+    run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));
+    let item = desk.item("kept");
+    let sha = desk.document(&item, "report.txt", &content(3, 2_000));
+    desk.publish_now();
+    assert_eq!(desk.step(send::now()).committed.len(), 1);
+    let link = run(desk.app(), "share_link_create", json!({ "project_id": desk.project, "label": "auditor" }));
+    let project = desk.project.clone();
+    let history_before = run(desk.app(), "item_history", json!({ "item_id": item }));
+
+    // The owner's machine is off: the desktop is closed and its workspace is gone.
+    drop(desk);
+
+    let viewer = svc.viewer(link["address"].as_str().unwrap());
+    let info = viewer.json(&project);
+    assert_eq!(info["head"], 1);
+    let history = viewer.record(&project, 1, &format!("item:{item}/history"));
+    assert_eq!(history["visits"], history_before["visits"]);
+    let (status, bytes) = viewer.get(&format!("{project}/revisions/1/blobs/{sha}"));
+    assert_eq!(status, 200);
+    assert_eq!(bytes, content(3, 2_000));
+}
