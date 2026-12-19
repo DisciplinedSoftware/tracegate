@@ -595,6 +595,31 @@ pub fn set_capacity(ctx: &Ctx, name: &str, slots: i64) -> Result<Value> {
 
 /// What is held, by whom, what waits and why, in which order, and the limits. `item_id`: only
 /// what concerns that item.
+/// The work waiting for a lock or a slot now, per item, with what it waits for. Reads only (unlike
+/// [`status`], which first lets go of what has settled): for reports, which change nothing.
+pub fn waiting_now(ctx: &Ctx) -> Result<Vec<(String, String, Vec<String>)>> {
+    let mut board = Board::new(ctx)?;
+    let mut out = Vec::new();
+    for c in queue(ctx)? {
+        if !claims_anything(&c.claims) {
+            continue;
+        }
+        let never = impossible(ctx, &c.claims)?;
+        let blockers = match &never {
+            Some(why) => vec![(why.clone(), String::new())],
+            None => board.blockers(&c),
+        };
+        if blockers.is_empty() {
+            continue;
+        }
+        if never.is_none() {
+            board.reserve(&c, &blockers);
+        }
+        out.push((c.item_id.clone(), c.node_name.clone(), blockers.into_iter().map(|(why, _)| why).collect()));
+    }
+    Ok(out)
+}
+
 pub fn status(ctx: &Ctx, item_id: Option<&str>) -> Result<Value> {
     release_settled(ctx)?;
     let mut board = Board::new(ctx)?;

@@ -24,6 +24,7 @@ pub mod event;
 pub mod external;
 pub mod item;
 pub mod job;
+pub mod metrics;
 pub mod process;
 pub mod project;
 pub mod report;
@@ -192,6 +193,7 @@ pub fn registry() -> &'static [Op] {
         ops.extend(project::ops());
         ops.extend(process::ops());
         ops.extend(structure::ops());
+        ops.extend(metrics::ops());
         ops.extend(item::ops());
         ops.extend(job::ops());
         ops.extend(event::ops());

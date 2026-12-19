@@ -8,6 +8,7 @@ import { Overview } from "./pages/Overview";
 import { ProcessPage } from "./pages/ProcessPage";
 import { Processes } from "./pages/Processes";
 import { Sharing } from "./pages/Sharing";
+import { Campaigns } from "./pages/Campaigns";
 import { ProjectProvider, ProjectSwitcher } from "./project";
 import { ChatPanel } from "./chat";
 import { ErrorBox, useActor } from "./util";
@@ -114,6 +115,7 @@ export function App() {
             <NavLink to="/processes">Processes</NavLink>
             <NavLink to="/templates">Templates</NavLink>
             <NavLink to="/decisions">Decisions</NavLink>
+            <NavLink to="/campaigns">Campaigns</NavLink>
             <NavLink to="/sharing">Sharing</NavLink>
           </nav>
           <button
@@ -147,6 +149,7 @@ export function App() {
               />
               <Route path="/processes/:processId" element={<ProcessPage />} />
               <Route path="/decisions" element={<Decisions />} />
+              <Route path="/campaigns" element={<Campaigns />} />
               <Route path="/sharing" element={<Sharing />} />
               <Route path="/items/:itemId" element={<ItemPage />} />
               <Route

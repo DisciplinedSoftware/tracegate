@@ -1,6 +1,8 @@
 // Typed client for the Tracegate REST API. The UI keeps no data of its own:
 // everything shown comes from, and every change goes to, these calls.
 
+import type { CampaignReportData } from "./execution/CampaignReport";
+
 export type Trigger = "manual" | "automatic";
 export type Side = "top" | "right" | "bottom" | "left";
 
@@ -1732,6 +1734,9 @@ export const api = {
     }>("GET", "/reports/dependencies", undefined, {
       project_id: projectId ?? undefined,
     }),
+  /** Campaign report (`report_campaign`): one campaign, or every run of a project. */
+  campaignReport: (scope: { campaign_id?: string; project_id?: string; as_of?: string }) =>
+    call<CampaignReportData>("GET", "/reports/campaign", undefined, scope),
   overview: (processId?: string, projectId?: string | null) =>
     call<Overview>("GET", "/reports/overview", undefined, {
       process_id: processId,

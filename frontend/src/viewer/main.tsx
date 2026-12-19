@@ -1,6 +1,7 @@
 // The read-only viewer of a published project, served by the publication service. It reads what
 // a desktop published; it has no way to change, run or start anything, and no desktop controls.
 
+import { CampaignReport, type CampaignReportData } from "../execution/CampaignReport";
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../app.css";
@@ -79,7 +80,9 @@ function fromAddress(): { revision: number | null; selected: Selection | null } 
     ? { kind: "item", id: q.get("item")!, visit: visit?.length ? visit : undefined }
     : q.get("process")
       ? { kind: "process", id: q.get("process")! }
-      : q.get("view") === "all"
+      : q.get("campaign")
+        ? { kind: "campaign", id: q.get("campaign")! }
+        : q.get("view") === "all"
         ? { kind: "all", id: "" }
         : null;
   return { revision, selected };
@@ -92,6 +95,7 @@ function address(project: string, revision: number | null, selected: Selection |
   if (selected?.kind === "item") q.set("item", selected.id);
   if (selected?.kind === "process") q.set("process", selected.id);
   if (selected?.kind === "all") q.set("view", "all");
+  if (selected?.kind === "campaign") q.set("campaign", selected.id);
   if (selected?.kind === "item" && selected.visit?.length) q.set("visit", selected.visit.join("/"));
   return `/view?${q.toString().replace(/%2F/g, "/")}`;
 }
@@ -162,15 +166,18 @@ function Viewer() {
 }
 
 /** `visit`: a state of the item, as the path of states from the top level to it. */
-type Selection = { kind: "process" | "item" | "overview" | "all"; id: string; visit?: string[] };
+type Selection = { kind: "process" | "item" | "overview" | "all" | "campaign"; id: string; visit?: string[] };
 
 interface IndexRecord {
   processes: { id: string; name: string; version: number; items: { id: string; name: string; status: string; outcome: string }[] }[];
+  /** The campaigns of the project, each with its report (`report:campaign:{id}`); `all` is every run. */
+  campaigns?: { id: string; name: string }[];
 }
 
 /** The records a view of the selection needs. */
 function needs(selected: Selection | null, index: IndexRecord | undefined): string[] {
   if (!selected || !index) return [];
+  if (selected.kind === "campaign") return [`report:campaign:${selected.id}`];
   if (selected.kind === "process") return [`process:${selected.id}`, `process:${selected.id}/drawing`];
   if (selected.kind !== "item") return [];
   const process = index.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id;
@@ -284,6 +291,17 @@ function Revision(props: {
           <button className={selected?.kind === "all" ? "nav-item active" : "nav-item"} onClick={() => setSelected({ kind: "all", id: "" })}>
             Everything in this revision
           </button>
+          <h2 className="nav-heading">Reports</h2>
+          {[{ id: "all", name: "All runs" }, ...(index?.campaigns ?? [])].map((c) => (
+            <button
+              key={c.id}
+              className={selected?.kind === "campaign" && selected.id === c.id ? "nav-item active" : "nav-item"}
+              onClick={() => setSelected({ kind: "campaign", id: c.id })}
+            >
+              {c.id === "all" ? c.name : `Campaign: ${c.name}`}
+            </button>
+          ))}
+          <h2 className="nav-heading">Processes</h2>
           {index?.processes.map((p) => (
             <div key={p.id}>
               <button
@@ -312,6 +330,29 @@ function Revision(props: {
             <Everything manifest={manifest} base={base} record={record} load={load} />
           ) : !selected || selected.kind === "overview" ? (
             <Overview report={record("report:overview")} withheld={note?.withheld ?? []} />
+          ) : selected.kind === "campaign" ? (
+            !byId[`report:campaign:${selected.id}`] ? (
+              <p className="muted">This revision does not have that report.</p>
+            ) : record(`report:campaign:${selected.id}`) ? (
+              <div>
+                <h2>{selected.id === "all" ? "All runs" : `Campaign: ${index?.campaigns?.find((c) => c.id === selected.id)?.name ?? ""}`}</h2>
+                <CampaignReport
+                  report={record<CampaignReportData>(`report:campaign:${selected.id}`)!}
+                  note="Published: the numbers the desktop had when this revision was taken."
+                  run={(item, label) =>
+                    index?.processes.some((p) => p.items.some((i) => i.id === item)) ? (
+                      <button className="btn link" onClick={() => setSelected({ kind: "item", id: item })}>
+                        {label}
+                      </button>
+                    ) : (
+                      <span>{label}</span>
+                    )
+                  }
+                />
+              </div>
+            ) : (
+              <p className="muted">Loading…</p>
+            )
           ) : index && !index.processes.some((p) => p.id === selected.id || p.items.some((i) => i.id === selected.id)) ? (
             <p className="muted">This revision does not have it: it was published later.</p>
           ) : selected.kind === "process" ? (

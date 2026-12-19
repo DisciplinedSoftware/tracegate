@@ -739,3 +739,16 @@ ul.plain { padding-left: 18px; margin: 4px 0; }
 /* Steps an item went through, scope by scope (shared with the viewer) */
 .step-tree .twisty { display: inline-block; width: 16px; padding: 0; text-align: center; }
 .step-tree tr.selected td { background: rgba(80, 120, 255, 0.12); }
+
+/* Campaign reports (desktop and viewer) */
+.campaign-report .report-cards { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.campaign-report .report-card { border: 1px solid var(--border, #ddd); border-radius: 6px; padding: 8px 12px; min-width: 180px; }
+.campaign-report .report-card dt { font-size: 0.85em; color: var(--muted, #666); }
+.campaign-report .report-card dd { margin: 4px 0 0; font-weight: 600; }
+.campaign-report .report-group { border-top: 1px solid var(--border, #ddd); padding-top: 8px; margin-top: 16px; }
+.campaign-report .report-tables { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+.campaign-report .report-tables table { width: auto; min-width: 260px; }
+.campaign-report .report-tables th { font-weight: normal; text-align: left; padding-right: 16px; }
+.campaign-report .contributors { margin: 4px 0; padding-left: 16px; font-size: 0.9em; }
+.nav-heading { font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted, #666); margin: 12px 0 4px; }
+.campaign-report .report-tables caption { text-align: left; font-weight: 600; padding: 4px 0; }

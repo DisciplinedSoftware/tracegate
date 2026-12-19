@@ -260,7 +260,14 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         }
         index.push(json!({ "id": p.id, "name": p.name, "version": p.version, "items": items_index }));
     }
-    c.record("project", "index".into(), "Index", json!({ "processes": index }));
+    // Campaigns of this project only: a report rolling up other projects is never published.
+    let campaigns = rows(ctx, "SELECT id, name FROM campaigns WHERE project_id = ?1 ORDER BY name, id", &[&project_id])?;
+    c.record(
+        "project",
+        "index".into(),
+        "Index",
+        json!({ "processes": index, "campaigns": campaigns.iter().map(|r| json!({ "id": r["id"], "name": r["name"] })).collect::<Vec<_>>() }),
+    );
     for (key, graph) in pinned_graphs {
         let drawing = call_in(ctx, "process_drawing", json!({ "graph": graph })).unwrap_or(Value::Null);
         c.record("definitions", key, "Pinned diagram", json!({ "graph": graph, "drawing": drawing }));
@@ -282,6 +289,26 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         c.record("definitions", format!("snapshot:{s}"), s, json!({ "snapshot": snapshot.first(), "definitions": definitions }));
     }
     c.read_model("reports", "report:overview".into(), "Overview", "report_overview", json!({ "project_id": project_id }));
+    // The campaign reports, computed as the desktop computes them, open intervals counted to the
+    // moment the revision was taken: the same numbers as the desktop's at that moment.
+    c.read_model(
+        "reports",
+        "report:campaign:all".into(),
+        "All runs",
+        "report_campaign",
+        json!({ "project_id": project_id, "as_of": at }),
+    );
+    for r in &campaigns {
+        let id = r["id"].as_str().unwrap_or_default();
+        let name = r["name"].as_str().unwrap_or_default();
+        c.read_model(
+            "reports",
+            format!("report:campaign:{id}"),
+            name,
+            "report_campaign",
+            json!({ "campaign_id": id, "as_of": at }),
+        );
+    }
     c.read_model(
         "reports",
         "report:dependencies".into(),
