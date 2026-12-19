@@ -36,6 +36,8 @@ struct Faults {
     /// Stop the service after this many object parts were received (0: never).
     cut_after_puts: AtomicUsize,
     puts: AtomicUsize,
+    /// The objects parts were sent for (the last segment of each PUT), in order.
+    put_objects: std::sync::Mutex<Vec<String>>,
     /// Commit the next revision, then answer as if it failed.
     lose_next_commit_ack: AtomicBool,
     cut: tokio::sync::Notify,
@@ -65,6 +67,10 @@ impl Service {
                 let f = f.clone();
                 async move {
                     let put = req.method() == "PUT";
+                    if put {
+                        let object = req.uri().path().rsplit('/').next().unwrap_or("").to_string();
+                        f.put_objects.lock().unwrap().push(object);
+                    }
                     let commit = req.uri().path().ends_with("/commit");
                     let response = next.run(req).await;
                     if put {
@@ -705,4 +711,65 @@ fn automatic_sharing_builds_nothing_while_nothing_changes() {
     assert_eq!(changed.queued_by_auto, vec![desk.project.clone()]);
     assert_eq!(changed.committed.len() + desk.step(later(13)).committed.len(), 1);
     assert_eq!(rows(&desk), 2);
+}
+
+#[test]
+fn the_whole_audit_log_is_published_and_only_its_last_part_is_sent_again() {
+    let (svc, desk, credential, _) = setup("audit");
+    run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));
+    let item = desk.item("busy");
+    // Every change is an audit entry of the process: far more than the 1,000 once published.
+    for n in 0..2_500 {
+        run(desk.app(), "item_update", json!({ "item_id": item, "variables": { "n": n } }));
+    }
+    let total = |d: &Desk| run(d.app(), "audit_list", json!({ "process_id": d.process, "limit": 1 }))["total"].as_i64().unwrap();
+    let before = total(&desk);
+    assert!(before > 2_500, "{before}");
+    desk.publish_now();
+    assert_eq!(desk.step(send::now()).committed.len(), 1);
+    let link = run(desk.app(), "share_link_create", json!({ "project_id": desk.project, "label": "auditor" }));
+    let viewer = svc.viewer(link["address"].as_str().unwrap());
+    let project = desk.project.clone();
+    let index = viewer.record(&project, 1, &format!("process:{}/audit", desk.process));
+    assert_eq!(index["total"], json!(before));
+    let chunks: Vec<String> = index["chunks"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(chunks.len(), (before as usize).div_ceil(tracegate::publish::build::AUDIT_CHUNK));
+    // Oldest first, every entry once, the same entries as the desktop's.
+    let mut published = Vec::new();
+    for id in &chunks {
+        published.extend(viewer.record(&project, 1, id)["entries"].as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()));
+    }
+    let mut local = Vec::new();
+    let mut cursor = Value::Null;
+    loop {
+        let page = run(desk.app(), "audit_list", json!({ "process_id": desk.process, "limit": 1000, "before_id": cursor }));
+        local.extend(page["entries"].as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()));
+        cursor = page["next_before_id"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    local.reverse();
+    assert_eq!(published, local);
+
+    // One more change: the next revision differs from the first in its last audit record only,
+    // and the full records before it are not sent again.
+    let digest = |r: u64, id: &str| {
+        let manifest = viewer.json(&format!("{project}/revisions/{r}"));
+        manifest["sections"].as_object().unwrap().values().flat_map(|v| v.as_array().unwrap().clone()).find(|e| e["id"] == id).map(|e| e["sha256"].as_str().unwrap().to_string())
+    };
+    let first: Vec<_> = chunks.iter().map(|c| digest(1, c).unwrap()).collect();
+    svc.faults.put_objects.lock().unwrap().clear();
+    run(desk.app(), "item_update", json!({ "item_id": item, "variables": { "n": "last" } }));
+    desk.publish_now();
+    assert_eq!(desk.step(send::now()).committed.len(), 1);
+    let second: Vec<_> = chunks.iter().map(|c| digest(2, c).unwrap()).collect();
+    let last = chunks.len() - 1;
+    assert_eq!(first[..last], second[..last], "full audit records keep their digest");
+    assert_ne!(first[last], second[last], "the last audit record holds the new entry");
+    let sent = svc.faults.put_objects.lock().unwrap().clone();
+    for old in &first[..last] {
+        assert!(!sent.contains(old), "a full audit record was sent again");
+    }
+    assert!(sent.contains(&second[last]), "the changed audit record was sent");
 }

@@ -40,7 +40,7 @@ pub fn ops() -> Vec<Op> {
             "audit_list",
             "GET",
             "/audit",
-            "The audit log: every change made through the API, MCP or GUI, newest first.",
+            "The audit log: every change made through the API, MCP or GUI, newest first, a page at a time (`before_id` = the `next_before_id` of the page before; `total` counts every entry that matches).",
             audit_list,
         ),
     ]
@@ -281,16 +281,19 @@ struct AuditInput {
     item_id: Option<String>,
     /// Maximum number of entries, newest first. Default 100, at most 1000.
     limit: Option<i64>,
+    /// Only entries older than this one: the `next_before_id` of the page before, to read on.
+    before_id: Option<i64>,
 }
 
 fn audit_list(ctx: &Ctx, input: AuditInput) -> Result<Value> {
     let limit = input.limit.unwrap_or(100).clamp(1, 1000);
     let mut stmt = ctx.tx.prepare(
         "SELECT id, at, op, source, actor, process_id, item_id, detail FROM audit_log
-         WHERE (?1 IS NULL OR process_id = ?1) AND (?2 IS NULL OR item_id = ?2) ORDER BY id DESC LIMIT ?3",
+         WHERE (?1 IS NULL OR process_id = ?1) AND (?2 IS NULL OR item_id = ?2) AND (?4 IS NULL OR id < ?4)
+         ORDER BY id DESC LIMIT ?3",
     )?;
     let entries = stmt
-        .query_map(params![input.process_id, input.item_id, limit], |r| {
+        .query_map(params![input.process_id, input.item_id, limit + 1, input.before_id], |r| {
             let detail: String = r.get(7)?;
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
@@ -304,7 +307,17 @@ fn audit_list(ctx: &Ctx, input: AuditInput) -> Result<Value> {
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({ "entries": entries }))
+    let mut entries = entries;
+    // One more than asked says whether there is more: then the page names where to read on.
+    let more = entries.len() as i64 > limit;
+    entries.truncate(limit as usize);
+    let next = if more { entries.last().map(|e| e["id"].clone()) } else { None };
+    let total: i64 = ctx.tx.query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE (?1 IS NULL OR process_id = ?1) AND (?2 IS NULL OR item_id = ?2)",
+        params![input.process_id, input.item_id],
+        |r| r.get(0),
+    )?;
+    Ok(json!({ "entries": entries, "next_before_id": next, "total": total }))
 }
 
 #[derive(Deserialize, JsonSchema)]

@@ -1,6 +1,7 @@
 // Typed client for the Tracegate REST API. The UI keeps no data of its own:
 // everything shown comes from, and every change goes to, these calls.
 
+import type { AuditEntry } from "./execution/AuditLog";
 import type { CampaignReportData } from "./execution/CampaignReport";
 
 export type Trigger = "manual" | "automatic";
@@ -1547,6 +1548,12 @@ export const api = {
     call<StructureResult>("POST", `/processes/${processId}/nodes/${nodeId}/move`, { ...body, parent: body.parent ?? undefined }),
   itemTrace: (itemId: string, scopeId?: string | null, afterSeq?: number | null, limit?: number) =>
     call<TracePage>("GET", `/items/${itemId}/trace`, undefined, { scope_id: scopeId ?? undefined, after_seq: afterSeq ?? undefined, limit }),
+  auditList: (processId: string, beforeId?: number | null, limit = 200) =>
+    call<{ entries: AuditEntry[]; next_before_id: number | null; total: number }>("GET", "/audit", undefined, {
+      process_id: processId,
+      before_id: beforeId ?? undefined,
+      limit,
+    }),
   itemProgress: (id: string) => call<{ loops: ProgressLoop[] }>("GET", `/items/${id}/progress`),
   progressResume: (id: string, nodeId: string, reason: string, actor?: string, ceiling?: number) =>
     call<{ resumed: string }>("POST", `/items/${id}/progress/resume`, { node_id: nodeId, reason, actor, ceiling }),

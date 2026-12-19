@@ -752,3 +752,7 @@ ul.plain { padding-left: 18px; margin: 4px 0; }
 .campaign-report .contributors { margin: 4px 0; padding-left: 16px; font-size: 0.9em; }
 .nav-heading { font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted, #666); margin: 12px 0 4px; }
 .campaign-report .report-tables caption { text-align: left; font-weight: 600; padding: 4px 0; }
+
+/* The audit log: details are data, kept on one line each and cut to the room they have. */
+.audit-log .audit-detail { max-width: 36rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono, monospace); font-size: 0.85em; }
+.audit-log > .btn { margin-top: 0.5rem; }

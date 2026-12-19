@@ -130,6 +130,39 @@ impl Collector<'_> {
     }
 }
 
+/// How many audit entries one `process:<id>/audit:<n>` record holds.
+pub const AUDIT_CHUNK: usize = 500;
+
+/// The whole audit log of a process, oldest first, in records of `AUDIT_CHUNK` entries:
+/// `process:<id>/audit:<n>`, listed by `process:<id>/audit`. Entries are only ever added, so every
+/// full record keeps its bytes and its digest from one revision to the next, and the service,
+/// which takes only the objects it lacks, is sent the last one alone.
+fn audit(c: &mut Collector, process: &str, name: &str) -> Result<()> {
+    let entries = rows(
+        c.ctx,
+        "SELECT id, at, op, source, actor, process_id, item_id, detail FROM audit_log WHERE process_id = ?1 ORDER BY id",
+        &[&process],
+    )?;
+    let mut chunks = Vec::new();
+    for (n, chunk) in entries.chunks(AUDIT_CHUNK).enumerate() {
+        let key = format!("process:{process}/audit:{n}");
+        c.record(
+            "history",
+            key.clone(),
+            name,
+            json!({ "process_id": process, "chunk": n, "first": n * AUDIT_CHUNK, "entries": chunk }),
+        );
+        chunks.push(json!({ "id": key, "count": chunk.len() }));
+    }
+    c.record(
+        "history",
+        format!("process:{process}/audit"),
+        name,
+        json!({ "process_id": process, "total": entries.len(), "chunk_size": AUDIT_CHUNK, "chunks": chunks }),
+    );
+    Ok(())
+}
+
 /// How many states one `trace:` record holds.
 const TRACE_PAGE: u32 = 500;
 
@@ -204,13 +237,7 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         );
         c.read_model("history", format!("process:{}/documents", p.id), &p.name, "document_list", json!({ "process_id": p.id }));
         c.read_model("history", format!("process:{}/notes", p.id), &p.name, "note_list", json!({ "process_id": p.id }));
-        c.read_model(
-            "history",
-            format!("process:{}/audit", p.id),
-            &p.name,
-            "audit_list",
-            json!({ "process_id": p.id, "limit": 1000 }),
-        );
+        audit(&mut c, &p.id, &p.name)?;
         c.read_model("reports", format!("report:process:{}", p.id), &p.name, "report_process", json!({ "process_id": p.id }));
         for item in db::list_items_archived(ctx.tx, Some(&p.id), None, true)? {
             let (id, name) = (item.id.clone(), item.name.clone());

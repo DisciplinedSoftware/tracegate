@@ -1,6 +1,7 @@
 // The read-only viewer of a published project, served by the publication service. It reads what
 // a desktop published; it has no way to change, run or start anything, and no desktop controls.
 
+import { AuditLog, type AuditEntry } from "../execution/AuditLog";
 import { CampaignReport, type CampaignReportData } from "../execution/CampaignReport";
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -178,7 +179,7 @@ interface IndexRecord {
 function needs(selected: Selection | null, index: IndexRecord | undefined): string[] {
   if (!selected || !index) return [];
   if (selected.kind === "campaign") return [`report:campaign:${selected.id}`];
-  if (selected.kind === "process") return [`process:${selected.id}`, `process:${selected.id}/drawing`];
+  if (selected.kind === "process") return [`process:${selected.id}`, `process:${selected.id}/drawing`, `process:${selected.id}/audit`];
   if (selected.kind !== "item") return [];
   const process = index.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id;
   // The states it went through are loaded when its history is opened, one scope at a time.
@@ -356,7 +357,10 @@ function Revision(props: {
           ) : index && !index.processes.some((p) => p.id === selected.id || p.items.some((i) => i.id === selected.id)) ? (
             <p className="muted">This revision does not have it: it was published later.</p>
           ) : selected.kind === "process" ? (
-            <ProcessView graph={record(`process:${selected.id}`)} drawing={record(`process:${selected.id}/drawing`)} kinds={record("meta:kinds")} />
+            <>
+              <ProcessView graph={record(`process:${selected.id}`)} drawing={record(`process:${selected.id}/drawing`)} kinds={record("meta:kinds")} />
+              <PublishedAudit key={selected.id} index={record<AuditIndex>(`process:${selected.id}/audit`)} fetchRecord={fetchRecord} />
+            </>
           ) : (
             <ItemView
               key={selected.id}
@@ -377,6 +381,29 @@ function Revision(props: {
       </div>
     </main>
   );
+}
+
+/** The list of a process's published audit records (`process:<id>/audit:<n>`, oldest first). */
+interface AuditIndex {
+  total: number;
+  chunks: { id: string; count: number }[];
+}
+
+/** The whole published audit log of a process, newest first, one record at a time. */
+function PublishedAudit({ index, fetchRecord }: { index: AuditIndex | undefined; fetchRecord: (id: string) => Promise<unknown> }) {
+  const load = useCallback(
+    async (cursor: unknown) => {
+      if (!index) return { entries: [], next: null };
+      // The cursor counts records from the newest.
+      const n = typeof cursor === "number" ? cursor : index.chunks.length - 1;
+      if (n < 0) return { entries: [], next: null };
+      const chunk = (await fetchRecord(index.chunks[n].id)) as { entries: AuditEntry[] };
+      return { entries: [...chunk.entries].reverse(), next: n > 0 ? n - 1 : null };
+    },
+    [index, fetchRecord],
+  );
+  if (!index) return null;
+  return <AuditLog total={index.total} load={load} />;
 }
 
 /** A table of the given columns of published rows: text only, never markup. */

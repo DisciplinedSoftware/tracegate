@@ -7,6 +7,7 @@ import { xml } from "@codemirror/lang-xml";
 import { yaml } from "@codemirror/lang-yaml";
 import { ApiError, api, type Campaign, type Format, type GEdge, type GNode, type Graph, type Meta, type Process, type RunSpec, type Side } from "../api";
 import { Attachments } from "../components/Attachments";
+import { AuditLog } from "../execution/AuditLog";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { edgeLanguage, roles, timerDuration } from "../diagram/performer";
 import { isExpanded, removeNode } from "../diagram/structure";
@@ -16,7 +17,7 @@ import { Outline } from "./Outline";
 import { ErrorBox, Icon, ItemPill, Modal, ago, duration, errorText, parseValue } from "../util";
 
 type SaveState = "saved" | "dirty" | "saving" | "conflict" | "error";
-type Tab = "diagram" | "code" | "items" | "report";
+type Tab = "diagram" | "code" | "items" | "report" | "audit";
 interface Pending {
   graph?: Graph;
   name?: string;
@@ -58,7 +59,7 @@ export function ProcessPage() {
       process={process.data}
       meta={meta.data}
       onReload={() => setToken((t) => t + 1)}
-      tab={process.data.kind === "template" && (tab === "items" || tab === "report") ? "diagram" : tab}
+      tab={process.data.kind === "template" && (tab === "items" || tab === "report" || tab === "audit") ? "diagram" : tab}
       onTab={setTab}
       remarks={remarks}
       onRemarks={setRemarks}
@@ -321,6 +322,7 @@ function Editor(props: {
         ["code", "Code"],
         ["items", `Items (${process.item_count})`],
         ["report", "Report"],
+        ["audit", "Audit log"],
       ];
 
   return (
@@ -493,6 +495,7 @@ function Editor(props: {
         />}
       {tab === "items" && <ItemsTab process={process} />}
       {tab === "report" && <ReportTab process={process} />}
+      {tab === "audit" && <ProcessAudit processId={process.id} />}
 
       {dialog && <CopyDialog process={process} mode={dialog} flush={flush} onClose={() => setDialog(null)} />}
       {structure && (
@@ -1670,4 +1673,18 @@ function CopyDialog(props: { process: Process; mode: "template" | "instantiate";
       </form>
     </Modal>
   );
+}
+
+/** Every change to the process and its items, newest first, read a page at a time. */
+function ProcessAudit({ processId }: { processId: string }) {
+  const [total, setTotal] = useState<number | null>(null);
+  const load = useCallback(
+    async (cursor: unknown) => {
+      const page = await api.auditList(processId, typeof cursor === "number" ? cursor : null);
+      setTotal(page.total);
+      return { entries: page.entries, next: page.next_before_id };
+    },
+    [processId],
+  );
+  return <AuditLog total={total} load={load} />;
 }
