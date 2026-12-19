@@ -2,7 +2,7 @@
 // process a call activity calls, how often an action runs, and what a script task sets.
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api, type DecisionOutput, type DecisionTable, type ExternalSpec, type GNode, type Graph, type LoopSpec, type MultiInstance, type OutcomeSpec, type ResultContract, type RunSpec } from "../api";
+import { api, type DecisionOutput, type DecisionTable, type ExternalSpec, type GNode, type Graph, type LoopSpec, type MultiInstance, type OutcomeSpec, type ProgressPolicy, type ResultContract, type RunSpec } from "../api";
 import { useProject } from "../project";
 import { definitions, eventType, isMultiple, startsEventSub, subFlavour, throws, timerSpec, type SubFlavour } from "../diagram/performer";
 
@@ -1479,6 +1479,101 @@ export function ExternalFields({ node, onNode }: { node: GNode; onNode: (change:
         commands={false}
         onContract={(result) => set({ result: result ?? { version: 1, outcomes: {} } })}
       />
+    </div>
+  );
+}
+
+const names = (v: string[] | undefined): string => (v ?? []).join(", ");
+const parseNames = (t: string): string[] | undefined => {
+  const list = t.split(",").map((x) => x.trim()).filter(Boolean);
+  return list.length ? list : undefined;
+};
+
+/** The progress check of an action a flow brings back: instead of stopping after a few runs in a
+ *  row, its loop goes on while it makes progress, and pauses with the reason when it does not. */
+export function ProgressFields({ node, onNode }: { node: GNode; onNode: (change: Partial<GNode>) => void }) {
+  const data = node.data ?? {};
+  const policy = data.progress as ProgressPolicy | undefined;
+  const set = dataSetter(node, onNode);
+  const setPolicy = (change: Partial<ProgressPolicy>) => {
+    const next: Record<string, unknown> = { measure: "", ceiling: 1000, ...policy, ...change };
+    for (const [k, v] of Object.entries(next)) {
+      if (v === undefined || v === "" || (Array.isArray(v) && v.length === 0)) delete next[k];
+    }
+    if (next.direction === "decrease") delete next.direction;
+    if (!next.allowance) delete next.allowance;
+    set({ progress: next });
+  };
+  return (
+    <div className="bpmn-fields">
+      <Field
+        label="Progress check"
+        hint="For a loop that may run many times (issues, units, retries of a sub-process). Without it, the action stops after 5 runs in a row with nobody stepping in; with it, the loop goes on as long as it makes progress."
+      >
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={!!policy}
+            onChange={(e) => (e.target.checked ? setPolicy({}) : set({ progress: undefined }))}
+          />{" "}
+          Check progress instead of counting runs
+        </label>
+      </Field>
+      {policy && (
+        <>
+          <Field label="Measure" hint="The variable that measures the work after each run, e.g. fix.remaining: a number, or a list or set of units (its size counts).">
+            <input value={policy.measure ?? ""} onChange={(e) => setPolicy({ measure: e.target.value.trim() })} placeholder="fix.remaining" />
+          </Field>
+          <Field
+            label="Progress is"
+            hint="Going down: remaining work shrinks past its lowest so far. Going up: accepted units add up — a set must gain a unit it never had; a number must pass its highest. Anything else is no progress, even when other values changed."
+          >
+            <select value={policy.direction ?? "decrease"} onChange={(e) => setPolicy({ direction: e.target.value as ProgressPolicy["direction"] })}>
+              <option value="decrease">the measure going down</option>
+              <option value="increase">the measure going up</option>
+            </select>
+          </Field>
+          <Field
+            label="State"
+            hint="The variables whose values are the state of the work, separated by commas. Only these (and the measure) are compared: timestamps, attempt ids and logs left out do not count as change. A state seen before means the loop goes round in circles."
+          >
+            <input value={names(policy.state)} onChange={(e) => setPolicy({ state: parseNames(e.target.value) })} placeholder="fix.remaining, fix.current" />
+          </Field>
+          <Field label="Runs without progress allowed" hint="How many runs in a row may make no progress before the loop pauses. 0: it pauses at the first.">
+            <input type="number" min={0} value={policy.allowance ?? 0} onChange={(e) => setPolicy({ allowance: Number(e.target.value) || undefined })} />
+          </Field>
+          <Field
+            label="Ceiling"
+            hint="The most runs this scope may ever take, progress or not, across every epoch: a safety limit independent of the measure. Only a person's correction can raise it."
+          >
+            <input type="number" min={1} value={policy.ceiling ?? ""} onChange={(e) => setPolicy({ ceiling: Number(e.target.value) || undefined })} />
+          </Field>
+          <Field
+            label="Scope"
+            hint="What the measurements belong to, e.g. ${campaign}: every item of that scope shares one history, so a new item does not start the count again. Empty: this item."
+          >
+            <input value={policy.scope ?? ""} onChange={(e) => setPolicy({ scope: e.target.value })} placeholder="${campaign}" />
+          </Field>
+          <Field
+            label="Inputs"
+            hint="The variables the loop works from (a reference, a baseline). When they are changed from outside the loop, a new epoch starts: a paused loop goes on, and what was measured before stays on record. A change the loop makes itself does not count."
+          >
+            <input value={names(policy.inputs)} onChange={(e) => setPolicy({ inputs: parseNames(e.target.value) })} placeholder="reference" />
+          </Field>
+          <Field
+            label="Unresolved"
+            hint="The units not yet resolved (a count or a list). An end event is not reached while the last run still counted some. Empty: with progress going down, what the measure counts is what remains."
+          >
+            <input value={policy.unresolved ?? ""} onChange={(e) => setPolicy({ unresolved: e.target.value.trim() || undefined })} placeholder="fix.unresolved" />
+          </Field>
+          <Field
+            label="Eligible"
+            hint="The units that can be worked on now (a count or a list). When none can while some remain unresolved — refused, blocked — the loop pauses instead of running for nothing."
+          >
+            <input value={policy.eligible ?? ""} onChange={(e) => setPolicy({ eligible: e.target.value.trim() || undefined })} placeholder="fix.eligible" />
+          </Field>
+        </>
+      )}
     </div>
   );
 }

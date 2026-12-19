@@ -6,6 +6,7 @@ import { eventType, listensFor, scriptOf, timerDuration, timerText } from "../di
 import { Attachments } from "../components/Attachments";
 import { JobRecovery, RequestPanel } from "../components/Recovery";
 import { MandatoryChecks } from "../components/MandatoryChecks";
+import { ProgressChecks } from "../components/ProgressChecks";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { ErrorBox, Icon, ItemPill, Spinner, StatusPill, ago, dateTime, duration, parseValue, showValue, until, useActor } from "../util";
 
@@ -224,7 +225,12 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
     refresh();
   };
   const called = item.tracking.children.length > 0 && <CalledItems item={item} />;
-  const checks = item.gates?.strict && <MandatoryChecks item={item} gates={item.gates} actor={actor} onDone={done} />;
+  const checks = (
+    <>
+      {item.gates?.strict && <MandatoryChecks item={item} gates={item.gates} actor={actor} onDone={done} />}
+      {props.process.graph.nodes.some((n) => n.data?.progress) && <ProgressChecks item={item} actor={actor} onDone={jobChanged} />}
+    </>
+  );
   // Protected work in doubt and requests outside whose state is no longer open: still a person's to settle.
   const shownVisits = new Set(item.tracking.actions.map((a) => a.visit_id));
   const loose = Object.values(item.tracking.jobs).filter((j) => (j.recovery === "unresolved" || j.recovery === "blocked") && !shownVisits.has(j.visit_id));

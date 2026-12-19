@@ -88,6 +88,20 @@ pub fn ops() -> Vec<Op> {
             item_gates,
         ),
         op(
+            "item_progress",
+            "GET",
+            "/items/{item_id}/progress",
+            "The progress checks of the item's loops (data.progress): for each, its scope and input epoch, how many runs it took against its ceiling, why it is paused if it is, and what each run measured (newest first; kept per scope across items, restarts and epochs, never deleted).",
+            item_progress,
+        ),
+        op(
+            "progress_resume",
+            "POST",
+            "/items/{item_id}/progress/resume",
+            "Let a loop that its progress check paused go on, after a correction: `reason` says what was corrected and is kept with the loop's history; comparisons start afresh from here. A loop that reached its ceiling needs a higher `ceiling`. Checking again, retrying or starting the state by hand does not lift such a pause; this, or a change of the loop's declared inputs from outside it, does.",
+            progress_resume,
+        ),
+        op(
             "item_revalidate",
             "POST",
             "/items/{item_id}/revalidate",
@@ -484,6 +498,41 @@ fn item_gates(ctx: &Ctx, input: ItemRef) -> Result<Value> {
     let item = db::load_item(ctx.tx, &input.item_id)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     engine::gate_report(ctx, &item, &p.graph)
+}
+
+fn item_progress(ctx: &Ctx, input: ItemRef) -> Result<Value> {
+    let item = db::load_item(ctx.tx, &input.item_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
+    engine::progress_report(ctx, &item, &p.graph)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ResumeInput {
+    item_id: String,
+    /// The action whose loop is paused: its node id.
+    node_id: String,
+    /// What was corrected, kept with the loop's history.
+    reason: String,
+    /// Who corrects it, kept with the history.
+    actor: Option<String>,
+    /// A new ceiling for a loop that reached its own: the most runs its scope may take in all.
+    ceiling: Option<u32>,
+}
+
+fn progress_resume(ctx: &Ctx, input: ResumeInput) -> Result<Value> {
+    let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
+    ctx.touch(Some(&p.id), Some(&item.id));
+    engine::progress_resume(
+        ctx,
+        &mut item,
+        &p.graph,
+        &input.node_id,
+        input.reason.trim(),
+        input.actor.as_deref().unwrap_or(""),
+        input.ceiling,
+    )
 }
 
 #[derive(Deserialize, JsonSchema)]

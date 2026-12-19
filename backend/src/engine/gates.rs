@@ -31,7 +31,8 @@ use crate::ops::Ctx;
 
 /// A node a strict process holds to account when it is entered.
 pub(super) fn guarded_entry(graph: &Graph, node: &Node) -> bool {
-    graph.is_strict() && (!node.requires().is_empty() || node.role() == Role::End)
+    (graph.is_strict() && (!node.requires().is_empty() || node.role() == Role::End))
+        || (node.role() == Role::End && graph.has_termination())
 }
 
 /// A node whose results are kept as receipts.
@@ -403,11 +404,15 @@ pub(super) fn record_receipt(ctx: &Ctx, item: &Item, visit_id: &str, node: &Node
 
 /// Why a node may not be entered (or a state of it started or closed) now; empty when it may.
 pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<String>> {
+    let mut reasons = Vec::new();
+    // A loop that still counts unresolved units does not end, strict process or not.
+    if node.role() == Role::End && graph.has_termination() {
+        reasons.extend(super::progress::unfinished(ctx, item, graph, Some(node))?);
+    }
     if !graph.is_strict() {
-        return Ok(Vec::new());
+        return Ok(reasons);
     }
     let wanted = node.requires();
-    let mut reasons = Vec::new();
     if node.role() == Role::End {
         reasons.extend(route_unproven(ctx, item, graph, node.event_type() == "terminate", &wanted)?);
     }
@@ -440,10 +445,14 @@ pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<S
 /// What keeps an item that has nothing left open from completing: the same as an end event, for
 /// a path that ended where no end event looks (a condition that held for no flow, for instance).
 pub(super) fn completion_unproven(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Vec<String>> {
-    if !graph.is_strict() {
-        return Ok(Vec::new());
+    let mut reasons = Vec::new();
+    if graph.has_termination() {
+        reasons.extend(super::progress::unfinished(ctx, item, graph, None)?);
     }
-    route_unproven(ctx, item, graph, false, &[])
+    if graph.is_strict() {
+        reasons.extend(route_unproven(ctx, item, graph, false, &[])?);
+    }
+    Ok(reasons)
 }
 
 fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, terminates: bool, skip: &[String]) -> Result<Vec<String>> {
@@ -575,7 +584,7 @@ impl Run<'_> {
 
     /// States that waited, blocked, start when what held them back is met.
     pub(super) fn release(&mut self) -> Result<()> {
-        if !self.graph.is_strict() {
+        if !self.graph.is_strict() && !self.graph.has_termination() {
             return Ok(());
         }
         let blocked: Vec<Visit> = db::open_visits(self.ctx.tx, &self.item.id)?

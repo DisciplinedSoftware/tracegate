@@ -10,7 +10,7 @@ import { Attachments } from "../components/Attachments";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { edgeLanguage, roles, timerDuration } from "../diagram/performer";
 import { isExpanded, removeNode } from "../diagram/structure";
-import { CallFields, ComplexGateFields, ContractFields, DataObjectFields, DecisionFields, EventFields, EventGateFields, ExternalFields, Field, MappingFields, ReceiveFields, RepeatFields, ScriptFields, SendFields, SplitField, SubProcessFields } from "./BpmnFields";
+import { CallFields, ComplexGateFields, ContractFields, DataObjectFields, DecisionFields, EventFields, EventGateFields, ExternalFields, Field, MappingFields, ProgressFields, ReceiveFields, RepeatFields, ScriptFields, SendFields, SplitField, SubProcessFields } from "./BpmnFields";
 import { useProject } from "../project";
 import { ErrorBox, Icon, ItemPill, Modal, ago, duration, errorText, parseValue } from "../util";
 
@@ -601,6 +601,9 @@ function Properties(props: {
         )}
         {kind?.category === "action" && data.triggered_by_event !== true && <RepeatFields node={node} onNode={(change) => patchNode(node.id, change)} />}
         {kind?.category === "action" && data.triggered_by_event !== true && <MappingFields key={`mapping-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />}
+        {kind?.category === "action" && data.triggered_by_event !== true && !data.multi_instance && !data.loop && (
+          <ProgressFields key={`progress-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />
+        )}
         {(kind?.category === "action" || kind?.category === "event") && !boundary && (outgoing >= 2 || data.split === "all") && (
           <SplitField node={node} onNode={(change) => patchNode(node.id, change)} />
         )}

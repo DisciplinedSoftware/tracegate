@@ -205,6 +205,65 @@ pub struct Mandatory {
     pub inputs: Vec<String>,
 }
 
+/// Which way the measure of a progress check has to go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    /// Remaining work goes down (a number, or a list or set that shrinks).
+    #[default]
+    Decrease,
+    /// Accepted units add up (a number that grows, or a set that gains units it never had).
+    Increase,
+}
+
+/// The progress check of an action a flow brings back (an issue loop, a repeated sub-process, an
+/// external action): instead of stopping after a few runs in a row, the loop goes on while it
+/// makes progress and pauses, saying why, when it does not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressPolicy {
+    /// What the measurements belong to, e.g. `${campaign}`: the same scope keeps one history,
+    /// whichever item measures it. Empty: this item.
+    #[serde(default)]
+    pub scope: String,
+    /// The variables (dotted paths) whose values are the state of the work. Nothing else is
+    /// compared: timestamps, attempt ids and logs left out of it do not count as change.
+    #[serde(default)]
+    pub state: Vec<String>,
+    /// The variable that measures the work: a number, or a list or set of units (its size).
+    pub measure: String,
+    #[serde(default)]
+    pub direction: Direction,
+    /// Runs in a row without progress that are let through before the loop pauses.
+    #[serde(default)]
+    pub allowance: u32,
+    /// The most runs the scope may take, progress or not, across every input epoch.
+    pub ceiling: u32,
+    /// The variables that the loop works from (a reference, a baseline). Changed from outside the
+    /// loop, they start a new epoch: earlier measurements are kept but no longer compared.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    /// The units not yet resolved (count or list). The loop is finished when none remain; an end
+    /// event is not reached while some do. Without it, a decreasing measure is what remains.
+    #[serde(default)]
+    pub unresolved: Option<String>,
+    /// The units that can be worked on now (count or list). None while some remain unresolved:
+    /// the loop pauses, as nothing it can do would resolve them.
+    #[serde(default)]
+    pub eligible: Option<String>,
+}
+
+impl ProgressPolicy {
+    /// The variable that says what remains unresolved, if any does.
+    pub fn unresolved_var(&self) -> Option<&str> {
+        match (&self.unresolved, self.direction) {
+            (Some(v), _) => Some(v.as_str()),
+            (None, Direction::Decrease) => Some(self.measure.as_str()),
+            (None, Direction::Increase) => None,
+        }
+    }
+}
+
 /// One outcome of a result contract.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -864,6 +923,10 @@ impl Node {
     pub fn mandatory(&self) -> Option<Mandatory> {
         serde_json::from_value(self.data.get("mandatory")?.clone()).ok()
     }
+    /// The progress check of an action a flow brings back (`data.progress`).
+    pub fn progress(&self) -> Option<ProgressPolicy> {
+        serde_json::from_value(self.data.get("progress")?.clone()).ok()
+    }
     /// The mandatory actions whose current, accepted result this node needs before it starts
     /// (`data.requires`).
     pub fn requires(&self) -> Vec<String> {
@@ -1512,6 +1575,102 @@ impl Graph {
             || (n.role() == Role::Boundary && n.event_type() == "compensation")
     }
 
+    /// Whether a flow can lead from `from` back to `to` (or to itself, through at least one flow).
+    pub fn leads_to(&self, from: &str, to: &str) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo: Vec<&str> = self.flow_out(from).into_iter().map(|e| e.target.as_str()).collect();
+        while let Some(at) = todo.pop() {
+            if at == to {
+                return true;
+            }
+            if seen.insert(at) {
+                todo.extend(self.flow_out(at).into_iter().map(|e| e.target.as_str()));
+            }
+        }
+        false
+    }
+
+    /// The actions with a progress check whose loop takes in `node_id`: the action itself, a
+    /// node on a cycle through it, or a step inside one of those.
+    pub fn progress_over(&self, node_id: &str) -> Vec<&Node> {
+        let mut around = vec![node_id.to_string()];
+        let mut at = self.node(node_id).and_then(|n| n.parent.clone());
+        while let Some(parent) = at {
+            at = self.node(&parent).and_then(|n| n.parent.clone());
+            around.push(parent);
+        }
+        self.nodes
+            .iter()
+            .filter(|p| p.data.contains_key("progress"))
+            .filter(|p| around.iter().any(|n| *n == p.id || (self.leads_to(&p.id, n) && self.leads_to(n, &p.id))))
+            .collect()
+    }
+
+    pub fn has_progress(&self) -> bool {
+        self.nodes.iter().any(|n| n.data.contains_key("progress"))
+    }
+
+    /// A progress check that decides when its loop is finished: an end event waits for it.
+    pub fn has_termination(&self) -> bool {
+        self.nodes.iter().filter_map(Node::progress).any(|p| p.unresolved_var().is_some())
+    }
+
+    /// The declarations of progress checks, complete or refused.
+    fn check_progress(&self) -> Result<()> {
+        for n in self.nodes.iter().filter(|n| n.data.contains_key("progress")) {
+            let refuse = |why: String| Err(AppError::invalid(format!("the progress check of '{}' {why}", n.label())));
+            let p: ProgressPolicy = match serde_json::from_value(n.data["progress"].clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return refuse(format!(
+                        "cannot be read ({e}): give {{ measure, ceiling }} and, as needed, scope, state, direction, allowance, inputs, unresolved, eligible"
+                    ));
+                }
+            };
+            if n.role() != Role::Action {
+                return refuse("is on something that does no work; put it on the action the loop repeats".into());
+            }
+            if n.multi_instance().is_some() || n.loop_spec().is_some() {
+                return refuse(
+                    "is on an action that repeats by itself; its own list or maximum bounds it. Put the check on an action a flow brings back".into(),
+                );
+            }
+            if !self.leads_to(&n.id, &n.id) {
+                return refuse("is on an action that no flow brings back: it never runs twice".into());
+            }
+            if p.ceiling == 0 {
+                return refuse("has a ceiling of 0: give the most runs it may ever take".into());
+            }
+            if p.allowance >= p.ceiling {
+                return refuse(format!(
+                    "lets {} runs without progress through, which is not below its ceiling of {}",
+                    p.allowance, p.ceiling
+                ));
+            }
+            let mut watched: Vec<&str> = vec![p.measure.as_str()];
+            watched.extend(p.state.iter().map(String::as_str));
+            watched.extend(p.unresolved.iter().map(String::as_str));
+            watched.extend(p.eligible.iter().map(String::as_str));
+            for name in watched.iter().copied().chain(p.inputs.iter().map(String::as_str)) {
+                let ok = !name.is_empty()
+                    && name
+                        .split('.')
+                        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-'));
+                if !ok {
+                    return refuse(format!(
+                        "names '{name}', which is not a variable (a name, or a dotted path such as fix.remaining)"
+                    ));
+                }
+            }
+            if let Some(both) = p.inputs.iter().find(|i| watched.contains(&i.as_str())) {
+                return refuse(format!(
+                    "has '{both}' both as an input and as what it measures: inputs are what the loop works from, not what it changes"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_strict(&self) -> bool {
         self.nodes.iter().any(|n| n.data.contains_key("mandatory"))
     }
@@ -1631,7 +1790,7 @@ impl Graph {
         }
         // The proof is looked at where a path ends, at an end event: a step with no way out would
         // end the item without it.
-        if self.is_strict() {
+        if self.is_strict() || self.has_termination() {
             for n in self.nodes.iter().filter(|n| n.role().is_flow() && !self.may_end_without_flow(n)) {
                 if self.flow_out(&n.id).is_empty() {
                     return Err(AppError::invalid(format!(
@@ -1807,6 +1966,7 @@ impl Graph {
             e.condition = e.condition.trim().to_string();
         }
         self.check_gates()?;
+        self.check_progress()?;
         crate::layout::place_missing(self);
         crate::layout::assign_handles(self, false);
         Ok(())

@@ -683,3 +683,15 @@ ol.visits li { display: flex; gap: 8px; }
 .resources-panel .release-hold, .resources-panel .capacity-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; margin: 6px 0; }
 .resources-panel .release-hold label { display: flex; flex-direction: column; gap: 2px; flex: 1 1 260px; }
 .resources-panel .capacity-form input { width: 110px; }
+
+/* Progress checks of loops */
+.progress-checks { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin: 12px 0; background: var(--surface); }
+.progress-checks h4 { display: flex; gap: 6px; align-items: center; margin-bottom: 4px; }
+.progress-checks .loop-card { padding: 4px 0; border-top: 1px solid var(--border); }
+.progress-checks .loop-card:first-of-type { border-top: 0; }
+.progress-checks .loop-card.paused .paused-reason { background: #fff4e5; border-radius: 8px; padding: 6px 10px; margin: 4px 0; }
+.progress-checks .resume { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; }
+.progress-checks .resume label { display: flex; flex-direction: column; gap: 2px; flex: 1 1 220px; }
+.progress-checks .marks { margin: 4px 0; padding-left: 22px; max-height: 260px; overflow: auto; }
+.progress-checks .mark.stop { color: #7a1f1f; }
+.progress-checks .mark.correction, .progress-checks .mark.epoch { font-style: italic; }

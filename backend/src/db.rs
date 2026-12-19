@@ -474,6 +474,39 @@ WHEN OLD.status != 'current' OR NEW.status = 'current'
 BEGIN SELECT RAISE(ABORT, 'a receipt only moves on from current, once'); END;
 -- The versions of the declared inputs of each item of a strict process: a new version each time
 -- the value changes.
+-- What the progress checks of loops measured, per scope (process, action and declared key) and input
+-- epoch. Never changed nor deleted, and not tied to an item: a new item in the same scope, a restart
+-- or a new epoch does not wipe out what an earlier run found.
+CREATE TABLE IF NOT EXISTS progress_marks (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    id           TEXT NOT NULL UNIQUE,
+    scope        TEXT NOT NULL,
+    epoch        TEXT NOT NULL,
+    kind         TEXT NOT NULL CHECK (kind IN ('baseline', 'iteration', 'correction', 'epoch')),
+    item_id      TEXT NOT NULL,
+    node_id      TEXT NOT NULL,
+    visit_id     TEXT,
+    measure      REAL,
+    units        TEXT,                       -- the measure's units, when it is a list or a set
+    unresolved   INTEGER,
+    unresolved_units TEXT,
+    eligible     INTEGER,
+    fingerprint  TEXT NOT NULL DEFAULT '',   -- digest of the declared state and the measure
+    inputs       TEXT NOT NULL DEFAULT '',   -- digest of the declared inputs when this was written
+    verdict      TEXT NOT NULL DEFAULT '',   -- progress, no_progress, repeated, finished, stop
+    code         TEXT NOT NULL DEFAULT '',   -- why it stopped
+    detail       TEXT NOT NULL DEFAULT '',
+    ceiling      INTEGER,                    -- a correction that raises the ceiling
+    actor        TEXT NOT NULL DEFAULT '',
+    at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS progress_marks_scope ON progress_marks(scope, epoch, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS progress_marks_one_per_run ON progress_marks(visit_id) WHERE kind = 'iteration';
+CREATE TRIGGER IF NOT EXISTS progress_marks_kept BEFORE DELETE ON progress_marks
+BEGIN SELECT RAISE(ABORT, 'progress marks are never deleted'); END;
+CREATE TRIGGER IF NOT EXISTS progress_marks_fixed BEFORE UPDATE ON progress_marks
+BEGIN SELECT RAISE(ABORT, 'progress marks never change'); END;
+
 CREATE TABLE IF NOT EXISTS input_versions (
     item_id  TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     name     TEXT NOT NULL,

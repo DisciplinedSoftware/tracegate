@@ -23,8 +23,10 @@
 //! appended to the visit log.
 
 mod gates;
+mod progress;
 mod track;
 pub use gates::{Receipt, check_manual, inputs_changed, report as gate_report, revalidate, unmet};
+pub use progress::{report as progress_report, resume as progress_resume};
 pub use track::*;
 
 use std::collections::{HashSet, VecDeque};
@@ -477,6 +479,31 @@ impl<'a> Run<'a> {
         Ok(at.unwrap_or_default())
     }
 
+    /// From when runs "in a row" of a node are counted: since someone last stepped in, or, in the loop
+    /// of an action with a progress check, since that action last ran: the check watches the loop as a
+    /// whole, and what repeats within one of its rounds is still held to the ordinary limit.
+    fn guard_since(&self, node_id: &str) -> Result<String> {
+        let since = self.last_step_in()?;
+        let over: Vec<String> = self.graph.progress_over(node_id).into_iter().map(|p| p.id.clone()).collect();
+        if over.is_empty() {
+            return Ok(since);
+        }
+        let mut latest = since;
+        for p in over {
+            let entered: Option<String> = self.ctx.tx.query_row(
+                "SELECT MAX(entered_at) FROM visits WHERE item_id = ?1 AND node_id = ?2",
+                params![self.item.id, p],
+                |r| r.get(0),
+            )?;
+            if let Some(entered) = entered
+                && entered > latest
+            {
+                latest = entered;
+            }
+        }
+        Ok(latest)
+    }
+
     /// Marks a state as stuck: it stays open and tells a person why.
     fn problem(&mut self, visit: &Visit, text: String) -> Result<()> {
         set_meta(self.ctx, &visit.id, |m| {
@@ -760,6 +787,10 @@ impl<'a> Run<'a> {
     }
 
     fn begin_mapped(&mut self, visit: &Visit, node: &Node) -> Result<()> {
+        // The action of a loop with a progress check does not run again while the check pauses it.
+        if !visit.is_instance() && node.progress().is_some() && !self.progress_entry(visit, node)? {
+            return Ok(());
+        }
         // An action that runs many times at once, or sends out items, has no single job the limit on
         // runs in a row could count. Its entries are counted instead.
         let repeats = node.multi_instance().is_some() || node.loop_spec().is_some() || node.called_process().is_some();
@@ -768,7 +799,7 @@ impl<'a> Run<'a> {
             let before: i64 = self.ctx.tx.query_row(
                 "SELECT COUNT(*) FROM visits WHERE item_id = ?1 AND node_id = ?2 AND id != ?3
                    AND json_extract(meta, '$.instance') IS NULL AND entered_at >= ?4",
-                params![self.item.id, node.id, visit.id, self.last_step_in()?],
+                params![self.item.id, node.id, visit.id, self.guard_since(&node.id)?],
                 |r| r.get(0),
             )?;
             if before >= limit {
@@ -1017,7 +1048,7 @@ impl<'a> Run<'a> {
             "SELECT COUNT(*), COALESCE(SUM(created_at >= ?3), 0) FROM jobs
              WHERE item_id = ?1 AND node_id = ?2 AND json_extract(spec, '$.conditions') IS NOT NULL
                AND json_extract(spec, '$.asks') IS NULL",
-            params![self.item.id, node.id, self.last_step_in()?],
+            params![self.item.id, node.id, self.guard_since(&node.id)?],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let stopped = streak >= crate::model::DEFAULT_MAX_RUNS as i64;
@@ -1187,6 +1218,8 @@ impl<'a> Run<'a> {
             })?;
             return self.problem(visit, problem);
         }
+        // One run of a loop's action that completed by itself: measured once, whatever retries it took.
+        self.progress_mark(visit, node)?;
         if visit.is_instance() {
             return self.close(&visit.id, &[], ENGINE);
         }
@@ -1429,7 +1462,7 @@ impl<'a> Run<'a> {
                 "SELECT COUNT(*) FROM jobs WHERE item_id = ?1 AND node_id = ?2 AND kind = 'command'
                    AND json_extract(spec, '$.instance') IS NULL AND json_extract(spec, '$.conditions') IS NULL
                    AND created_at >= ?3",
-                params![self.item.id, node.id, self.last_step_in()?],
+                params![self.item.id, node.id, self.guard_since(&node.id)?],
                 |r| r.get(0),
             )?
         };

@@ -858,6 +858,50 @@ export type GateState =
   | "cancelled"
   | "closed_without_result";
 
+/** The progress check of a loop's action (`data.progress`). */
+export interface ProgressPolicy {
+  scope?: string;
+  state?: string[];
+  measure: string;
+  direction?: "decrease" | "increase";
+  allowance?: number;
+  ceiling: number;
+  inputs?: string[];
+  unresolved?: string;
+  eligible?: string;
+}
+
+export interface ProgressMark {
+  seq: number;
+  epoch: string;
+  kind: "baseline" | "iteration" | "correction" | "epoch";
+  item_id: string;
+  visit_id: string | null;
+  measure: number | null;
+  units: string[] | null;
+  unresolved: number | null;
+  eligible: number | null;
+  verdict: "" | "progress" | "no_progress" | "repeated" | "finished" | "stop";
+  code: string;
+  detail: string;
+  ceiling: number | null;
+  actor: string;
+  at: string;
+}
+
+export interface ProgressLoop {
+  node_id: string;
+  node_name: string;
+  policy: ProgressPolicy;
+  scope?: string;
+  epoch?: string;
+  runs?: number;
+  ceiling?: number;
+  paused?: { code: string; detail: string } | null;
+  problem?: string;
+  marks?: ProgressMark[];
+}
+
 export interface GateReport {
   strict: boolean;
   /** Why an item with nothing left open has not completed: the proof its route owes is missing. */
@@ -1352,6 +1396,9 @@ export const api = {
     call<ItemView>("POST", `/items/${id}/advance`, { actor }),
   itemDelete: (id: string) => call<unknown>("DELETE", `/items/${id}`),
   /** Runs a mandatory action again on the item's current inputs; the earlier receipts stay. */
+  itemProgress: (id: string) => call<{ loops: ProgressLoop[] }>("GET", `/items/${id}/progress`),
+  progressResume: (id: string, nodeId: string, reason: string, actor?: string, ceiling?: number) =>
+    call<{ resumed: string }>("POST", `/items/${id}/progress/resume`, { node_id: nodeId, reason, actor, ceiling }),
   itemRevalidate: (id: string, nodeId: string, reason: string, actor?: string) =>
     call<ItemView>("POST", `/items/${id}/revalidate`, { node_id: nodeId, reason, actor }),
   itemStart: (id: string) => call<ItemView>("POST", `/items/${id}/start`, {}),
