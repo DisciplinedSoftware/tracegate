@@ -139,6 +139,13 @@ fn render_spec(spec: &RunSpec, item: &Item, vars: &Vars) -> std::result::Result<
         }
         rendered
     })
+    .and_then(|mut rendered| {
+        let claims = crate::locks::resolve(&spec.resources, &spec.capacity, &vars)?;
+        if crate::locks::claims_anything(&claims) {
+            rendered["claims"] = claims;
+        }
+        Ok(rendered)
+    })
 }
 
 /// What a worker must support to run a job with this spec.
@@ -280,6 +287,7 @@ pub fn external_answered(ctx: &Ctx, item_id: &str, visit_id: &str, result: Value
 /// A protected command may have had its effect, and nothing says how it ended: the job stops
 /// with an unresolved record. Nothing runs it again until a person reconciles it (`job_reconcile`).
 pub fn in_doubt(ctx: &Ctx, job: &Job, why: &str, attempt_status: &str) -> Result<()> {
+    crate::locks::in_doubt(ctx, &job.id, why)?;
     let at = now();
     ctx.tx.execute(
         "UPDATE jobs SET status = 'failed', recovery = 'unresolved', recovery_reason = ?2, error = ?2, token = NULL,
@@ -1315,6 +1323,18 @@ impl<'a> Run<'a> {
                 }
             }
         }
+        let mut scope = vars.clone();
+        scope.insert("item".into(), json!({ "id": self.item.id, "name": self.item.name, "ref": self.item.external_ref }));
+        let claims = match crate::locks::resolve(&spec.resources, &spec.capacity, &scope) {
+            Ok(claims) => claims,
+            Err(problem) => {
+                return self
+                    .problem(visit, format!("What the request of '{}' needs cannot be worked out: {problem}.", node.label()));
+            }
+        };
+        if let Some(problem) = crate::locks::impossible(self.ctx, &claims)? {
+            return self.problem(visit, format!("The request of '{}' cannot be handed out: {problem}.", node.label()));
+        }
         let definition_digest = match &self.item.snapshot_id {
             Some(id) => Some(crate::snapshot::manifest(self.ctx.tx, id)?.0),
             None => None,
@@ -1324,8 +1344,8 @@ impl<'a> Run<'a> {
         // engine's own step) finds the one there is.
         self.ctx.tx.execute(
             "INSERT INTO external_requests (id, operation_id, item_id, process_id, visit_id, node_id, node_name, type, pool,
-                                            input, contract, snapshot_id, definition_digest, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+                                            input, contract, snapshot_id, definition_digest, created_at, updated_at, claims)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15)
              ON CONFLICT(visit_id) DO NOTHING",
             params![
                 new_id("ext"),
@@ -1341,7 +1361,8 @@ impl<'a> Run<'a> {
                 serde_json::to_string(&spec.result)?,
                 self.item.snapshot_id,
                 definition_digest,
-                at
+                at,
+                claims.to_string()
             ],
         )?;
         Ok(())
@@ -1417,8 +1438,16 @@ impl<'a> Run<'a> {
         vars.extend(locals.clone());
         let fallback = json!({ "command": spec.command, "allow_failure": spec.allow_failure });
         let script_of = Some(node);
-        let (status, error, mut rendered) = match render_spec(spec, self.item, &vars) {
+        let prepared = render_spec(spec, self.item, &vars);
+        let impossible = match &prepared {
+            Ok(v) if v.get("claims").is_some() => crate::locks::impossible(self.ctx, &v["claims"])?,
+            _ => None,
+        };
+        let (status, error, mut rendered) = match prepared {
             Err(problem) => ("failed", format!("The command could not be prepared: {problem}."), fallback),
+            Ok(v) if impossible.is_some() => {
+                ("failed", format!("The command cannot be handed out: {}.", impossible.clone().unwrap_or_default()), v)
+            }
             Ok(v) if streak >= spec.max_runs() as i64 => (
                 "failed",
                 format!(
@@ -4184,6 +4213,8 @@ pub fn expire_leases(ctx: &Ctx) -> Result<usize> {
             "UPDATE job_attempts SET status = 'lost', finished_at = ?2, diagnostic = ?3 WHERE attempt_id = ?1",
             params![job.attempt_id, now(), error],
         )?;
+        // The command may still be running wherever its worker was: what it writes stays locked.
+        crate::locks::in_doubt(ctx, &job.id, &error)?;
         let lost: i64 = ctx.tx.query_row("SELECT lost FROM jobs WHERE id = ?1", [&job.id], |r| r.get(0))?;
         let mut job = job.clone();
         if lost < MAX_LOST_WORKERS {

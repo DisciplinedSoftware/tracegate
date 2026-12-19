@@ -669,3 +669,17 @@ ol.visits li { display: flex; gap: 8px; }
 .gate-stale, .gate-blocked, .gate-rejected, .gate-closed_without_result { background: #fde8e8; border-color: #c94a4a; color: #7a1f1f; }
 .gate-superseded, .gate-cancelled, .gate-not_reached { color: var(--text-muted, #666); }
 .gate-running, .gate-waiting { background: #e8f0fd; border-color: #4a73c9; color: #1f3d7a; }
+
+/* Resources: locks and capacity */
+.resources-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 18px 0 0; }
+.resources-panel h2 { font-size: 13.5px; margin-bottom: 6px; display: flex; gap: 8px; align-items: baseline; }
+.resources-panel h2 .small { font-weight: 400; }
+.resources-panel table { width: 100%; border-collapse: collapse; margin: 6px 0; }
+.resources-panel th, .resources-panel td { text-align: left; padding: 3px 6px; border-top: 1px solid var(--border); vertical-align: top; }
+.resources-panel tr.in-doubt td { background: #fff4e5; }
+.resources-panel .capacity { display: inline-block; margin-right: 10px; padding: 1px 7px; border-radius: 9px; border: 1px solid var(--border-strong); }
+.resources-panel .capacity.over { border-color: #c94a4a; color: #7a1f1f; }
+.resources-panel .waiting { margin: 6px 0; padding-left: 18px; }
+.resources-panel .release-hold, .resources-panel .capacity-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; margin: 6px 0; }
+.resources-panel .release-hold label { display: flex; flex-direction: column; gap: 2px; flex: 1 1 260px; }
+.resources-panel .capacity-form input { width: 110px; }

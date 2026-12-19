@@ -126,6 +126,13 @@ pub struct RunSpec {
     /// inputs it was queued with, and sees a stable `$TG_OPERATION_ID` to deduplicate on.
     #[serde(default, skip_serializing_if = "is_false")]
     pub protected: bool,
+    /// Named resources the command needs while it runs: `{ key: "path:${repo}", mode: write }`
+    /// (`read` is shared, `write` exclusive). It is handed out only with all of them. See `locks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<crate::locks::ResourceClaim>,
+    /// Slots of the workspace's counted capacity pools it takes while it runs: `{ farm: 1 }`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub capacity: std::collections::BTreeMap<String, u32>,
 }
 
 /// An action whose work is done outside Tracegate, by a system that takes requests and answers
@@ -147,6 +154,13 @@ pub struct ExternalSpec {
     pub input: std::collections::BTreeMap<String, String>,
     /// What the answer must be. Required.
     pub result: ResultContract,
+    /// Named resources held from the moment a responder takes the request until it ends, without
+    /// a worker. As for a command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<crate::locks::ResourceClaim>,
+    /// Slots of capacity pools held for the whole request.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub capacity: std::collections::BTreeMap<String, u32>,
 }
 
 impl ExternalSpec {
@@ -156,6 +170,7 @@ impl ExternalSpec {
             return Err("it needs a type".into());
         }
         spec.result.check(false).map_err(|p| format!("its result contract: {p}"))?;
+        crate::locks::check(&spec.resources, &spec.capacity)?;
         Ok(spec)
     }
     pub fn pool(&self) -> &str {
@@ -1258,6 +1273,11 @@ impl Edge {
     }
 }
 
+/// A capacity pool name: letters, digits, '_' and '-'.
+pub fn valid_capacity_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
 fn valid_id(id: &str) -> bool {
     let mut chars = id.chars();
     match chars.next() {
@@ -1667,6 +1687,9 @@ impl Graph {
                     && let Err(problem) = contract.check(true)
                 {
                     return Err(AppError::invalid(format!("the result contract of '{}' cannot be used: {problem}", n.label())));
+                }
+                if let Err(problem) = crate::locks::check(&run.resources, &run.capacity) {
+                    return Err(AppError::invalid(format!("what '{}' needs while it runs: {problem}", n.label())));
                 }
                 if run.protected && run.result.is_none() {
                     return Err(AppError::invalid(format!(

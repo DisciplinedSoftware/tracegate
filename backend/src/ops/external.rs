@@ -296,14 +296,13 @@ fn external_claim(ctx: &Ctx, input: ClaimInput) -> Result<Value> {
     let (id, again) = match again {
         Some(id) => (id, true),
         None => {
-            let Some(id) = ctx
-                .tx
-                .query_row(
-                    &format!("SELECT id FROM external_requests WHERE status = 'pending' AND {filter} ORDER BY created_at, rowid LIMIT 1"),
-                    params![pools_json, types_json],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
+            // The same scheduler as the workers': the request is taken with what it needs, held
+            // until it ends, without a worker.
+            let Some(id) = crate::locks::pick(ctx, |c| {
+                c.kind == "request"
+                    && pools.contains(&c.pool)
+                    && (input.types.is_empty() || c.needs.first().is_some_and(|t| input.types.contains(t)))
+            })?
             else {
                 return Ok(json!({ "request": null }));
             };

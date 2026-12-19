@@ -888,6 +888,38 @@ export interface GateReport {
   }[];
 }
 
+export interface ResourceHold {
+  id: string;
+  holder: string;
+  holder_kind: "job" | "request";
+  operation_id: string | null;
+  generation: number;
+  item_id: string;
+  item_name: string;
+  node_name: string;
+  key: string;
+  mode: "read" | "write" | "slots";
+  amount: number;
+  /** Why its work's outcome is in doubt; empty when it is not. */
+  in_doubt: string;
+  since: string;
+}
+
+export interface ResourceStatus {
+  holds: ResourceHold[];
+  waiting: {
+    kind: "job" | "request";
+    id: string;
+    item_id: string;
+    item_name: string;
+    node_name: string;
+    position: number;
+    since: string;
+    waits_for: string[];
+  }[];
+  capacity: { name: string; slots: number; in_use: number }[];
+}
+
 export interface ItemRow extends Item {
   process_name: string;
   current: string[];
@@ -1486,6 +1518,10 @@ export const api = {
     doc.kind === "link" ? (doc.url ?? "#") : `/api/documents/${doc.id}/content`,
 
   storageUsage: () => call<StorageUsage>("GET", "/storage"),
+  resourceStatus: () => call<ResourceStatus>("GET", "/resources"),
+  capacitySet: (name: string, slots: number) => call<unknown>("PUT", `/capacity/${encodeURIComponent(name)}`, { slots }),
+  holdRelease: (holdId: string, reason: string, actor?: string) =>
+    call<unknown>("POST", `/holds/${holdId}/release`, { reason, actor }),
   storageCollect: (dryRun: boolean) =>
     call<StorageCollect>("POST", "/storage/collect", { dry_run: dryRun }),
   storageVerify: () => call<StorageVerify>("GET", "/storage/verify"),

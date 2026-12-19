@@ -13,6 +13,7 @@ pub mod expr;
 pub mod feel;
 pub mod http;
 pub mod layout;
+pub mod locks;
 pub mod mcp;
 pub mod model;
 pub mod ops;

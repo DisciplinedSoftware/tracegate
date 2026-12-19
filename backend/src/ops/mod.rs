@@ -27,6 +27,7 @@ pub mod job;
 pub mod process;
 pub mod project;
 pub mod report;
+pub mod resources;
 pub mod storage;
 
 pub struct Ctx<'a> {
@@ -187,6 +188,7 @@ pub fn registry() -> &'static [Op] {
         ops.extend(attach::ops());
         ops.extend(report::ops());
         ops.extend(storage::ops());
+        ops.extend(resources::ops());
         // Results and reconciliations may cite file:// evidence: read it before the transaction.
         for o in &mut ops {
             if matches!(o.name, "job_complete" | "job_reconcile" | "external_submit" | "external_reconcile") {

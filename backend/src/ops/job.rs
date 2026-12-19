@@ -220,17 +220,11 @@ fn job_claim(ctx: &Ctx, input: ClaimInput) -> Result<Value> {
     )?;
     let any = pools.iter().any(|p| p == "*");
     let capabilities: Vec<String> = input.capabilities.unwrap_or_default();
-    let found: Option<String> = ctx
-        .tx
-        .query_row(
-            "SELECT id FROM jobs WHERE status = 'queued' AND kind = 'command'
-               AND (?1 OR pool IN (SELECT value FROM json_each(?2)))
-               AND NOT EXISTS (SELECT 1 FROM json_each(jobs.requires) r WHERE r.value NOT IN (SELECT value FROM json_each(?3)))
-             ORDER BY created_at, rowid LIMIT 1",
-            params![any, json!(pools).to_string(), json!(capabilities).to_string()],
-            |r| r.get(0),
-        )
-        .optional()?;
+    // One scheduler for all the workspace's work: the oldest job this worker can run whose
+    // resources and capacity can all be had now, taken with them.
+    let found = crate::locks::pick(ctx, |c| {
+        c.kind == "job" && (any || pools.contains(&c.pool)) && c.needs.iter().all(|n| capabilities.contains(n))
+    })?;
     let Some(id) = found else { return Ok(json!({ "job": null })) };
     let lease = input.lease_seconds.unwrap_or(DEFAULT_LEASE_SECONDS).clamp(0.0, 3600.0);
     let token = new_id("lease");

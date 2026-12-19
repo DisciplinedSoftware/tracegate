@@ -325,6 +325,7 @@ CREATE TABLE IF NOT EXISTS external_requests (
     contract            TEXT NOT NULL,
     snapshot_id         TEXT,
     definition_digest   TEXT,
+    claims              TEXT NOT NULL DEFAULT '{}',
     status              TEXT NOT NULL DEFAULT 'pending',
         -- pending, claimed, running, completed, withdrawn, cancel_requested, cancelled
     owner               TEXT,
@@ -416,6 +417,32 @@ BEGIN SELECT RAISE(ABORT, 'evidence is never changed'); END;
 CREATE TRIGGER IF NOT EXISTS evidence_kept BEFORE DELETE ON evidence
 BEGIN SELECT RAISE(ABORT, 'evidence is never deleted'); END;
 CREATE INDEX IF NOT EXISTS documents_sha ON documents(sha256);
+-- Resource locks and capacity slots taken by work when it is handed out, released when it ends
+-- (kept, released, as history). `holder` is a job or an external request.
+CREATE TABLE IF NOT EXISTS holds (
+    id            TEXT PRIMARY KEY,
+    holder        TEXT NOT NULL,
+    holder_kind   TEXT NOT NULL CHECK (holder_kind IN ('job', 'request')),
+    operation_id  TEXT,
+    generation    INTEGER NOT NULL,
+    item_id       TEXT NOT NULL,
+    node_name     TEXT NOT NULL,
+    key           TEXT NOT NULL,
+    mode          TEXT NOT NULL CHECK (mode IN ('read', 'write', 'slots')),
+    amount        INTEGER NOT NULL DEFAULT 1,
+    in_doubt      TEXT NOT NULL DEFAULT '',
+    acquired_at   TEXT NOT NULL,
+    released_at   TEXT,
+    released_why  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS holds_active ON holds(released_at, key);
+CREATE INDEX IF NOT EXISTS holds_holder ON holds(holder);
+-- Counted capacity shared by all work of the workspace.
+CREATE TABLE IF NOT EXISTS capacity_pools (
+    name        TEXT PRIMARY KEY,
+    slots       INTEGER NOT NULL CHECK (slots >= 0),
+    updated_at  TEXT NOT NULL
+);
 -- Strict processes: each result of a mandatory action (or of an action that requires one) as a
 -- receipt, with the manifest of what it was worked out from: the versions of its declared inputs,
 -- the receipts it depended on, the definitions it ran under. Receipts are never deleted; only
@@ -634,14 +661,18 @@ impl App {
         conn.pragma_update(None, "user_version", STORE_VERSION)?;
         conn.execute_batch(SCHEMA)?;
         // Stores made before a column was added get it.
-        for (table, column) in [("items", "archived_at"), ("processes", "archived_at")] {
+        for (table, column, kind) in [
+            ("items", "archived_at", "TEXT"),
+            ("processes", "archived_at", "TEXT"),
+            ("external_requests", "claims", "TEXT NOT NULL DEFAULT '{}'"),
+        ] {
             let has: bool = conn.query_row(
                 &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
                 [column],
                 |r| r.get(0),
             )?;
             if !has {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
         conn.execute_batch(

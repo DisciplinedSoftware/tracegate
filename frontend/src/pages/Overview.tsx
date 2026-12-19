@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { useProject } from "../project";
+import { ResourcesPanel } from "../components/ResourcesPanel";
 import {
   api,
   type Delivery,
@@ -641,6 +642,7 @@ export function Overview() {
           </table>
         </div>
       )}
+      <ResourcesPanel />
       <StoragePanel />
     </div>
   );
