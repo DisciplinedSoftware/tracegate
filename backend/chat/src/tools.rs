@@ -4,7 +4,7 @@
 use serde_json::Value;
 use tracegate::ops;
 
-/// One tool: an operation of `ops::surface()`.
+/// One tool: an operation of `ops::agent_surface()`.
 #[derive(Clone, Debug)]
 pub struct ToolDef {
     pub name: &'static str,
@@ -17,14 +17,14 @@ pub struct ToolDef {
 
 /// Every tool a chat is offered.
 pub fn catalog() -> Vec<ToolDef> {
-    ops::surface()
+    ops::agent_surface()
         .map(|op| ToolDef { name: op.name, description: op.summary, schema: op.schema.clone(), changes: op.mutating() })
         .collect()
 }
 
 /// Whether `name` is a tool a chat may call, and whether it changes something.
 pub fn lookup(name: &str) -> Option<ToolDef> {
-    ops::find_public(name).map(|op| ToolDef {
+    ops::find_for_agents(name).map(|op| ToolDef {
         name: op.name,
         description: op.summary,
         schema: op.schema.clone(),

@@ -276,6 +276,25 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
             }
         })?
     };
+    // Publication: queued revisions of shared projects go to their service in the background.
+    // The engine never waits for it; with no shared project it does nothing.
+    let publisher = {
+        let (app, stop) = (app.clone(), stop.clone());
+        std::thread::Builder::new().name("publisher".into()).spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let report = tracegate::publish::send::step(&app, tracegate::publish::send::now());
+                for problem in report.problems {
+                    tracing::warn!("publication: {problem}");
+                }
+                for _ in 0..4 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        })?
+    };
     let options = WorkerOptions {
         name: "desktop".into(),
         pools: if args.pools.is_empty() { vec!["default".into()] } else { args.pools.clone() },
@@ -358,6 +377,7 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
         let _ = t.join();
     }
     let _ = clock.join();
+    let _ = publisher.join();
     drop(advertised);
     Ok(())
 }

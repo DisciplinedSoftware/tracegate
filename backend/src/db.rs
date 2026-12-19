@@ -516,6 +516,85 @@ CREATE TABLE IF NOT EXISTS input_versions (
     set_at   TEXT NOT NULL,
     PRIMARY KEY (item_id, name, version)
 );
+
+-- Sharing a project with the optional publication service (see publish/). Private until a person
+-- turns it on; the publisher credential is never here (the system's credential store keeps it).
+CREATE TABLE IF NOT EXISTS sharing (
+    project_id      TEXT PRIMARY KEY REFERENCES projects(id),
+    service_url     TEXT NOT NULL,
+    publisher_id    TEXT NOT NULL DEFAULT '',
+    -- Publish a new revision by itself when the project changes.
+    auto            INTEGER NOT NULL DEFAULT 0,
+    -- Nothing is sent while paused; what is queued stays queued.
+    paused          INTEGER NOT NULL DEFAULT 0,
+    -- What the service was last seen to show, and when a revision was last acknowledged.
+    server_head     INTEGER,
+    -- The highest revision the service ever showed: a new one always goes after it.
+    server_last     INTEGER NOT NULL DEFAULT 0,
+    auto_checked_at TEXT,
+    last_success_at TEXT,
+    last_attempt_at TEXT,
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+-- Revisions made for publication, frozen when made: their manifest and objects never change.
+CREATE TABLE IF NOT EXISTS publications (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id      TEXT NOT NULL REFERENCES projects(id),
+    revision        INTEGER NOT NULL,
+    parent_revision INTEGER,
+    manifest        TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    -- queued → sending → committed; blocked (its checks found something), superseded (a newer one
+    -- went instead, none of it sent), cancelled, conflict (the service refused it: repair it).
+    state           TEXT NOT NULL CHECK (state IN ('blocked', 'queued', 'sending', 'committed', 'superseded', 'cancelled', 'conflict')),
+    reason          TEXT NOT NULL DEFAULT 'manual',
+    findings        TEXT NOT NULL DEFAULT '[]',
+    -- Once the commit was asked for, the service may have shown it: never superseded after that.
+    commit_sent     INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_try_at     TEXT,
+    last_error      TEXT NOT NULL DEFAULT '',
+    receipt         TEXT,
+    created_at      TEXT NOT NULL,
+    acked_at        TEXT,
+    UNIQUE (project_id, revision)
+);
+CREATE INDEX IF NOT EXISTS publications_project ON publications(project_id, seq);
+-- The objects of each revision, kept in the blob store until the service has them.
+CREATE TABLE IF NOT EXISTS publication_objects (
+    publication_seq INTEGER NOT NULL REFERENCES publications(seq),
+    sha256          TEXT NOT NULL,
+    size            INTEGER NOT NULL,
+    kind            TEXT NOT NULL,
+    PRIMARY KEY (publication_seq, sha256)
+);
+-- Requests to the service that wait for it to answer: a revoked link or a withdrawal is pending
+-- until the service confirms it.
+CREATE TABLE IF NOT EXISTS share_requests (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL REFERENCES projects(id),
+    kind        TEXT NOT NULL CHECK (kind IN ('link_revoke', 'withdraw')),
+    target      TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL CHECK (state IN ('pending', 'done')),
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    next_try_at TEXT,
+    last_error  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    done_at     TEXT
+);
+-- A person's decisions on what the checks before publication found: evidence whose content
+-- cannot be checked (publish it or withhold it), and findings that are not secrets after all.
+CREATE TABLE IF NOT EXISTS share_reviews (
+    project_id  TEXT NOT NULL REFERENCES projects(id),
+    subject     TEXT NOT NULL,
+    decision    TEXT NOT NULL CHECK (decision IN ('publish', 'withhold', 'not_secret')),
+    reason      TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT '',
+    at          TEXT NOT NULL,
+    PRIMARY KEY (project_id, subject)
+);
 "#;
 
 /// What `workspace.json` says a store is. A data directory without it, or with another format or

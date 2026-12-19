@@ -55,7 +55,7 @@ impl TracegateMcp {
 }
 
 pub fn tools() -> Vec<Tool> {
-    ops::surface()
+    ops::agent_surface()
         .map(|op| {
             let schema = op.schema.as_object().cloned().unwrap_or_default();
             let annotations = ToolAnnotations::new()
@@ -88,7 +88,7 @@ impl ServerHandler for TracegateMcp {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let Some(op) = ops::find_public(&request.name) else {
+        let Some(op) = ops::find_for_agents(&request.name) else {
             return Err(McpError::invalid_params(format!("unknown tool '{}'", request.name), None));
         };
         let input = Value::Object(request.arguments.unwrap_or_default());

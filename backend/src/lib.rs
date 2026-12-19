@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod model;
 pub mod ops;
 pub mod owner;
+pub mod publish;
 pub mod seed;
 pub mod snapshot;
 pub mod source;

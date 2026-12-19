@@ -234,7 +234,9 @@ pub fn record_failed_attempt(ctx: &Ctx, job: &db::Job, attempt_id: &str, actor: 
 fn referenced(ctx: &Ctx) -> Result<BTreeSet<String>> {
     let mut stmt = ctx.tx.prepare(
         "SELECT sha256 FROM documents WHERE kind = 'file' AND sha256 IS NOT NULL
-         UNION SELECT sha256 FROM evidence WHERE sha256 IS NOT NULL AND verified = 'bytes'",
+         UNION SELECT sha256 FROM evidence WHERE sha256 IS NOT NULL AND verified = 'bytes'
+         UNION SELECT o.sha256 FROM publication_objects o JOIN publications p ON p.seq = o.publication_seq
+                WHERE p.state IN ('blocked', 'queued', 'sending', 'conflict')",
     )?;
     let all = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
     Ok(all)

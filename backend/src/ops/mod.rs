@@ -77,6 +77,10 @@ pub struct Op {
     /// Only for the runtime's own workers, in its process: not a REST route, MCP tool or
     /// OpenAPI operation. Nothing outside the desktop can take or report a job.
     pub internal: bool,
+    /// Offered to agents (MCP and the chat's tools). Off for what a person decides alone, such as
+    /// making a private project visible to others: such an operation is a REST route of the
+    /// desktop's own interface only.
+    pub agents: bool,
     run: Handler,
     /// Work done before the transaction, without holding the store: streaming and hashing files
     /// the input names (see `storage::resolve_locators`). It may complete the input.
@@ -98,6 +102,11 @@ impl Op {
         self
     }
     /// Keeps this operation inside the runtime (see [`Op::internal`]).
+    /// Only a person, through the desktop's interface: not an MCP or chat tool.
+    pub fn person_only(mut self) -> Op {
+        self.agents = false;
+        self
+    }
     pub fn internal(mut self) -> Op {
         self.internal = true;
         self
@@ -165,6 +174,7 @@ where
         schema,
         audit: true,
         internal: false,
+        agents: true,
         prepare: None,
         direct: None,
         run: Box::new(move |ctx, input| {
@@ -189,6 +199,7 @@ pub fn registry() -> &'static [Op] {
         ops.extend(report::ops());
         ops.extend(storage::ops());
         ops.extend(resources::ops());
+        ops.extend(crate::publish::ops());
         // Results and reconciliations may cite file:// evidence: read it before the transaction.
         for o in &mut ops {
             if matches!(o.name, "job_complete" | "job_reconcile" | "external_submit" | "external_reconcile") {
@@ -206,6 +217,25 @@ pub fn find(name: &str) -> Option<&'static Op> {
 /// The operations callers outside the runtime may use: REST, MCP and OpenAPI are generated from these.
 pub fn surface() -> impl Iterator<Item = &'static Op> {
     registry().iter().filter(|o| !o.internal)
+}
+
+/// The operations agents may call: MCP tools and the chat's tools.
+pub fn agent_surface() -> impl Iterator<Item = &'static Op> {
+    surface().filter(|o| o.agents)
+}
+
+/// An operation of the [`agent_surface`] by name.
+pub fn find_for_agents(name: &str) -> Option<&'static Op> {
+    agent_surface().find(|o| o.name == name)
+}
+
+/// Runs another operation inside the transaction of this one: what it reads is the same snapshot.
+pub(crate) fn call_in(ctx: &Ctx, name: &str, input: Value) -> Result<Value> {
+    let op = find(name).ok_or_else(|| AppError::NotFound(format!("unknown operation '{name}'")))?;
+    if op.direct.is_some() {
+        return Err(AppError::Internal(format!("'{name}' runs outside a transaction")));
+    }
+    (op.run)(ctx, input)
 }
 
 /// An operation of the [`surface`] by name.
@@ -226,12 +256,14 @@ impl Runner for App {
 
 /// Shortens bulky fields so the audit log stays readable.
 fn audit_detail(input: &Value) -> Value {
+    // What looks like a credential is not kept in the history (see publish::scan).
+    let input = &crate::publish::scan::redact(input);
     match input {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
                 let v = match v {
-                    Value::String(_) if k == "token" => json!("<hidden>"),
+                    Value::String(_) if k == "token" || k == "credential" => json!("<hidden>"),
                     Value::String(s) if s.len() > 300 => json!(format!("<{} characters>", s.len())),
                     Value::Object(_) | Value::Array(_) if k == "graph" => json!("<graph>"),
                     other => other.clone(),

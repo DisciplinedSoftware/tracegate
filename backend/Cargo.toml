@@ -33,6 +33,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 chrono-tz = "0.10.4"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 fancy-regex = "0.21.0"
+keyring = "4"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 libc = "0.2.191"
 rmcp = { version = "3.12.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
@@ -57,3 +58,9 @@ uuid = { version = "1.29.3", features = ["v4"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
+
+[dev-dependencies]
+# The publication service, started in-process by tests/publication.rs. Only tests use it: the
+# runtime never depends on the service, nor the service on the runtime.
+tracegate-share = { path = "share" }
+ureq = { version = "3", features = ["json", "cookies"] }

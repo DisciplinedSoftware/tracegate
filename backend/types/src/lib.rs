@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod publication;
+
 /// The version of the shared records. A reader refuses records of a major version it does not know.
 pub const SCHEMA_VERSION: u32 = 1;
 

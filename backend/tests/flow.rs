@@ -51,12 +51,20 @@ fn every_operation_is_exposed_as_rest_route_and_mcp_tool() {
         for p in op.path_params() {
             assert!(op.schema["properties"].get(p).is_some(), "{}: path parameter {p} is not an input field", op.name);
         }
+        let path = &openapi["paths"][format!("/api{}", op.path)][op.method.to_lowercase()];
+        assert_eq!(path["operationId"], op.name, "no REST route for {}", op.name);
+        // What a person decides alone (sharing a private project) is not offered to agents.
+        if !op.agents {
+            assert!(op.name.starts_with("share_"), "{} is kept from agents", op.name);
+            assert!(tools.iter().all(|t| t.name != op.name), "{} is an MCP tool", op.name);
+            continue;
+        }
         let tool = tools.iter().find(|t| t.name == op.name).unwrap_or_else(|| panic!("no MCP tool for {}", op.name));
         assert_eq!(Value::Object((*tool.input_schema).clone()), op.schema);
         let path = &openapi["paths"][format!("/api{}", op.path)][op.method.to_lowercase()];
         assert_eq!(path["operationId"], op.name, "no REST route for {}", op.name);
     }
-    assert_eq!(tools.len(), registry.len());
+    assert_eq!(tools.len(), registry.iter().filter(|o| o.agents).count());
     // Building the router panics on conflicting or malformed routes.
     let app = std::sync::Arc::new(App::temporary().unwrap());
     let _ =
