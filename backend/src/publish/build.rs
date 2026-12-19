@@ -150,7 +150,10 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
 
     let processes = db::list_processes(ctx.tx, Some("process"), Some(project_id))?;
     let mut snapshots = BTreeSet::new();
+    // What the viewer lists first: the processes and their items, without loading each one.
+    let mut index = Vec::new();
     for p in &processes {
+        let mut items_index = Vec::new();
         c.read_model("definitions", format!("process:{}", p.id), &p.name, "process_get", json!({ "process_id": p.id }));
         c.read_model(
             "definitions",
@@ -171,6 +174,8 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         c.read_model("reports", format!("report:process:{}", p.id), &p.name, "report_process", json!({ "process_id": p.id }));
         for item in db::list_items_archived(ctx.tx, Some(&p.id), None, true)? {
             let (id, name) = (item.id.clone(), item.name.clone());
+            items_index.push(json!({ "id": id, "name": name, "status": item.status, "outcome": item.outcome,
+                                     "created_at": item.created_at, "updated_at": item.updated_at, "parent_item_id": item.parent_item_id }));
             if let Some(s) = &item.snapshot_id {
                 snapshots.insert(s.clone());
             }
@@ -196,7 +201,11 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
                 json!({ "attempts": attempts, "evidence": evidence, "receipts": receipts }),
             );
         }
+        index.push(json!({ "id": p.id, "name": p.name, "version": p.version, "items": items_index }));
     }
+    c.record("project", "index".into(), "Index", json!({ "processes": index }));
+    // How each kind of node is drawn, for the viewer's diagrams.
+    c.read_model("definitions", "meta:kinds".into(), "Kinds", "meta_kinds", json!({}));
     // The definitions each item was pinned to when it started: the history shows what ran, not
     // what the definition says now.
     for s in &snapshots {

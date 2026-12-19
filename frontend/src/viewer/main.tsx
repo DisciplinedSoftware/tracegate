@@ -1,0 +1,470 @@
+// The read-only viewer of a published project, served by the publication service. It reads what
+// a desktop published; it has no way to change, run or start anything, and no desktop controls.
+
+import { StrictMode, useEffect, useMemo, useState } from "react";
+import { createRoot } from "react-dom/client";
+import "../app.css";
+import "./viewer.css";
+
+interface Entry {
+  id: string;
+  kind: "record" | "blob";
+  sha256: string;
+  size: number;
+  name?: string;
+}
+
+interface Manifest {
+  project_id: string;
+  revision: number;
+  parent_revision: number | null;
+  created_at: string;
+  sections: Record<string, Entry[]>;
+}
+
+interface RevisionRow {
+  revision: number;
+  parent: number | null;
+  created_at: string;
+  committed_at: string;
+}
+
+class Gone extends Error {}
+
+async function get<T>(path: string): Promise<T> {
+  const r = await fetch(`/api/view/projects/${path}`, { credentials: "same-origin" });
+  if (r.status === 401) throw new Gone("This link was revoked, or the session ended. Ask the owner for a new link.");
+  if (!r.ok) throw new Error(`The service answered ${r.status}.`);
+  return (await r.json()) as T;
+}
+
+function when(iso: string | null | undefined): string {
+  return iso ? new Date(iso).toLocaleString() : "";
+}
+
+function size(n: number): string {
+  return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+}
+
+/** Opens the link: its secret (after '#') is exchanged for a session, then removed from the address. */
+async function open(): Promise<string> {
+  const secret = window.location.hash.slice(1);
+  if (secret.startsWith("tgv_")) {
+    // The secret leaves the address bar and the history before anything else happens.
+    window.history.replaceState(null, "", "/view");
+    const r = await fetch("/api/view/session", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: secret }),
+    });
+    if (!r.ok) throw new Gone("This link is not valid, or was revoked. Ask the owner for a new link.");
+    const { project_id } = (await r.json()) as { project_id: string };
+    sessionStorage.setItem("tracegate.view.project", project_id);
+    window.history.replaceState(null, "", `/view?project=${encodeURIComponent(project_id)}`);
+    return project_id;
+  }
+  const p = new URLSearchParams(window.location.search).get("project") ?? sessionStorage.getItem("tracegate.view.project");
+  if (!p) throw new Gone("Open the link the owner gave you.");
+  return p;
+}
+
+function Viewer() {
+  const [project, setProject] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [revisions, setRevisions] = useState<RevisionRow[]>([]);
+  const [servedAt, setServedAt] = useState("");
+  const [chosen, setChosen] = useState<number | null>(null);
+  useEffect(() => {
+    open()
+      .then(async (p) => {
+        setProject(p);
+        const info = await get<{ head: number | null; revisions: RevisionRow[]; served_at: string }>(encodeURIComponent(p));
+        setRevisions(info.revisions);
+        setServedAt(info.served_at);
+        setChosen(info.head);
+      })
+      .catch((e: Error) => setError(e.message));
+  }, []);
+  if (error) {
+    return (
+      <main className="viewer">
+        <h1>Tracegate</h1>
+        <p role="alert">{error}</p>
+      </main>
+    );
+  }
+  if (!project || chosen === null) {
+    return (
+      <main className="viewer">
+        <p>{project ? "Nothing is published for this project." : "Opening…"}</p>
+      </main>
+    );
+  }
+  return <Revision project={project} revision={chosen} revisions={revisions} servedAt={servedAt} onChoose={setChosen} onGone={setError} />;
+}
+
+function Revision(props: {
+  project: string;
+  revision: number;
+  revisions: RevisionRow[];
+  servedAt: string;
+  onChoose: (r: number) => void;
+  onGone: (m: string) => void;
+}) {
+  const { project, revision } = props;
+  const base = `${encodeURIComponent(project)}/revisions/${revision}`;
+  const [manifest, setManifest] = useState<Manifest | null>(null);
+  const [records, setRecords] = useState<Record<string, unknown>>({});
+  const [selected, setSelected] = useState<{ kind: "process" | "item" | "overview"; id: string } | null>(null);
+  const byId = useMemo(() => {
+    const m: Record<string, Entry> = {};
+    for (const list of Object.values(manifest?.sections ?? {})) for (const e of list) m[e.id] = e;
+    return m;
+  }, [manifest]);
+  const record = <T,>(id: string): T | undefined => records[id] as T | undefined;
+  const load = async (ids: string[]) => {
+    const missing = ids.filter((id) => byId[id] && !(id in records));
+    if (!missing.length) return;
+    try {
+      const got = await Promise.all(missing.map((id) => get<unknown>(`${base}/records/${byId[id].sha256}`)));
+      setRecords((r) => ({ ...r, ...Object.fromEntries(missing.map((id, i) => [id, got[i]])) }));
+    } catch (e) {
+      if (e instanceof Gone) props.onGone(e.message);
+    }
+  };
+  useEffect(() => {
+    setManifest(null);
+    setRecords({});
+    get<Manifest>(base)
+      .then(setManifest)
+      .catch((e: Error) => props.onGone(e.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [base]);
+  useEffect(() => {
+    if (manifest) void load(["project", "publication", "index", "meta:kinds", "report:overview"]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manifest]);
+  const note = record<{ taken_at: string; withheld: { name: string; sha256: string }[] }>("publication");
+  const index = record<{ processes: { id: string; name: string; version: number; items: { id: string; name: string; status: string; outcome: string }[] }[] }>("index");
+  const projectRecord = record<{ name: string; description: string }>("project");
+  const committed = props.revisions.find((r) => r.revision === revision);
+  return (
+    <main className="viewer">
+      <header className="viewer-head">
+        <div>
+          <h1>{projectRecord?.name ?? "Published project"}</h1>
+          {projectRecord?.description && <p className="muted">{projectRecord.description}</p>}
+        </div>
+        <label>
+          Revision{" "}
+          <select value={revision} onChange={(e) => props.onChoose(Number(e.target.value))}>
+            {props.revisions.map((r) => (
+              <option key={r.revision} value={r.revision}>
+                {r.revision} · {when(r.committed_at)}
+              </option>
+            ))}
+          </select>
+        </label>
+      </header>
+      <p className="as-of" role="note">
+        A published copy, not live: revision {revision}, taken {when(note?.taken_at ?? manifest?.created_at)}, published{" "}
+        {when(committed?.committed_at)}. Durations of what was still open are as of when it was taken. Read{" "}
+        {when(props.servedAt)}.
+      </p>
+      <div className="viewer-body">
+        <nav aria-label="Published processes">
+          <button className={selected?.kind === "overview" ? "nav-item active" : "nav-item"} onClick={() => setSelected({ kind: "overview", id: "" })}>
+            Overview
+          </button>
+          {index?.processes.map((p) => (
+            <div key={p.id}>
+              <button
+                className={selected?.id === p.id ? "nav-item active" : "nav-item"}
+                onClick={() => {
+                  setSelected({ kind: "process", id: p.id });
+                  void load([`process:${p.id}`, `process:${p.id}/drawing`]);
+                }}
+              >
+                {p.name} <span className="muted">v{p.version}</span>
+              </button>
+              <ul>
+                {p.items.map((i) => (
+                  <li key={i.id}>
+                    <button
+                      className={selected?.id === i.id ? "nav-item sub active" : "nav-item sub"}
+                      onClick={() => {
+                        setSelected({ kind: "item", id: i.id });
+                        void load([
+                          `process:${p.id}`,
+                          `process:${p.id}/drawing`,
+                          `item:${i.id}/state`,
+                          `item:${i.id}/history`,
+                          `item:${i.id}/gates`,
+                          `item:${i.id}/progress`,
+                          `item:${i.id}/documents`,
+                        ]);
+                      }}
+                    >
+                      {i.name} <span className="muted">({i.status}{i.outcome ? `: ${i.outcome}` : ""})</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </nav>
+        <section className="viewer-main">
+          {!selected || selected.kind === "overview" ? (
+            <Overview report={record("report:overview")} withheld={note?.withheld ?? []} />
+          ) : selected.kind === "process" ? (
+            <ProcessView graph={record(`process:${selected.id}`)} drawing={record(`process:${selected.id}/drawing`)} kinds={record("meta:kinds")} />
+          ) : (
+            <ItemView
+              id={selected.id}
+              process={index?.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id ?? ""}
+              record={record}
+              entries={byId}
+              base={base}
+            />
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}
+
+function Overview({ report, withheld }: { report: unknown; withheld: { name: string; sha256: string }[] }) {
+  const r = report as { processes?: { name: string; items: Record<string, number> }[]; items?: Record<string, number> } | undefined;
+  return (
+    <div>
+      <h2>Overview</h2>
+      {!r ? (
+        <p className="muted">Loading…</p>
+      ) : (
+        <pre className="json" aria-label="Overview report">
+          {JSON.stringify(r, null, 2)}
+        </pre>
+      )}
+      {withheld.length > 0 && <p className="muted">Withheld by the owner: {withheld.map((w) => w.name || w.sha256.slice(0, 12)).join(", ")}.</p>}
+    </div>
+  );
+}
+
+interface GNode {
+  id: string;
+  kind: string;
+  name?: string;
+  parent?: string;
+  position?: { x: number; y: number };
+  size?: { width: number; height: number };
+}
+interface GEdge {
+  id: string;
+  source: string;
+  target: string;
+  name?: string;
+}
+
+/** The diagram, drawn from what was published: shapes, flows, and where the item is. */
+function ProcessView({
+  graph,
+  drawing,
+  kinds,
+  visited,
+  current,
+}: {
+  graph: unknown;
+  drawing: unknown;
+  kinds: unknown;
+  visited?: Set<string>;
+  current?: Set<string>;
+}) {
+  const g = (graph as { graph?: { nodes: GNode[]; edges: GEdge[] }; name?: string } | undefined)?.graph;
+  const lines = (drawing as { lines?: Record<string, [number, number][]> } | undefined)?.lines ?? {};
+  const kindList = (kinds as { node_kinds?: { id: string; category: string; width: number; height: number }[] } | undefined)?.node_kinds ?? [];
+  if (!g) return <p className="muted">Loading…</p>;
+  const kindOf = (n: GNode) => kindList.find((k) => k.id === n.kind);
+  const box = (n: GNode) => {
+    const k = kindOf(n);
+    const s = n.size ?? { width: k?.width ?? 140, height: k?.height ?? 60 };
+    const p = n.position ?? { x: 0, y: 0 };
+    return { x: p.x, y: p.y, w: s.width, h: s.height, category: k?.category ?? "action" };
+  };
+  const boxes = g.nodes.map((n) => ({ n, b: box(n) }));
+  const minX = Math.min(...boxes.map(({ b }) => b.x)) - 30;
+  const minY = Math.min(...boxes.map(({ b }) => b.y)) - 30;
+  const maxX = Math.max(...boxes.map(({ b }) => b.x + b.w)) + 30;
+  const maxY = Math.max(...boxes.map(({ b }) => b.y + b.h)) + 40;
+  const at = (id: string) => boxes.find((x) => x.n.id === id)?.b;
+  return (
+    <figure className="published-diagram">
+      <svg viewBox={`${minX} ${minY} ${maxX - minX} ${maxY - minY}`} role="img" aria-label="Process diagram">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#667085" />
+          </marker>
+        </defs>
+        {g.edges.map((e) => {
+          const line = lines[e.id];
+          const s = at(e.source);
+          const t = at(e.target);
+          const points = line && line.length > 1 ? line : s && t ? [[s.x + s.w / 2, s.y + s.h / 2], [t.x + t.w / 2, t.y + t.h / 2]] : [];
+          return <polyline key={e.id} points={points.map((p) => p.join(",")).join(" ")} fill="none" stroke="#667085" strokeWidth={1.5} markerEnd="url(#arrow)" />;
+        })}
+        {boxes.map(({ n, b }) => {
+          const state = current?.has(n.id) ? "current" : visited?.has(n.id) ? "visited" : "idle";
+          const cls = `shape ${state}`;
+          const label = n.name || n.id;
+          return (
+            <g key={n.id} aria-label={`${label}${state === "current" ? " (here now)" : state === "visited" ? " (passed)" : ""}`}>
+              {b.category === "event" ? (
+                <circle className={cls} cx={b.x + b.w / 2} cy={b.y + b.h / 2} r={Math.min(b.w, b.h) / 2} />
+              ) : b.category === "gate" ? (
+                <polygon className={cls} points={`${b.x + b.w / 2},${b.y} ${b.x + b.w},${b.y + b.h / 2} ${b.x + b.w / 2},${b.y + b.h} ${b.x},${b.y + b.h / 2}`} />
+              ) : (
+                <rect className={cls} x={b.x} y={b.y} width={b.w} height={b.h} rx={8} fill={b.category === "container" ? "none" : undefined} />
+              )}
+              <text x={b.x + b.w / 2} y={b.category === "action" || b.category === "container" ? b.y + (b.category === "container" ? 14 : b.h / 2 + 4) : b.y + b.h + 14} textAnchor="middle">
+                {state === "current" ? "▶ " : state === "visited" ? "✓ " : ""}
+                {label}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+      {current && (
+        <figcaption className="muted">
+          ▶ where the item is now · ✓ where it has been
+        </figcaption>
+      )}
+    </figure>
+  );
+}
+
+interface VisitRow {
+  id: string;
+  node_id: string;
+  node_name: string;
+  status: string;
+  entered_at: string;
+  closed_at: string | null;
+  outcome_label: string;
+  start_actor: string;
+  close_actor: string;
+}
+
+function ItemView({ id, process, record, entries, base }: { id: string; process: string; record: <T>(id: string) => T | undefined; entries: Record<string, Entry>; base: string }) {
+  const state = record<{
+    name: string;
+    status: string;
+    outcome: string;
+    tracking: { current: VisitRow[]; problems: string[] };
+    snapshot?: { root: string; version: number; processes: { process_id: string; version: number; current_version: number | null; changed_since: boolean }[] };
+  }>(`item:${id}/state`);
+  const history = record<{ visits: VisitRow[] }>(`item:${id}/history`);
+  const gates = record<{ gates?: { node_id: string; node_name: string; state: string; mandatory: boolean }[]; unfinished?: string[] }>(`item:${id}/gates`);
+  const progress = record<{ loops?: { node_id: string; node_name: string; runs?: number; ceiling?: number; paused?: { detail: string } | null }[] }>(`item:${id}/progress`);
+  const documents = record<{ documents?: { id: string; name: string; sha256: string | null; size: number | null; kind: string; url: string | null }[] }>(`item:${id}/documents`);
+  const visits = history?.visits ?? [];
+  const visited = new Set(visits.map((v) => v.node_id));
+  const current = new Set((state?.tracking.current ?? []).map((v) => v.node_id));
+  if (!state) return <p className="muted">Loading…</p>;
+  return (
+    <div>
+      <h2>
+        {state.name} <span className="muted">({state.status}{state.outcome ? `: ${state.outcome}` : ""})</span>
+      </h2>
+      {state.tracking.problems.length > 0 && (
+        <ul className="problems" aria-label="Problems">
+          {state.tracking.problems.map((p) => (
+            <li key={p}>⚠ {p}</li>
+          ))}
+        </ul>
+      )}
+      {state.snapshot?.processes.some((p) => p.process_id === state.snapshot!.root && p.changed_since) && (
+        <p className="muted">
+          This item runs on version {state.snapshot.version} of its process, which has changed since: the diagram is the current
+          version, its history is this item&apos;s own.
+        </p>
+      )}
+      <ProcessView graph={record(`process:${process}`)} drawing={record(`process:${process}/drawing`)} kinds={record("meta:kinds")} visited={visited} current={current} />
+      {(gates?.gates?.length ?? 0) > 0 && (
+        <>
+          <h3>Mandatory checks</h3>
+          <ul>
+            {gates!.gates!.map((g) => (
+              <li key={g.node_id}>
+                {g.node_name}: {g.state}{g.mandatory ? " (mandatory)" : ""}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {(gates?.unfinished?.length ?? 0) > 0 && <p>Not complete yet: {gates!.unfinished!.join("; ")}</p>}
+      {(progress?.loops?.length ?? 0) > 0 && (
+        <>
+          <h3>Progress checks</h3>
+          <ul>
+            {progress!.loops!.map((l) => (
+              <li key={l.node_id}>
+                {l.node_name}: {l.runs ?? 0} runs{l.ceiling ? ` of at most ${l.ceiling}` : ""}{l.paused ? ` · paused: ${l.paused.detail}` : ""}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <h3>History</h3>
+      <table className="table" aria-label="History">
+        <thead>
+          <tr>
+            <th>State</th>
+            <th>Status</th>
+            <th>Entered</th>
+            <th>Closed</th>
+            <th>Outcome</th>
+          </tr>
+        </thead>
+        <tbody>
+          {visits.map((v) => (
+            <tr key={v.id}>
+              <td>{v.node_name}</td>
+              <td>{v.status}</td>
+              <td>{when(v.entered_at)}</td>
+              <td>{when(v.closed_at)}</td>
+              <td>{v.outcome_label}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <h3>Documents and evidence</h3>
+      <ul>
+        {(documents?.documents ?? []).map((d) => {
+          const published = d.sha256 ? entries[`blob:${d.sha256}`] : undefined;
+          return (
+            <li key={d.id}>
+              {d.kind === "link" ? (
+                <span>
+                  {d.name} (link, not followed here: {d.url})
+                </span>
+              ) : published ? (
+                <a href={`/api/view/projects/${base}/blobs/${published.sha256}`} download rel="noreferrer">
+                  {d.name}
+                </a>
+              ) : (
+                <span>{d.name} (not published)</span>
+              )}{" "}
+              {d.size != null && <span className="muted">{size(d.size)}</span>}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <Viewer />
+  </StrictMode>,
+);

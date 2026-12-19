@@ -695,3 +695,20 @@ ol.visits li { display: flex; gap: 8px; }
 .progress-checks .marks { margin: 4px 0; padding-left: 22px; max-height: 260px; overflow: auto; }
 .progress-checks .mark.stop { color: #7a1f1f; }
 .progress-checks .mark.correction, .progress-checks .mark.epoch { font-style: italic; }
+
+/* Sharing */
+.sharing .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin: 0 0 14px; }
+.sharing .card.warn { border-color: var(--warn); background: var(--warn-soft); }
+.sharing .facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; }
+.sharing .facts dt { color: var(--muted); }
+.sharing .facts dd { margin: 0; }
+.sharing .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 0 0 12px; }
+.sharing .toolbar .check { display: inline-flex; gap: 6px; align-items: center; flex: 0 0 auto; }
+.sharing .plain { list-style: none; padding: 0; margin: 6px 0 12px; display: grid; gap: 6px; }
+.sharing .plain .btn { margin-left: 6px; }
+.sharing .inline { display: flex; gap: 8px; }
+.sharing .inline input { flex: 1 1 260px; }
+.sharing h2 { font-size: 16px; margin: 20px 0 8px; }
+.error-text { color: var(--danger); }
+.btn.link { border: none; background: none; padding: 0 4px; color: var(--accent); }
+.small { font-size: 12.5px; }

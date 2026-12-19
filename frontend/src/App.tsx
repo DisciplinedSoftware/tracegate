@@ -7,6 +7,7 @@ import { ItemPage } from "./pages/ItemPage";
 import { Overview } from "./pages/Overview";
 import { ProcessPage } from "./pages/ProcessPage";
 import { Processes } from "./pages/Processes";
+import { Sharing } from "./pages/Sharing";
 import { ProjectProvider, ProjectSwitcher } from "./project";
 import { ChatPanel } from "./chat";
 import { ErrorBox, useActor } from "./util";
@@ -113,6 +114,7 @@ export function App() {
             <NavLink to="/processes">Processes</NavLink>
             <NavLink to="/templates">Templates</NavLink>
             <NavLink to="/decisions">Decisions</NavLink>
+            <NavLink to="/sharing">Sharing</NavLink>
           </nav>
           <button
             className={chatShown ? "chat-toggle active" : "chat-toggle"}
@@ -145,6 +147,7 @@ export function App() {
               />
               <Route path="/processes/:processId" element={<ProcessPage />} />
               <Route path="/decisions" element={<Decisions />} />
+              <Route path="/sharing" element={<Sharing />} />
               <Route path="/items/:itemId" element={<ItemPage />} />
               <Route
                 path="*"

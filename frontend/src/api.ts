@@ -889,6 +889,89 @@ export interface ProgressMark {
   at: string;
 }
 
+/** What looks like a credential in a revision, found before publication. Never the secret itself. */
+export interface ShareFinding {
+  object: string;
+  kind: string;
+  excerpt: string;
+  fingerprint?: string;
+  detail?: string;
+}
+
+/** Evidence the checks could not read: a person publishes or withholds it. */
+export interface ShareReviewItem {
+  sha256: string;
+  name: string;
+  size: number;
+  why: string;
+}
+
+export interface SharePublication {
+  seq: number;
+  revision: number;
+  parent_revision: number | null;
+  manifest_sha256: string;
+  /** queued → sending → committed; blocked, superseded, cancelled, conflict. */
+  state: "blocked" | "queued" | "sending" | "committed" | "superseded" | "cancelled" | "conflict";
+  reason: string;
+  blocked_by: { findings: ShareFinding[]; review: ShareReviewItem[] } | unknown[] | null;
+  attempts: number;
+  next_try_at: string | null;
+  last_error: string;
+  receipt: { revision: number; manifest_sha256: string; committed_at: string } | null;
+  created_at: string;
+  acked_at: string | null;
+  objects: number;
+  bytes: number;
+}
+
+export interface ShareRequest {
+  id: string;
+  kind: "link_revoke" | "withdraw";
+  target: string;
+  state: "pending" | "done";
+  attempts: number;
+  next_try_at: string | null;
+  last_error: string;
+  created_at: string;
+  done_at: string | null;
+}
+
+export interface ShareStatus {
+  project_id: string;
+  shared: boolean;
+  service_url?: string;
+  publisher_id?: string;
+  auto?: boolean;
+  paused?: boolean;
+  server_head?: number | null;
+  credential?: { present: boolean; kept_in?: string; problem?: string };
+  last_success_at?: string | null;
+  last_attempt_at?: string | null;
+  last_error?: string;
+  last_published?: SharePublication | null;
+  pending?: number;
+  publications?: SharePublication[];
+  requests?: ShareRequest[];
+}
+
+export interface SharePreview {
+  revision: number;
+  parts: Record<string, { objects: number; bytes: number; list: { id: string; name: string; kind: string; size: number }[] }>;
+  findings: ShareFinding[];
+  review: ShareReviewItem[];
+  withheld: { sha256: string; name: string; reason: string }[];
+  blocked: boolean;
+  excluded: string;
+}
+
+export interface ShareLink {
+  id: string;
+  label: string;
+  created_at: string;
+  revoked_at: string | null;
+}
+
 export interface ProgressLoop {
   node_id: string;
   node_name: string;
@@ -1396,6 +1479,27 @@ export const api = {
     call<ItemView>("POST", `/items/${id}/advance`, { actor }),
   itemDelete: (id: string) => call<unknown>("DELETE", `/items/${id}`),
   /** Runs a mandatory action again on the item's current inputs; the earlier receipts stay. */
+  shareStatus: (p: string) => call<ShareStatus>("GET", `/projects/${p}/sharing`),
+  shareConfigure: (p: string, service_url: string, credential?: string) =>
+    call<{ service_url: string; publisher_id: string }>("PUT", `/projects/${p}/sharing`, { service_url, credential: credential || undefined }),
+  sharePreview: (p: string) => call<SharePreview>("GET", `/projects/${p}/sharing/preview`),
+  sharePublishNow: (p: string) =>
+    call<{ revision: number; state: string; message: string; findings: ShareFinding[]; review: ShareReviewItem[] }>("POST", `/projects/${p}/sharing/publish`, {}),
+  shareAuto: (p: string, enabled: boolean) => call<unknown>("PUT", `/projects/${p}/sharing/auto`, { enabled }),
+  sharePause: (p: string, paused: boolean) => call<unknown>("PUT", `/projects/${p}/sharing/pause`, { paused }),
+  shareStop: (p: string) => call<{ cancelled: number; note: string }>("POST", `/projects/${p}/sharing/stop`, {}),
+  shareReview: (p: string, subject: string, decision: "publish" | "withhold" | "not_secret", reason: string, actor?: string) =>
+    call<unknown>("POST", `/projects/${p}/sharing/reviews`, { subject, decision, reason, actor }),
+  shareLinks: (p: string) =>
+    call<{ links: ShareLink[]; pending: ShareRequest[]; reachable: boolean; problem?: string }>("GET", `/projects/${p}/sharing/links`),
+  shareLinkCreate: (p: string, label: string) =>
+    call<{ id: string; label: string; address: string; note: string }>("POST", `/projects/${p}/sharing/links`, { label }),
+  shareLinkRotate: (p: string, id: string) =>
+    call<{ id: string; address: string; note: string }>("POST", `/projects/${p}/sharing/links/${id}/rotate`, {}),
+  shareLinkRevoke: (p: string, id: string) =>
+    call<{ state: string; message: string }>("DELETE", `/projects/${p}/sharing/links/${id}`),
+  shareWithdraw: (p: string) => call<{ state: string; message: string }>("POST", `/projects/${p}/sharing/withdraw`, {}),
+  shareRepair: (p: string) => call<unknown>("POST", `/projects/${p}/sharing/repair`, {}),
   itemProgress: (id: string) => call<{ loops: ProgressLoop[] }>("GET", `/items/${id}/progress`),
   progressResume: (id: string, nodeId: string, reason: string, actor?: string, ceiling?: number) =>
     call<{ resumed: string }>("POST", `/items/${id}/progress/resume`, { node_id: nodeId, reason, actor, ceiling }),

@@ -586,6 +586,8 @@ fn share_link_list(app: &App, input: ProjectRef) -> Result<Value> {
     };
     match client.links(&input.project_id) {
         Ok(links) => Ok(json!({ "links": links["links"], "pending": pending, "reachable": true })),
+        // Nothing published yet: the service does not know the project, so it has no links.
+        Err(send::SendError::Refused(404, _)) => Ok(json!({ "links": [], "pending": pending, "reachable": true })),
         Err(e) => Ok(json!({ "links": [], "pending": pending, "reachable": false, "problem": e.to_string() })),
     }
 }

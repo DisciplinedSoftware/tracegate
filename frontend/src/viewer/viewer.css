@@ -1,0 +1,18 @@
+.viewer { max-width: 1400px; margin: 0 auto; padding: 18px 24px 40px; }
+.viewer-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
+.viewer-head h1 { margin: 0; font-size: 22px; }
+.viewer .as-of { background: var(--warn-soft); border: 1px solid var(--warn); border-radius: 8px; padding: 8px 12px; margin: 12px 0 16px; }
+.viewer-body { display: grid; grid-template-columns: 280px 1fr; gap: 20px; align-items: start; }
+.viewer nav ul { list-style: none; margin: 0 0 8px; padding: 0 0 0 12px; }
+.viewer .nav-item { display: block; width: 100%; text-align: left; border: none; background: none; padding: 5px 8px; border-radius: 6px; cursor: pointer; color: inherit; font: inherit; }
+.viewer .nav-item.sub { font-size: 13px; }
+.viewer .nav-item.active, .viewer .nav-item:hover { background: var(--surface); }
+.viewer .nav-item:focus-visible { outline: 2px solid var(--accent); }
+.viewer .json { background: var(--surface); padding: 12px; border-radius: 8px; overflow: auto; max-height: 60vh; font-size: 12px; }
+.published-diagram { margin: 8px 0 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 8px; }
+.published-diagram svg { width: 100%; max-height: 60vh; }
+.published-diagram .shape { fill: var(--bg, #fff); stroke: #98a2b3; stroke-width: 1.5; }
+.published-diagram .shape.visited { stroke: #12b76a; stroke-width: 2; }
+.published-diagram .shape.current { stroke: var(--accent); stroke-width: 3; }
+.published-diagram text { font-size: 12px; fill: currentColor; }
+.viewer .problems { list-style: none; padding: 0; color: var(--danger); }

@@ -24,6 +24,17 @@ BIN="$ROOT/backend/target/debug/tracegate"
 (cd "$ROOT/frontend" && { [ -d node_modules ] || npm install --no-fund --no-audit; } && npm run build --silent)
 (cd "$ROOT/e2e" && { [ -d node_modules/bpmn-js ] || npm install --no-fund --no-audit; })
 
+# The publication service of the sharing check: its publisher is made before the desktop starts,
+# and its credential reaches the desktop through the environment, not the system's credential store.
+SHARE_PORT=${E2E_SHARE_PORT:-8795}
+SHARE_BIN="$ROOT/backend/target/debug/tracegate-share"
+(cd "$ROOT/backend" && cargo build --quiet -p tracegate-share)
+SHARE_ARGS=(--data-dir "$WORK/share" --addr "127.0.0.1:$SHARE_PORT" --viewer-dir "$ROOT/frontend/dist")
+TRACEGATE_PUBLISHER_TOKEN=$("$SHARE_BIN" "${SHARE_ARGS[@]}" publisher add e2e | sed -n 's/^credential (shown once): //p')
+export TRACEGATE_PUBLISHER_TOKEN E2E_SHARE_URL="http://127.0.0.1:$SHARE_PORT"
+"$SHARE_BIN" "${SHARE_ARGS[@]}" 2>"$WORK/share.log" &
+SHARE_PID=$!
+
 ARGS=(--data-dir "$WORK/data" --addr "127.0.0.1:$PORT" --ui "$ROOT/frontend/dist" --workers 1 --no-open
       --copilot "$ROOT/e2e/fake-copilot.mjs")
 # How a check that crashes the desktop starts it again (desktop.mjs): the same program and arguments.
@@ -36,6 +47,7 @@ stop_desktop() {
   local pid
   pid=$(node -e 'try { console.log(require(process.argv[1]).pid) } catch {}' "$WORK/data/owner.json" 2>/dev/null || true)
   [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  kill "$SHARE_PID" 2>/dev/null || true
 }
 trap stop_desktop EXIT
 for _ in $(seq 100); do [ -f "$WORK/data/owner.json" ] && curl -fs "$TRACEGATE_URL/api/health" >/dev/null && break; sleep 0.1; done
@@ -60,6 +72,7 @@ echo "== STORAGE"; check storage.mjs
 echo "== GATES"; check gates.mjs
 echo "== RESOURCES"; check resources.mjs
 echo "== PROGRESS"; check progress.mjs
+echo "== SHARING"; check sharing.mjs
 echo "== TRAY"
 # On a session bus of its own: nothing shows up on the panel of whoever runs this.
 if command -v dbus-run-session >/dev/null && python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2>/dev/null; then

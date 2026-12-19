@@ -11,14 +11,17 @@ const client = new Client({ name: "tracegate-e2e", version: "1.0.0" });
 await client.connect(new StreamableHTTPClientTransport(new URL(base + "/mcp")));
 console.log("server:", client.getServerVersion(), "| instructions:", client.getInstructions()?.slice(0, 60) + "…");
 
-// Parity over the wire: every REST operation is an MCP tool and the other way round.
+// Parity over the wire: every REST operation is an MCP tool and the other way round, except the
+// browser forms of two operations and sharing, a person's own decision (share_status is a tool).
 const { tools } = await client.listTools();
 const openapi = await (await fetch(base + "/api/openapi.json")).json();
 const restOps = Object.values(openapi.paths).flatMap((p) => Object.values(p).map((o) => o.operationId));
 const transportOnly = ["document_upload", "document_download"]; // browser forms of document_add / document_read
+const personOnly = restOps.filter((o) => o.startsWith("share_") && o !== "share_status");
+assert.ok(personOnly.includes("share_publish_now") && personOnly.includes("share_link_create"), personOnly.join());
 const names = tools.map((t) => t.name).sort();
-assert.deepEqual(names, restOps.filter((o) => !transportOnly.includes(o)).sort());
-console.log(`tools: ${tools.length}, identical to the REST operation list`);
+assert.deepEqual(names, restOps.filter((o) => !transportOnly.includes(o) && !personOnly.includes(o)).sort());
+console.log(`tools: ${tools.length}, the REST operations but ${personOnly.length} for sharing, which a person decides`);
 
 const call = async (name, args = {}) => {
   const r = await client.callTool({ name, arguments: args });
