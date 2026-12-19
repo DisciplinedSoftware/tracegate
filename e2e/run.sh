@@ -42,6 +42,8 @@ export TRACEGATE_PUBLISHER_TOKEN E2E_SHARE_URL="http://127.0.0.1:$SHARE_PORT"
 "$SHARE_BIN" "${SHARE_ARGS[@]}" 2>"$WORK/share.log" &
 SHARE_PID=$!
 
+# A secret the desktop holds, named like one: the checks before publication find it wherever it is.
+export E2E_SAMPLE_SECRET="lantern-quiet-orchard-$RANDOM"
 ARGS=(--data-dir "$WORK/data" --addr "127.0.0.1:$PORT" --ui "$ROOT/frontend/dist" --workers 1 --no-open
       --copilot "$ROOT/e2e/fake-copilot.mjs")
 # How a check that crashes the desktop starts it again (desktop.mjs): the same program and arguments.

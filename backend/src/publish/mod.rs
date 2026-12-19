@@ -311,6 +311,7 @@ fn share_configure(app: &App, input: ConfigureInput) -> Result<Value> {
             AppError::invalid("give the publisher credential the service's operator made (tracegate-share publisher add)")
         })?,
     };
+    scan::remember(&credential);
     let who = send::Client::new(&url, &credential)
         .whoami()
         .map_err(|e| AppError::invalid(format!("the service did not accept it: {e}")))?;

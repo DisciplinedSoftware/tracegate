@@ -259,7 +259,8 @@ function Findings({ projectId, findings, review, actor }: { projectId: string; f
       <ul className="plain">
         {findings.map((f) => (
           <li key={`${f.object}-${f.fingerprint ?? f.kind}`}>
-            <strong>{f.kind}</strong> in {f.object} ({f.excerpt}){f.detail ? `: ${f.detail}` : ""}
+            <strong>{f.kind}</strong> in {f.object}
+            {f.field ? `, field ${f.field}` : ""} (starts with {f.excerpt}){f.detail ? `: ${f.detail}` : ""}
             {f.fingerprint && (
               <button
                 className="btn small"

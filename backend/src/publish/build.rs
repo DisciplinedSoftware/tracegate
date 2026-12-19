@@ -98,12 +98,14 @@ struct Collector<'a> {
     objects: Vec<Object>,
     findings: Vec<Value>,
     reviewed: BTreeMap<String, (String, String)>,
+    /// The secrets this machine holds, by hash: found wherever they would be published.
+    known: scan::Known,
 }
 
 impl Collector<'_> {
     fn record(&mut self, section: &'static str, id: String, name: &str, value: Value) {
         let text = canonical(&without_credentials(value));
-        for f in scan::scan(&id, &text) {
+        for f in scan::scan_known(&id, &text, &self.known) {
             let subject = format!("finding:{}", f["fingerprint"].as_str().unwrap_or(""));
             if !matches!(self.reviewed.get(&subject), Some((d, _)) if d == "not_secret") {
                 self.findings.push(f);
@@ -221,7 +223,13 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
                 )
             })
             .collect();
-    let mut c = Collector { ctx, objects: Vec::new(), findings: Vec::new(), reviewed };
+    // The publisher credentials of the services this workspace shares with, and the environment's
+    // secrets: never published, whatever they look like.
+    let services = rows(ctx, "SELECT DISTINCT service_url FROM sharing", &[])?;
+    let known = scan::known_with(services.iter().filter_map(|r| r["service_url"].as_str()).filter_map(|url| {
+        super::secrets::credential(url).ok().flatten().map(|(v, _)| v)
+    }));
+    let mut c = Collector { ctx, objects: Vec::new(), findings: Vec::new(), reviewed, known };
 
     let project = call_in(ctx, "project_get", json!({ "project_id": project_id }))?;
     let project_name = project["name"].as_str().unwrap_or("").to_string();
@@ -391,7 +399,7 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
                 ctx.app.blobs.open(&sha).ok()?.read_to_end(&mut bytes).ok()?;
                 Some(bytes)
             };
-            if let Some(found) = scan::scan_stored(&sha, read) {
+            if let Some(found) = scan::scan_stored(&sha, &c.known, read) {
                 checked = true;
                 for f in found {
                     let s = format!("finding:{}", f["fingerprint"].as_str().unwrap_or(""));

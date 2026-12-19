@@ -4,7 +4,7 @@
 // - the link opens the read-only viewer, which drops the secret from the address bar, says that
 //   what it shows is a copy and of when, and shows the process, the item, its history and evidence;
 // - a revision with a credential in it is blocked and does not reach the viewer; deciding the
-//   finding is not a secret lets it through;
+//   finding is not a secret lets it through; a secret the desktop holds is found whatever it looks like;
 // - revoking the link ends the open viewer's session; withdrawing warns that copies stay.
 //   node --import ./auth.mjs sharing.mjs
 import { chromium } from "playwright-core";
@@ -172,6 +172,27 @@ await viewer.getByLabel("Review the release (here now)").waitFor();
 await viewer.getByRole("combobox").selectOption("3");
 await viewer.getByRole("note").getByText(/revision 3,/).waitFor();
 await viewer.getByLabel("Sign off (here now)").waitFor();
+
+// A secret this desktop holds (here an environment variable named like one, set by run.sh) is
+// found whatever it looks like: no shape, no word announces it. Blocked, never shown; a person's
+// "not a secret" lets it through.
+const held = process.env.E2E_SAMPLE_SECRET;
+assert.ok(held, "run.sh gives the desktop E2E_SAMPLE_SECRET");
+await json("POST", "/notes", { item_id: item.id, body: `staging box: remember ${held} for the night run` });
+await page.getByRole("button", { name: "Publish now" }).click();
+const heldBlock = page.getByRole("region", { name: "What blocks publication" });
+// Found in the note and in the item's history; the audit log has it redacted already.
+await heldBlock.getByText("a secret this machine holds").first().waitFor();
+const where = await heldBlock.getByRole("listitem").filter({ hasText: "a secret this machine holds" }).allInnerTexts();
+assert.ok(where.some((w) => w.includes("/notes, field body")), where.join("\n"));
+assert.ok(!where.some((w) => w.includes("/audit")), `the audit log keeps no secret this desktop holds: ${where.join("\n")}`);
+assert.ok(!(await heldBlock.innerText()).includes(held), "the finding never shows the secret");
+assert.ok(!(await heldBlock.innerText()).includes(held.slice(4)), "not even a part of it");
+await heldBlock.getByLabel("Reason").fill("A sample phrase of the test, not a real credential");
+// One decision covers the value wherever it is: the finding is the same.
+await heldBlock.getByRole("listitem").filter({ hasText: "a secret this machine holds" }).first().getByRole("button", { name: "Not a secret" }).click();
+await page.getByRole("button", { name: "Publish now" }).click();
+await revisions.getByRole("row").filter({ hasText: "Published" }).nth(2).waitFor({ timeout: 20_000 });
 
 // Revoked from the desktop: the open viewer loses its session at its next request.
 await page.getByRole("button", { name: "Revoke" }).click();

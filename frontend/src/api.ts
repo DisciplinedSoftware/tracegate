@@ -897,6 +897,8 @@ export interface ShareFinding {
   object: string;
   kind: string;
   excerpt: string;
+  /** In a record: the field it is in. */
+  field?: string | null;
   fingerprint?: string;
   detail?: string;
 }
