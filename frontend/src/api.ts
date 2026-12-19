@@ -1010,6 +1010,11 @@ export interface TracePage {
   scope_id: string | null;
   visits: TraceVisit[];
   next_after_seq: number | null;
+  /** Where the page starts in the scope's list (0: the first state). */
+  first_index: number;
+  /** Whether there are states before this page; they start after `previous_after_seq` (null: from the start). */
+  has_previous: boolean;
+  previous_after_seq: number | null;
 }
 
 export interface ProgressLoop {
@@ -1546,13 +1551,18 @@ export const api = {
     call<StructureResult>("POST", `/processes/${processId}/nodes/${nodeId}/ungroup`, body),
   nodeMove: (processId: string, nodeId: string, body: { parent?: string | null; dry_run?: boolean; expected_version?: number }) =>
     call<StructureResult>("POST", `/processes/${processId}/nodes/${nodeId}/move`, { ...body, parent: body.parent ?? undefined }),
-  itemTrace: (itemId: string, scopeId?: string | null, afterSeq?: number | null, limit?: number) =>
-    call<TracePage>("GET", `/items/${itemId}/trace`, undefined, { scope_id: scopeId ?? undefined, after_seq: afterSeq ?? undefined, limit }),
   auditList: (processId: string, beforeId?: number | null, limit = 200) =>
     call<{ entries: AuditEntry[]; next_before_id: number | null; total: number }>("GET", "/audit", undefined, {
       process_id: processId,
       before_id: beforeId ?? undefined,
       limit,
+    }),
+  itemTrace: (itemId: string, scopeId?: string | null, afterSeq?: number | null, limit?: number, atVisit?: string) =>
+    call<TracePage>("GET", `/items/${itemId}/trace`, undefined, {
+      scope_id: scopeId ?? undefined,
+      after_seq: afterSeq ?? undefined,
+      limit,
+      at_visit: atVisit,
     }),
   itemProgress: (id: string) => call<{ loops: ProgressLoop[] }>("GET", `/items/${id}/progress`),
   progressResume: (id: string, nodeId: string, reason: string, actor?: string, ceiling?: number) =>

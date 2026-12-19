@@ -6,7 +6,8 @@
 //   grouping is (an item standing in a step holds back an undo that would move it);
 // - a process that calls itself is not opened without end in the outline;
 // - a link to one state of an item (?visit=) opens its history at that state, on the desktop and in
-//   the viewer; the viewer draws the pinned version, marks the flow not taken, and opening one
+//   the viewer, even far down a long list (the page that holds it is opened, earlier ones on demand);
+//   the viewer draws the pinned version, marks the flow not taken, and opening one
 //   repeated action loads one published record, not the whole history.
 //   node --import ./auth.mjs nested.mjs
 import { chromium } from "playwright-core";
@@ -90,6 +91,31 @@ edges:
   - { from: again, to: e }
 `,
 });
+
+// A long list: one action run 1,000 times (the most the engine runs). A link to a run far down opens
+// the page that holds it.
+const many = await json("POST", "/processes", {
+  project_id: project.id,
+  source: `name: Many runs
+nodes:
+  - { id: m_start, kind: "bpmn:startEvent" }
+  - { id: each, kind: "bpmn:task", name: Run each, data: { task_type: user, multi_instance: { collection: xs, element: x } } }
+  - { id: m_end, kind: "bpmn:endEvent" }
+edges:
+  - { from: m_start, to: each }
+  - { from: each, to: m_end }
+`,
+});
+const manyItem = await json("POST", "/items", { process_id: many.id, name: "long", variables: { xs: Array.from({ length: 1000 }, (_, i) => i) } });
+const eachVisit = (await json("GET", `/items/${manyItem.id}/trace`)).visits.find((v) => v.node_id === "each");
+assert.equal(eachVisit.inside, 1000);
+let farRun = null;
+for (let after = null, seen = 0; !farRun; ) {
+  const page = await json("GET", `/items/${manyItem.id}/trace?scope_id=${eachVisit.id}&limit=1000${after === null ? "" : `&after_seq=${after}`}`);
+  if (seen + page.visits.length > 950) farRun = page.visits[950 - seen];
+  seen += page.visits.length;
+  after = page.next_after_seq;
+}
 
 // An item, pinned, through the review and into three runs of the repeated action.
 const item = await json("POST", "/items", { process_id: train.id, name: "4.2", pin: true, variables: { route: "full", units: ["io", "mesh", "solver"] } });
@@ -208,6 +234,15 @@ assert.equal(await states.getByRole("button", { name: /Close Check each unit \(3
 await page.locator('.react-flow__node[data-id="notes"]').waitFor();
 assert.equal(await page.locator('.react-flow__node[data-id="group"]').count(), 0, "the desktop draws the pinned version");
 
+// The 951st run: on the desktop's fifth page of 200; that page alone is loaded, earlier ones on demand.
+await page.goto(`${base}/items/${manyItem.id}?visit=${eachVisit.id}/${farRun.id}`);
+await page.locator(`#visit-${farRun.id}[aria-selected="true"]`).waitFor();
+const runRows = page.locator('table[aria-label="States"] tr[aria-level="2"][id^="visit-"]');
+assert.equal(await runRows.count(), 200, "the page that holds the run (runs 801 to 1,000), not the 800 before it");
+await page.getByRole("table", { name: "States" }).getByRole("button", { name: "Show earlier", exact: true }).click();
+await page.waitForFunction(() => document.querySelectorAll('table[aria-label="States"] tr[aria-level="2"][id^="visit-"]').length === 400);
+assert.equal(await page.locator(`#visit-${farRun.id}[aria-selected="true"]`).count(), 1, "still selected");
+
 // Published, then read in the viewer.
 await json("PUT", `/projects/${project.id}/sharing`, { service_url: service });
 await json("POST", `/projects/${project.id}/sharing/publish`, {});
@@ -240,6 +275,20 @@ await viewer.locator(`#visit-${second.id}`).getByRole("button", { name: "Check e
 await viewer.waitForFunction((want) => location.search.includes(want), `visit=${units.id}/${second.id}`);
 const deep = viewer.url();
 await viewer.screenshot({ path: `${shots}/nested-viewer.png`, fullPage: true });
+
+// A link to the 951st run in the viewer: the item's index names the record that holds it (the
+// second of 500), and only that one of the scope's records is read.
+const farLink = new URL(deep);
+farLink.searchParams.set("item", manyItem.id);
+farLink.searchParams.set("visit", `${eachVisit.id}/${farRun.id}`);
+const farPage = await outsider.newPage();
+await farPage.goto(farLink.href);
+await farPage.locator(`#visit-${farRun.id}[aria-selected="true"]`).waitFor();
+const farRows = farPage.locator('table[aria-label="History"] tr[aria-level="2"][id^="visit-"]');
+assert.equal(await farRows.count(), 500, "the published page that holds the run (runs 501 to 1,000), not the 500 before it");
+await farPage.getByRole("table", { name: "History" }).getByRole("button", { name: "Show earlier", exact: true }).waitFor();
+await farPage.screenshot({ path: `${shots}/nested-viewer-far-state.png` });
+await farPage.close();
 
 // The link, opened again: the same state, its scope open.
 const again2 = await outsider.newPage();

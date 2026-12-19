@@ -27,11 +27,14 @@ export type Cursor = string | number | null;
 export interface StepPage {
   visits: StepRow[];
   next: Cursor;
+  /** The page before this one, when there is one (its cursor: null is the start of the list). */
+  previous?: { cursor: Cursor };
 }
 
 interface ScopeState {
   rows: StepRow[];
   next: Cursor;
+  previous?: { cursor: Cursor };
   loading: boolean;
   error: string;
 }
@@ -39,8 +42,11 @@ interface ScopeState {
 export function StepTree(props: {
   /** The table's accessible name. */
   label: string;
-  /** Loads one page of a scope (null: the top level), from the cursor (null: the start). */
-  load: (scopeId: string | null, cursor: Cursor) => Promise<StepPage>;
+  /**
+   * Loads one page of a scope (null: the top level), from the cursor (null: the start), or, with
+   * `target`, the page that holds that state, wherever it is in the list.
+   */
+  load: (scopeId: string | null, cursor: Cursor, target?: string) => Promise<StepPage>;
   /** Changes when what was loaded may be stale: everything open is loaded again. */
   refresh?: unknown;
   when: (iso: string | null | undefined) => string;
@@ -60,26 +66,44 @@ export function StepTree(props: {
   const live = useRef(true);
   useEffect(() => () => void (live.current = false), []);
 
+  // The state each scope on the way to the selected one has to show: its page is loaded first.
+  const path = [...(props.openFirst ?? []), ...(props.selected ? [props.selected] : [])];
+  const targetIn = (scope: string | null): string | undefined => {
+    if (!props.selected) return undefined;
+    const at = scope === null ? 0 : path.indexOf(scope) + 1;
+    return at > 0 || scope === null ? path[at] : undefined;
+  };
+
+  /** `how`: replace what is shown, add the page after it, or put the page before it in front. */
   const fetchPage = useCallback(
-    async (scope: string | null, cursor: Cursor, append: boolean) => {
+    async (scope: string | null, cursor: Cursor, how: "replace" | "append" | "prepend", target?: string) => {
       const k = key(scope);
-      setScopes((s) => ({ ...s, [k]: { rows: s[k]?.rows ?? [], next: s[k]?.next ?? null, loading: true, error: "" } }));
+      setScopes((s) => ({ ...s, [k]: { ...(s[k] ?? { rows: [], next: null }), loading: true, error: "" } }));
       try {
-        const page = await load(scope, cursor);
+        const page = await load(scope, cursor, target);
         if (!live.current) return;
-        setScopes((s) => ({ ...s, [k]: { rows: append ? [...(s[k]?.rows ?? []), ...page.visits] : page.visits, next: page.next, loading: false, error: "" } }));
+        setScopes((s) => {
+          const was = s[k] ?? { rows: [], next: null, loading: false, error: "" };
+          const now: ScopeState =
+            how === "append"
+              ? { rows: [...was.rows, ...page.visits], next: page.next, previous: was.previous, loading: false, error: "" }
+              : how === "prepend"
+                ? { rows: [...page.visits, ...was.rows], next: was.next, previous: page.previous, loading: false, error: "" }
+                : { rows: page.visits, next: page.next, previous: page.previous, loading: false, error: "" };
+          return { ...s, [k]: now };
+        });
       } catch (e) {
         if (!live.current) return;
-        setScopes((s) => ({ ...s, [k]: { rows: s[k]?.rows ?? [], next: s[k]?.next ?? null, loading: false, error: e instanceof Error ? e.message : String(e) } }));
+        setScopes((s) => ({ ...s, [k]: { ...(s[k] ?? { rows: [], next: null }), loading: false, error: e instanceof Error ? e.message : String(e) } }));
       }
     },
     [load],
   );
 
-  // The top level, and what is open, loaded again when told to.
+  // The top level, and what is open, loaded again when told to: each at the page of the state to show.
   useEffect(() => {
-    void fetchPage(null, null, false);
-    for (const scope of open) void fetchPage(scope, null, false);
+    void fetchPage(null, null, "replace", targetIn(null));
+    for (const scope of open) void fetchPage(scope, null, "replace", targetIn(scope));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchPage, props.refresh]);
 
@@ -88,7 +112,7 @@ export function StepTree(props: {
     if (next.has(row.id)) next.delete(row.id);
     else {
       next.add(row.id);
-      if (!scopes[row.id]) void fetchPage(row.id, null, false);
+      if (!scopes[row.id]) void fetchPage(row.id, null, "replace", targetIn(row.id));
     }
     setOpen(next);
   };
@@ -98,6 +122,19 @@ export function StepTree(props: {
     if (!s) return null;
     return (
       <>
+        {s.previous && (
+          <tr aria-level={depth + 1}>
+            <td colSpan={5} style={{ paddingLeft: 8 + depth * 18 }} className="muted small">
+              {s.loading ? (
+                "Loading…"
+              ) : (
+                <button className="btn link" onClick={() => void fetchPage(scope, s.previous!.cursor, "prepend")}>
+                  Show earlier{scope ? "" : " states"}
+                </button>
+              )}
+            </td>
+          </tr>
+        )}
         {s.rows.map((v) => {
           const opens = v.inside > 0;
           const isOpen = open.has(v.id);
@@ -144,7 +181,7 @@ export function StepTree(props: {
               ) : s.error ? (
                 <span role="alert">Could not load these states: {s.error}</span>
               ) : (
-                <button className="btn link" onClick={() => void fetchPage(scope, s.next, true)}>
+                <button className="btn link" onClick={() => void fetchPage(scope, s.next, "append")}>
                   Show more{scope ? "" : " states"}
                 </button>
               )}

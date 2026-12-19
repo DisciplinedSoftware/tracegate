@@ -1188,9 +1188,9 @@ function History(props: {
   const history = useQuery({ queryKey: ["history", itemId], queryFn: () => api.itemHistory(itemId), refetchInterval: 6_000 });
   const events = [...(history.data?.events ?? [])].reverse();
   const loadSteps = useCallback(
-    async (scope: string | null, cursor: Cursor) => {
-      const page = await api.itemTrace(itemId, scope, typeof cursor === "number" ? cursor : null, 200);
-      return { visits: page.visits, next: page.next_after_seq };
+    async (scope: string | null, cursor: Cursor, target?: string) => {
+      const page = await api.itemTrace(itemId, scope, typeof cursor === "number" ? cursor : null, 200, target);
+      return { visits: page.visits, next: page.next_after_seq, previous: page.has_previous ? { cursor: page.previous_after_seq } : undefined };
     },
     [itemId],
   );

@@ -170,6 +170,8 @@ const TRACE_PAGE: u32 = 500;
 /// level and `trace:<item>:<visit>:<page>` for what a visit holds. Each page names the next.
 fn trace(c: &mut Collector, item: &str, name: &str) -> Result<()> {
     let mut scopes: Vec<Option<String>> = vec![None];
+    // Which record holds each state: a link to one state opens its page, not the pages before it.
+    let mut pages: BTreeMap<String, String> = BTreeMap::new();
     while let Some(scope) = scopes.pop() {
         let (mut page, mut after) = (0, Value::Null);
         loop {
@@ -178,19 +180,24 @@ fn trace(c: &mut Collector, item: &str, name: &str) -> Result<()> {
                 "item_trace",
                 json!({ "item_id": item, "scope_id": scope, "after_seq": after, "limit": TRACE_PAGE }),
             )?;
+            let label = scope.as_deref().unwrap_or("top");
+            let id = format!("trace:{item}:{label}:{page}");
             for v in got["visits"].as_array().into_iter().flatten() {
                 if v["inside"].as_i64().unwrap_or(0) > 0 {
                     scopes.push(v["id"].as_str().map(str::to_string));
                 }
+                if let Some(visit) = v["id"].as_str() {
+                    pages.insert(visit.to_string(), id.clone());
+                }
             }
-            let label = scope.as_deref().unwrap_or("top");
             let next = got["next_after_seq"].clone();
             let next_id = if next.is_null() { Value::Null } else { json!(format!("trace:{item}:{label}:{}", page + 1)) };
+            let previous_id = if page == 0 { Value::Null } else { json!(format!("trace:{item}:{label}:{}", page - 1)) };
             c.record(
                 "history",
-                format!("trace:{item}:{label}:{page}"),
+                id,
                 name,
-                json!({ "item_id": item, "scope_id": scope, "page": page, "visits": got["visits"], "next": next_id }),
+                json!({ "item_id": item, "scope_id": scope, "page": page, "visits": got["visits"], "next": next_id, "previous": previous_id }),
             );
             if next.is_null() {
                 break;
@@ -198,6 +205,7 @@ fn trace(c: &mut Collector, item: &str, name: &str) -> Result<()> {
             (page, after) = (page + 1, next);
         }
     }
+    c.record("history", format!("trace:{item}:index"), name, json!({ "item_id": item, "pages": pages }));
     Ok(())
 }
 

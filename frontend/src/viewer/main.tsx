@@ -681,9 +681,15 @@ function ItemView(props: {
   const drawn = pinned ? record<{ graph: unknown; drawing: unknown }>(pinned) : undefined;
   // The states, one scope (and one page) at a time, from the `trace:` records.
   const loadSteps = useCallback(
-    async (scope: string | null, cursor: Cursor): Promise<StepPage> => {
-      const page = (await fetchRecord(typeof cursor === "string" ? cursor : `trace:${id}:${scope ?? "top"}:0`)) as { visits: StepRow[]; next: string | null };
-      return { visits: page.visits, next: page.next };
+    async (scope: string | null, cursor: Cursor, target?: string): Promise<StepPage> => {
+      let start = typeof cursor === "string" ? cursor : `trace:${id}:${scope ?? "top"}:0`;
+      // A link to one state opens the page that holds it (the item's index says which).
+      if (target && cursor === null) {
+        const index = (await fetchRecord(`trace:${id}:index`).catch(() => null)) as { pages?: Record<string, string> } | null;
+        start = index?.pages?.[target] ?? start;
+      }
+      const page = (await fetchRecord(start)) as { visits: StepRow[]; next: string | null; previous?: string | null };
+      return { visits: page.visits, next: page.next, previous: page.previous ? { cursor: page.previous } : undefined };
     },
     [fetchRecord, id],
   );

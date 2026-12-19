@@ -187,6 +187,29 @@ fn a_nested_process_round_trips_runs_pinned_and_is_read_one_scope_at_a_time() {
     let last = run(&app, "item_trace", json!({ "item_id": item, "limit": 4, "after_seq": next["next_after_seq"] }));
     assert_eq!(names(&last["visits"]), ["join", "join", "end"]);
     assert!(last["next_after_seq"].is_null());
+    // A link to one state opens the page that holds it, and reads back toward the start from there.
+    let end_visit = last["visits"][2]["id"].clone();
+    let at = run(&app, "item_trace", json!({ "item_id": item, "limit": 4, "at_visit": end_visit }));
+    assert_eq!(names(&at["visits"]), ["join", "join", "end"], "the page of the state, not the first page");
+    assert_eq!(at["first_index"], 8);
+    assert_eq!(at["has_previous"], true);
+    let back = run(&app, "item_trace", json!({ "item_id": item, "limit": 4, "after_seq": at["previous_after_seq"] }));
+    assert_eq!(names(&back["visits"]), ["merge", "fork", "notes", "units"]);
+    assert_eq!(back["next_after_seq"], next["next_after_seq"]);
+    assert_eq!(back["has_previous"], true);
+    assert!(back["previous_after_seq"].is_null(), "the page before it starts the list");
+    let front = run(&app, "item_trace", json!({ "item_id": item, "limit": 4, "after_seq": back["previous_after_seq"] }));
+    assert_eq!(names(&front["visits"]), ["start", "prepare", "route", "review"]);
+    assert_eq!(front["has_previous"], false);
+    let first_visit = first["visits"][0]["id"].clone();
+    assert_eq!(run(&app, "item_trace", json!({ "item_id": item, "limit": 4, "at_visit": first_visit }))["first_index"], 0);
+    // Inside a scope; a state of another scope is not found there.
+    let third_run = runs["visits"][2]["id"].clone();
+    let in_runs = run(&app, "item_trace", json!({ "item_id": item, "scope_id": units["id"], "limit": 2, "at_visit": third_run }));
+    assert_eq!(in_runs["visits"][0]["id"], third_run);
+    assert_eq!(in_runs["first_index"], 2);
+    let elsewhere = app.run("item_trace", json!({ "item_id": item, "at_visit": third_run }), "cli").unwrap_err().to_string();
+    assert!(elsewhere.contains("not found"), "{elsewhere}");
 
     // Published: the pinned diagram once, and the history in scopes that are read on their own.
     let svc_dir = dir.join("service");
@@ -235,6 +258,11 @@ fn a_nested_process_round_trips_runs_pinned_and_is_read_one_scope_at_a_time() {
     assert!(!top_record.to_string().contains("\"r_start\""), "the top level holds no inner state");
     let inner_record = record(&format!("trace:{item}:{}:0", review["id"].as_str().unwrap()));
     assert_eq!(names(&inner_record["visits"]), ["r_start", "read", "r_end"]);
+    // Which record holds each state: a published link opens that page without the ones before it.
+    let index = record(&format!("trace:{item}:index"));
+    assert_eq!(index["pages"][end_visit.as_str().unwrap()], format!("trace:{item}:top:0"));
+    assert_eq!(index["pages"][third_run.as_str().unwrap()], format!("trace:{item}:{}:0", units["id"].as_str().unwrap()));
+    assert!(top_record["previous"].is_null());
     let history_record = record(&format!("item:{item}/history"));
     assert!(history_record.get("visits").is_none(), "visits are read in scopes, not all at once");
     assert_eq!(history_record["trace"], format!("trace:{item}:top:0"));

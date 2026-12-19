@@ -119,7 +119,7 @@ pub fn ops() -> Vec<Op> {
             "item_trace",
             "GET",
             "/items/{item_id}/trace",
-            "An item's states one scope at a time, for long or deeply nested histories: the states directly inside `scope_id` (a visit id; omitted: the top level), in order, `limit` at a time (default 200, at most 1000) after `after_seq`. Each says how many states it holds (`inside`: open it with its id as `scope_id`) and, for a call, the child item it started (`child_item`). `next_after_seq` continues the list; null at its end.",
+            "An item's states one scope at a time, for long or deeply nested histories: the states directly inside `scope_id` (a visit id; omitted: the top level), in order, `limit` at a time (default 200, at most 1000) after `after_seq`. Each says how many states it holds (`inside`: open it with its id as `scope_id`) and, for a call, the child item it started (`child_item`). `next_after_seq` continues the list; null at its end. `at_visit` (a state's id) gives the page that holds it, wherever it is in the list; `has_previous` and `previous_after_seq` (null: from the start) read back toward the start; `first_index` is where the page starts in the list.",
             item_trace,
         ),
     ]
@@ -131,9 +131,13 @@ struct TraceInput {
     item_id: String,
     /// A visit holding others (a sub-process, the runs of a multi-instance or loop action); omitted: the top level.
     scope_id: Option<String>,
-    /// Continue after this `seq` (`next_after_seq` of the page before).
+    /// Continue after this `seq` (`next_after_seq` of the page before, or `previous_after_seq` of
+    /// the page after).
     after_seq: Option<i64>,
     limit: Option<u32>,
+    /// Instead of `after_seq`: the page that holds this state (a visit directly in `scope_id`), as
+    /// a link to one state needs it, however far down the list it is.
+    at_visit: Option<String>,
 }
 
 fn item_trace(ctx: &Ctx, input: TraceInput) -> Result<Value> {
@@ -145,7 +149,46 @@ fn item_trace(ctx: &Ctx, input: TraceInput) -> Result<Value> {
         }
     }
     let limit = input.limit.unwrap_or(200).clamp(1, 1000) as usize;
-    let mut rows = db::item_visits_in(ctx.tx, &item.id, input.scope_id.as_deref(), input.after_seq.unwrap_or(-1), limit + 1)?;
+    let scope = input.scope_id.as_deref();
+    // The seq of the state at `offset` in the scope's list (counted from 0).
+    let seq_at = |offset: usize| -> Result<i64> {
+        Ok(ctx.tx.query_row(
+            "SELECT seq FROM visits WHERE item_id = ?1 AND scope_id IS ?2 ORDER BY seq LIMIT 1 OFFSET ?3",
+            rusqlite::params![item.id, scope, offset as i64],
+            |r| r.get(0),
+        )?)
+    };
+    let after = match &input.at_visit {
+        Some(target) => {
+            let v = db::load_visit(ctx.tx, target)?;
+            if v.item_id != item.id || v.scope_id.as_deref() != scope {
+                return Err(AppError::not_found("state (visit) in this scope", target));
+            }
+            let before: i64 = ctx.tx.query_row(
+                "SELECT COUNT(*) FROM visits WHERE item_id = ?1 AND scope_id IS ?2 AND seq < ?3",
+                rusqlite::params![item.id, scope, v.seq],
+                |r| r.get(0),
+            )?;
+            // Pages are counted from the start of the list, `limit` states each.
+            let start = before as usize / limit * limit;
+            if start == 0 { -1 } else { seq_at(start - 1)? }
+        }
+        None => input.after_seq.unwrap_or(-1),
+    };
+    // Where this page starts in the list, and where the one before it starts.
+    let start: i64 = ctx.tx.query_row(
+        "SELECT COUNT(*) FROM visits WHERE item_id = ?1 AND scope_id IS ?2 AND seq <= ?3",
+        rusqlite::params![item.id, scope, after],
+        |r| r.get(0),
+    )?;
+    let start = start as usize;
+    let previous = if start == 0 {
+        None
+    } else {
+        let from = start.saturating_sub(limit);
+        Some(if from == 0 { Value::Null } else { json!(seq_at(from - 1)?) })
+    };
+    let mut rows = db::item_visits_in(ctx.tx, &item.id, scope, after, limit + 1)?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     let next = if more { rows.last().map(|(v, _)| v.seq) } else { None };
@@ -159,7 +202,10 @@ fn item_trace(ctx: &Ctx, input: TraceInput) -> Result<Value> {
             out
         })
         .collect();
-    Ok(json!({ "item_id": item.id, "scope_id": input.scope_id, "visits": visits, "next_after_seq": next }))
+    Ok(json!({
+        "item_id": item.id, "scope_id": input.scope_id, "visits": visits, "next_after_seq": next,
+        "first_index": start, "has_previous": previous.is_some(), "previous_after_seq": previous.unwrap_or(Value::Null),
+    }))
 }
 
 #[derive(Serialize)]
