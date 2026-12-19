@@ -314,6 +314,10 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
             if let Some(l) = locks.remove(&id) {
                 c.record("states", format!("item:{id}/locks"), &name, l);
             }
+            // Its steps, attempts and waits on one time line, with the runs it called (those of
+            // another project named as such only).
+            let timeline = crate::waits::timeline(ctx, &id, true, Some(project_id))?;
+            c.record("history", format!("item:{id}/timeline"), &name, timeline);
             c.record(
                 "history",
                 format!("item:{id}/attempts"),

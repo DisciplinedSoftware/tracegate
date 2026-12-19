@@ -104,6 +104,23 @@ CREATE TABLE IF NOT EXISTS visits (
     meta         TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS visits_item ON visits(item_id, seq);
+CREATE INDEX IF NOT EXISTS visits_open ON visits(status) WHERE status != 'closed';
+-- What a state waited for, and from when to when: a lock or a slot, an outside answer, a mandatory
+-- check (a gate), a timer. Kept by waits::sync at the end of each change.
+CREATE TABLE IF NOT EXISTS waits (
+    id         TEXT PRIMARY KEY,
+    item_id    TEXT NOT NULL,
+    visit_id   TEXT,
+    node_id    TEXT NOT NULL DEFAULT '',
+    kind       TEXT NOT NULL CHECK (kind IN ('lock', 'external', 'gate', 'timer')),
+    -- What waits: the job or request (lock, external, timer) or the state (gate).
+    subject    TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    ended_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS waits_item ON waits(item_id, started_at);
+CREATE INDEX IF NOT EXISTS waits_open ON waits(kind, subject) WHERE ended_at IS NULL;
 CREATE TABLE IF NOT EXISTS notes (
     id         TEXT PRIMARY KEY,
     scope      TEXT NOT NULL CHECK (scope IN ('process', 'item')),

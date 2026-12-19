@@ -123,6 +123,13 @@ pub fn ops() -> Vec<Op> {
             item_trace,
         ),
         op(
+            "item_timeline",
+            "GET",
+            "/items/{item_id}/timeline",
+            "A run on one time line: its states (entered, started, closed), the attempts of its commands, and what it waited for and from when to when (`waits`: a lock or a slot held by other work, an outside answer, a mandatory check it rests on, a timer), as far as it went. With `with_children`, the runs it called too, at any depth, each with its depth and the step that called it. Open intervals have no end: they last until now.",
+            item_timeline,
+        ),
+        op(
             "item_proof",
             "GET",
             "/items/{item_id}/proof",
@@ -130,6 +137,22 @@ pub fn ops() -> Vec<Op> {
             item_proof,
         ),
     ]
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TimelineInput {
+    item_id: String,
+    /// The runs it called too (default false).
+    #[serde(default)]
+    with_children: bool,
+}
+
+fn item_timeline(ctx: &Ctx, input: TimelineInput) -> Result<Value> {
+    db::load_item(ctx.tx, &input.item_id)?;
+    let mut out = crate::waits::timeline(ctx, &input.item_id, input.with_children, None)?;
+    out["now"] = json!(crate::db::now());
+    Ok(out)
 }
 
 fn item_proof(ctx: &Ctx, input: ItemRef) -> Result<Value> {

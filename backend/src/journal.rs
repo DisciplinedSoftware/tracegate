@@ -70,6 +70,7 @@ pub const TABLES: &[(&str, &[&str])] = &[
     ("input_versions", &[]),
     ("progress_marks", &[]),
     ("capacity_pools", &["updated_at"]),
+    ("waits", &[]),
 ];
 
 /// Columns never written to the journal: the keys workers and outside requests report with.

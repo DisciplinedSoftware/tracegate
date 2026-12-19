@@ -528,7 +528,7 @@ fn count_run(
         }
     }
 
-    // What it waits for now (these are not kept as history: live at `as_of`).
+    // What it waits for when the report is made (the history of each wait is in its run's timeline).
     for (holder, node, why) in lock_waits.iter().filter(|(i, _, _)| *i == item.id) {
         t.add("waits.locks", json!({ "item_id": holder, "node_name": node, "waits_for": why }));
     }
@@ -555,7 +555,7 @@ fn definitions() -> Value {
         "evidence": { "unit": "accepted obligations", "rule": "bytes: Tracegate holds the result's evidence and checked its digest; citation: only a locator and a digest someone gave; none: the result cites nothing" },
         "iterations": { "attempts": "attempts of commands, each counted once", "successful_attempts": "attempts that completed (whatever outcome their result gave)", "retries": "attempts after the first of the same run of a command", "failed_attempts": "attempts that failed, were lost or are in doubt", "rework_entries": "entries into a state beyond the first of the same run (a parallel join entered once per branch and the runs of a repeated action are not rework)", "progress": "rounds of a loop with a progress check, judged progress (or finished: nothing left unresolved) or not" },
         "remaining": { "unit": "as the loop's measure says (counts with different units are kept apart)", "rule": "the latest measure of each progress scope that has a run still open, whichever run took it: a scope measured by several runs (such as a campaign) is counted once" },
-        "waits": { "unit": "work waiting now", "basis": "live at `as_of`: waits are not kept as history" },
+        "waits": { "unit": "work waiting now", "basis": "what waits when the report is made; the history of each wait, with its start and end, is in its run's timeline (`item_timeline`)" },
         "time": { "elapsed": "wall-clock from the first start to the last completion, or to `as_of` while a run is open", "task": "the sum of the stays in actions (parallel ones add up), from their start (or entry) to their close, or to `as_of` while open; stays in a sub-process, a call or a repeated action are not added, their insides are" },
     })
 }

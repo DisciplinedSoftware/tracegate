@@ -9,6 +9,7 @@ import "../app.css";
 import "./viewer.css";
 import { markTexts, stepMarks } from "../execution/stepMarks";
 import { StepTree, type Cursor, type StepPage, type StepRow } from "../execution/StepTree";
+import { Timeline, type TimelineData } from "../execution/Timeline";
 
 interface Entry {
   id: string;
@@ -193,7 +194,7 @@ function needs(selected: Selection | null, index: IndexRecord | undefined): stri
   if (selected.kind !== "item") return [];
   const process = index.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id;
   // The states it went through are loaded when its history is opened, one scope at a time.
-  const item = ["state", "history", "gates", "progress", "documents", "notes", "jobs", "external", "attempts", "locks"].map((r) => `item:${selected.id}/${r}`);
+  const item = ["state", "history", "gates", "progress", "documents", "notes", "jobs", "external", "attempts", "locks", "timeline"].map((r) => `item:${selected.id}/${r}`);
   return process ? [`process:${process}`, `process:${process}/drawing`, ...item] : item;
 }
 
@@ -385,6 +386,7 @@ function Revision(props: {
               onVisit={(path) => setSelected({ kind: "item", id: selected.id, visit: path })}
               onItem={(item) => setSelected({ kind: "item", id: item })}
               hasItem={(item) => !!index?.processes.some((p) => p.items.some((i) => i.id === item))}
+              takenAt={note?.taken_at ?? manifest?.created_at ?? new Date().toISOString()}
             />
           )}
         </section>
@@ -754,6 +756,8 @@ function ItemView(props: {
   onVisit: (path: string[]) => void;
   onItem: (item: string) => void;
   hasItem: (item: string) => boolean;
+  /** When the revision was taken: what was still open ends there. */
+  takenAt: string;
 }) {
   const { id, process, record, entries, base, fetchRecord } = props;
   const state = record<{
@@ -805,6 +809,7 @@ function ItemView(props: {
     `item:${id}/attempts`,
   );
   const locks = record<LocksRecord>(`item:${id}/locks`);
+  const timeline = record<TimelineData>(`item:${id}/timeline`);
   const note = record<PublicationNote>("publication");
   const visited = new Set(Object.entries(state?.tracking.nodes ?? {}).filter(([, t]) => t.visits > 0).map(([n]) => n));
   const current = new Set((state?.tracking.current ?? []).map((v) => v.node_id));
@@ -909,6 +914,13 @@ function ItemView(props: {
         note={note}
       />
       <Locks locks={locks} />
+      {timeline && (
+        <section aria-label="Timeline">
+          <h3>Timeline</h3>
+          <p className="muted small">As when this revision was taken.</p>
+          <Timeline data={timeline} until={props.takenAt} label={`Timeline of ${state?.name ?? id}`} />
+        </section>
+      )}
       <Rows
         label="External requests"
         rows={external}

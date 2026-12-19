@@ -687,6 +687,11 @@ fn a_viewer_reads_published_history_with_the_desktop_gone() {
     let ids =
         |visits: &Value| visits.as_array().unwrap().iter().map(|v| (v["id"].clone(), v["status"].clone())).collect::<Vec<_>>();
     assert_eq!(ids(&trace["visits"]), ids(&history_before["visits"]));
+    // Its timeline: its states and what it waited for, as of the revision.
+    let timeline = viewer.record(&project, 1, &format!("item:{item}/timeline"));
+    assert_eq!(timeline["runs"][0]["item_id"], item.as_str());
+    assert!(timeline["runs"][0]["steps"].as_array().is_some_and(|s| !s.is_empty()), "{timeline}");
+    assert!(timeline.get("now").is_none(), "a revision says when it was taken; its records do not");
     let (status, bytes) = viewer.get(&format!("{project}/revisions/1/blobs/{sha}"));
     assert_eq!(status, 200);
     assert_eq!(bytes, content(3, 2_000));

@@ -630,11 +630,20 @@ pub fn set_capacity(ctx: &Ctx, name: &str, slots: i64) -> Result<Value> {
 /// The work waiting for a lock or a slot now, per item, with what it waits for. Reads only (unlike
 /// [`status`], which first lets go of what has settled): for reports, which change nothing.
 pub fn waiting_now(ctx: &Ctx) -> Result<Vec<(String, String, Vec<String>)>> {
+    Ok(blocked_now(ctx, false)?.into_iter().map(|(c, why)| (c.item_id, c.node_name, why)).collect())
+}
+
+/// The work waiting for a lock or a slot now, with why. Reads only. With `own_project_only`, a
+/// reason names no work of another project than the waiting work's (as the wait history keeps it).
+pub fn blocked_now(ctx: &Ctx, own_project_only: bool) -> Result<Vec<(Candidate, Vec<String>)>> {
     let mut board = Board::new(ctx)?;
     let mut out = Vec::new();
     for c in queue(ctx)? {
         if !claims_anything(&c.claims) {
             continue;
+        }
+        if own_project_only {
+            board.for_project = Some(c.project_id.clone());
         }
         let never = impossible(ctx, &c.claims)?;
         let blockers = match &never {
@@ -647,7 +656,8 @@ pub fn waiting_now(ctx: &Ctx) -> Result<Vec<(String, String, Vec<String>)>> {
         if never.is_none() {
             board.reserve(&c, &blockers);
         }
-        out.push((c.item_id.clone(), c.node_name.clone(), blockers.into_iter().map(|(why, _)| why).collect()));
+        let why = blockers.into_iter().map(|(why, _)| why).collect();
+        out.push((c, why));
     }
     Ok(out)
 }

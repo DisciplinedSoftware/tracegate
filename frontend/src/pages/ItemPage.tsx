@@ -10,6 +10,7 @@ import { MandatoryChecks } from "../components/MandatoryChecks";
 import { ProgressChecks } from "../components/ProgressChecks";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { StepTree, type Cursor } from "../execution/StepTree";
+import { Timeline } from "../execution/Timeline";
 import { ErrorBox, Icon, ItemPill, Spinner, StatusPill, ago, dateTime, duration, parseValue, showValue, until, useActor } from "../util";
 
 /** The engine's own name in the trace; not a person. */
@@ -54,7 +55,7 @@ export function ItemPage() {
   // `?visit=` links to one state of the item: the path of states from the top level to it.
   const [params, setParams] = useSearchParams();
   const visitPath = (params.get("visit") ?? "").split("/").filter(Boolean);
-  const [tab, setTab] = useState<"now" | "variables" | "history">(visitPath.length ? "history" : "now");
+  const [tab, setTab] = useState<"now" | "variables" | "history" | "timeline">(visitPath.length ? "history" : "now");
 
   // The diagram was edited since it was loaded: fetch it again.
   const liveVersion = item.data?.process.version;
@@ -218,6 +219,9 @@ export function ItemPage() {
             <button role="tab" aria-selected={tab === "history"} className={tab === "history" ? "on" : ""} onClick={() => setTab("history")}>
               History
             </button>
+            <button role="tab" aria-selected={tab === "timeline"} className={tab === "timeline" ? "on" : ""} onClick={() => setTab("timeline")}>
+              Timeline
+            </button>
           </div>
           {tab === "now" && (
             <div className="props">
@@ -248,8 +252,29 @@ export function ItemPage() {
               refresh={it.updated_at}
             />
           )}
+          {tab === "timeline" && <RunTimeline itemId={it.id} name={it.name} running={it.status === "in_progress"} refresh={it.updated_at} />}
         </aside>
       </div>
+    </div>
+  );
+}
+
+/** The run on one time line, kept current while it runs. */
+function RunTimeline({ itemId, name, running, refresh }: { itemId: string; name: string; running: boolean; refresh: unknown }) {
+  // Read again when the item changes (its end included), and every few seconds while it runs.
+  const timeline = useQuery({
+    queryKey: ["timeline", itemId, refresh],
+    // The timeline it showed stays while the next is read, but never under another item.
+    placeholderData: (previous) => (previous?.item_id === itemId ? previous : undefined),
+    queryFn: () => api.itemTimeline(itemId),
+    refetchInterval: running ? 5_000 : false,
+  });
+  return (
+    <div className="props">
+      <h3>Timeline</h3>
+      <p className="muted small">When each state waited to be started and was under way, the attempts of its commands, and what it waited for: a lock or a slot held by other work, an outside answer, a mandatory check, a timer.</p>
+      <ErrorBox error={timeline.error} />
+      {timeline.data ? <Timeline data={timeline.data} until={timeline.data.now} label={`Timeline of ${name}`} /> : <Spinner />}
     </div>
   );
 }
@@ -259,7 +284,7 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
   const client = useQueryClient();
   const [actor] = useActor();
   const refresh = () => {
-    for (const key of ["overview", "history", "notes", "documents", "items", "workers"]) void client.invalidateQueries({ queryKey: [key] });
+    for (const key of ["overview", "history", "timeline", "notes", "documents", "items", "workers"]) void client.invalidateQueries({ queryKey: [key] });
   };
   const done = (view: ItemView) => {
     client.setQueryData(["item", item.id], view);
@@ -490,7 +515,7 @@ function AdHocCard(props: { item: ItemView; process: Process; action: AvailableA
     mutationFn: (step: string) => api.stepStart(item.id, a.visit_id, step, who),
     onSuccess: (view) => {
       client.setQueryData(["item", item.id], view);
-      for (const key of ["overview", "history", "items"]) void client.invalidateQueries({ queryKey: [key] });
+      for (const key of ["overview", "history", "timeline", "items"]) void client.invalidateQueries({ queryKey: [key] });
     },
   });
   const close = useMutation({ mutationFn: (outcomes: string[]) => api.stateClose(item.id, a.visit_id, outcomes, who), onSuccess: props.onDone });
@@ -613,7 +638,7 @@ function CanStart({ item, actor, onDone, onSelectNode }: { item: ItemView; actor
       if (s.interrupting) onDone(view);
       else {
         client.setQueryData(["item", item.id], view);
-        for (const key of ["overview", "history", "items"]) void client.invalidateQueries({ queryKey: [key] });
+        for (const key of ["overview", "history", "timeline", "items"]) void client.invalidateQueries({ queryKey: [key] });
       }
     },
   });

@@ -317,6 +317,10 @@ impl App {
             removed: RefCell::default(),
         };
         let result = (op.run)(&ctx, input.clone()).and_then(|output| {
+            // What waits now, after the change: the wait history follows.
+            if op.mutating() {
+                crate::waits::sync(&ctx)?;
+            }
             if op.mutating() && op.audit {
                 let actor = ["actor", "author"].iter().find_map(|k| input.get(k).and_then(Value::as_str)).unwrap_or("");
                 let refs = ctx.refs.borrow();
@@ -389,6 +393,9 @@ impl App {
             + crate::engine::fire_timers(&ctx)?
             + crate::engine::fire_schedules(&ctx)?
             + crate::engine::check_start_conditions(&ctx)?;
+        if done > 0 {
+            crate::waits::sync(&ctx)?;
+        }
         drop(ctx);
         crate::journal::drain(&tx)?;
         tx.commit()?;

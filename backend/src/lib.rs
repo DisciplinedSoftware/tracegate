@@ -24,4 +24,5 @@ pub mod seed;
 pub mod snapshot;
 pub mod source;
 pub mod transfer;
+pub mod waits;
 pub mod worker;

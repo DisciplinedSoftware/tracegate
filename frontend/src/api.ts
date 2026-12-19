@@ -1,3 +1,4 @@
+import type { TimelineData } from "./execution/Timeline";
 // Typed client for the Tracegate REST API. The UI keeps no data of its own:
 // everything shown comes from, and every change goes to, these calls.
 
@@ -1672,6 +1673,9 @@ export const api = {
       undefined,
       { item_id: itemId },
     ).then((r) => r.subscriptions),
+  /** A run's steps, attempts and waits on one time line, with the runs it called. */
+  itemTimeline: (itemId: string) =>
+    call<TimelineData & { now: string }>("GET", `/items/${itemId}/timeline`, undefined, { with_children: true }),
   /** The proof of a run (see `tracegate verify`): JSON to keep or hand over. */
   itemProof: (itemId: string) => call<Record<string, unknown>>("GET", `/items/${itemId}/proof`),
   itemHistory: (id: string) =>
