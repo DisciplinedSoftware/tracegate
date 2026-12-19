@@ -115,7 +115,51 @@ pub fn ops() -> Vec<Op> {
             "The full trace of an item: every state entered, started and closed, with outcomes, actors, notes and documents in time order.",
             item_history,
         ),
+        op(
+            "item_trace",
+            "GET",
+            "/items/{item_id}/trace",
+            "An item's states one scope at a time, for long or deeply nested histories: the states directly inside `scope_id` (a visit id; omitted: the top level), in order, `limit` at a time (default 200, at most 1000) after `after_seq`. Each says how many states it holds (`inside`: open it with its id as `scope_id`) and, for a call, the child item it started (`child_item`). `next_after_seq` continues the list; null at its end.",
+            item_trace,
+        ),
     ]
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TraceInput {
+    item_id: String,
+    /// A visit holding others (a sub-process, the runs of a multi-instance or loop action); omitted: the top level.
+    scope_id: Option<String>,
+    /// Continue after this `seq` (`next_after_seq` of the page before).
+    after_seq: Option<i64>,
+    limit: Option<u32>,
+}
+
+fn item_trace(ctx: &Ctx, input: TraceInput) -> Result<Value> {
+    let item = db::load_item(ctx.tx, &input.item_id)?;
+    if let Some(scope) = &input.scope_id {
+        let v = db::load_visit(ctx.tx, scope)?;
+        if v.item_id != item.id {
+            return Err(AppError::not_found("visit", scope));
+        }
+    }
+    let limit = input.limit.unwrap_or(200).clamp(1, 1000) as usize;
+    let mut rows = db::item_visits_in(ctx.tx, &item.id, input.scope_id.as_deref(), input.after_seq.unwrap_or(-1), limit + 1)?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = if more { rows.last().map(|(v, _)| v.seq) } else { None };
+    let visits: Vec<Value> = rows
+        .into_iter()
+        .map(|(v, inside)| {
+            let child = v.meta.get("child_item").cloned().unwrap_or(Value::Null);
+            let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
+            out["inside"] = json!(inside);
+            out["child_item"] = child;
+            out
+        })
+        .collect();
+    Ok(json!({ "item_id": item.id, "scope_id": input.scope_id, "visits": visits, "next_after_seq": next }))
 }
 
 #[derive(Serialize)]

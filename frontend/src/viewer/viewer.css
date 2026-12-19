@@ -19,3 +19,5 @@
 .viewer .everything { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 4px; }
 .viewer .link-like { border: none; background: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
 .viewer .link-like:focus-visible { outline: 2px solid var(--accent); }
+
+.published-diagram text.mark { font-size: 10.5px; fill: #6941c6; }

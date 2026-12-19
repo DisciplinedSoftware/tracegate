@@ -543,7 +543,7 @@ fn process_get(ctx: &Ctx, input: IdInput) -> Result<ProcessView> {
     view(ctx, db::load_process(ctx.tx, &input.process_id)?, vec![])
 }
 
-fn check_version(p: &Process, expected: Option<i64>) -> Result<()> {
+pub(crate) fn check_version(p: &Process, expected: Option<i64>) -> Result<()> {
     match expected {
         Some(v) if v != p.version => Err(AppError::conflict(format!(
             "the process changed since version {v} (it is now at version {}); reload it and apply the change again",
@@ -555,7 +555,7 @@ fn check_version(p: &Process, expected: Option<i64>) -> Result<()> {
 
 /// Validates and stores a changed diagram. A state an item is currently in cannot be removed.
 /// Pinned items do not count: they keep running on their snapshot.
-fn save_graph(ctx: &Ctx, p: &mut Process) -> Result<()> {
+pub(crate) fn save_graph(ctx: &Ctx, p: &mut Process) -> Result<()> {
     p.graph.normalize()?;
     let mut stmt = ctx.tx.prepare(
         "SELECT DISTINCT v.node_id, v.node_name, i.name FROM visits v JOIN items i ON i.id = v.item_id

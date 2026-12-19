@@ -712,3 +712,30 @@ ol.visits li { display: flex; gap: 8px; }
 .error-text { color: var(--danger); }
 .btn.link { border: none; background: none; padding: 0 4px; color: var(--accent); }
 .small { font-size: 12.5px; }
+
+/* Nested authoring: view state on the canvas */
+.react-flow__node.out-of-focus { opacity: 0.22; pointer-events: none; }
+.react-flow__node.chosen .outline { outline: 2px dashed var(--accent); outline-offset: 4px; border-radius: 6px; }
+.react-flow__node.is-collapsed::after { content: "▸ closed: steps inside hidden"; position: absolute; left: 8px; bottom: 6px; font-size: 11px; color: var(--muted); }
+
+/* Nested authoring: outline, breadcrumbs, structure actions */
+.split.with-outline .outline-panel { width: 250px; flex: none; border-right: 1px solid var(--border); background: var(--surface); overflow-y: auto; padding: 8px 0; display: flex; flex-direction: column; gap: 6px; }
+.outline-panel input[type="search"] { margin: 0 8px; }
+.outline-panel ul { list-style: none; margin: 0; padding: 0; }
+.outline-row > .outline-line { display: flex; align-items: center; gap: 4px; padding: 3px 8px 3px 0; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+.outline-row.selected > .outline-line { background: var(--accent-soft, rgba(80, 120, 255, 0.14)); }
+.outline-row:focus-visible { outline: none; }
+.outline-row:focus-visible > .outline-line { box-shadow: inset 0 0 0 2px var(--accent); }
+.outline-twisty { width: 16px; flex: none; border: 0; background: none; padding: 0; cursor: pointer; color: var(--muted); }
+.outline-name { overflow: hidden; text-overflow: ellipsis; }
+.canvas-col { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.structure-bar { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 12.5px; }
+.breadcrumbs .crumb-sep { margin: 0 4px; color: var(--muted); }
+.breadcrumbs [aria-current] { font-weight: 650; }
+.structure-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+ul.plain { padding-left: 18px; margin: 4px 0; }
+
+/* Steps an item went through, scope by scope (shared with the viewer) */
+.step-tree .twisty { display: inline-block; width: 16px; padding: 0; text-align: center; }
+.step-tree tr.selected td { background: rgba(80, 120, 255, 0.12); }

@@ -651,7 +651,11 @@ fn a_viewer_reads_published_history_with_the_desktop_gone() {
     let info = viewer.json(&project);
     assert_eq!(info["head"], 1);
     let history = viewer.record(&project, 1, &format!("item:{item}/history"));
-    assert_eq!(history["visits"], history_before["visits"]);
+    assert_eq!(history["trace"], format!("trace:{item}:top:0"));
+    let trace = viewer.record(&project, 1, &format!("trace:{item}:top:0"));
+    let ids =
+        |visits: &Value| visits.as_array().unwrap().iter().map(|v| (v["id"].clone(), v["status"].clone())).collect::<Vec<_>>();
+    assert_eq!(ids(&trace["visits"]), ids(&history_before["visits"]));
     let (status, bytes) = viewer.get(&format!("{project}/revisions/1/blobs/{sha}"));
     assert_eq!(status, 200);
     assert_eq!(bytes, content(3, 2_000));

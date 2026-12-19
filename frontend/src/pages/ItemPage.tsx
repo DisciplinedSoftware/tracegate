@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, type AvailableAction, type BoundaryOption, type EventSubOption, type GNode, type ItemView, type Job, type Process, type Variables, type Visit } from "../api";
 import { eventType, listensFor, scriptOf, timerDuration, timerText } from "../diagram/performer";
 import { Attachments } from "../components/Attachments";
@@ -8,6 +8,7 @@ import { JobRecovery, RequestPanel } from "../components/Recovery";
 import { MandatoryChecks } from "../components/MandatoryChecks";
 import { ProgressChecks } from "../components/ProgressChecks";
 import { Canvas, type Selection } from "../diagram/Canvas";
+import { StepTree, type Cursor } from "../execution/StepTree";
 import { ErrorBox, Icon, ItemPill, Spinner, StatusPill, ago, dateTime, duration, parseValue, showValue, until, useActor } from "../util";
 
 /** The engine's own name in the trace; not a person. */
@@ -35,7 +36,10 @@ export function ItemPage() {
     enabled: !!processId,
   });
   const [selection, setSelection] = useState<Selection | null>(null);
-  const [tab, setTab] = useState<"now" | "variables" | "history">("now");
+  // `?visit=` links to one state of the item: the path of states from the top level to it.
+  const [params, setParams] = useSearchParams();
+  const visitPath = (params.get("visit") ?? "").split("/").filter(Boolean);
+  const [tab, setTab] = useState<"now" | "variables" | "history">(visitPath.length ? "history" : "now");
 
   // The diagram was edited since it was loaded: fetch it again.
   const liveVersion = item.data?.process.version;
@@ -185,7 +189,18 @@ export function ItemPage() {
             </div>
           )}
           {tab === "variables" && <VariablesPanel item={it} />}
-          {tab === "history" && <History itemId={it.id} onSelectNode={(id) => setSelection({ type: "node", id })} />}
+          {tab === "history" && (
+            <History
+              itemId={it.id}
+              onSelectNode={(id) => setSelection({ type: "node", id })}
+              visit={visitPath}
+              onVisit={(path, node) => {
+                setParams({ visit: path.join("/") }, { replace: true });
+                setSelection({ type: "node", id: node });
+              }}
+              refresh={it.updated_at}
+            />
+          )}
         </aside>
       </div>
     </div>
@@ -1162,11 +1177,37 @@ function NodeDetails({ item, process, nodeId }: { item: ItemView; process: Proce
   );
 }
 
-function History({ itemId, onSelectNode }: { itemId: string; onSelectNode: (id: string) => void }) {
+function History(props: {
+  itemId: string;
+  onSelectNode: (id: string) => void;
+  visit: string[];
+  onVisit: (path: string[], node: string) => void;
+  refresh: unknown;
+}) {
+  const { itemId, onSelectNode } = props;
   const history = useQuery({ queryKey: ["history", itemId], queryFn: () => api.itemHistory(itemId), refetchInterval: 6_000 });
   const events = [...(history.data?.events ?? [])].reverse();
+  const loadSteps = useCallback(
+    async (scope: string | null, cursor: Cursor) => {
+      const page = await api.itemTrace(itemId, scope, typeof cursor === "number" ? cursor : null, 200);
+      return { visits: page.visits, next: page.next_after_seq };
+    },
+    [itemId],
+  );
   return (
     <div className="props">
+      <h3>States</h3>
+      <p className="muted small">What the item went through; a sub-process or a repeated action opens to show its own states.</p>
+      <StepTree
+        label="States"
+        load={loadSteps}
+        refresh={props.refresh}
+        when={dateTime}
+        selected={props.visit[props.visit.length - 1] ?? null}
+        openFirst={props.visit.slice(0, -1)}
+        onSelect={(row, path) => props.onVisit(path, row.node_id)}
+        child={(item) => <Link to={`/items/${item}`}>its own item</Link>}
+      />
       <h3>Trace</h3>
       <p className="muted small">Everything that happened to this item, newest first.</p>
       <ErrorBox error={history.error} />

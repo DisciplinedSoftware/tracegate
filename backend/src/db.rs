@@ -1226,6 +1226,25 @@ pub fn item_visits(tx: &Transaction, item_id: &str) -> Result<Vec<Visit>> {
     Ok(rows)
 }
 
+/// The visits of an item directly inside one scope (`None`: the top level), in order, after
+/// `after_seq`, at most `limit`; and how many visits each holds directly.
+pub fn item_visits_in(
+    tx: &Transaction,
+    item_id: &str,
+    scope_id: Option<&str>,
+    after_seq: i64,
+    limit: usize,
+) -> Result<Vec<(Visit, i64)>> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {VISIT_COLS}, (SELECT COUNT(*) FROM visits i WHERE i.scope_id = visits.id) FROM visits
+          WHERE item_id = ?1 AND scope_id IS ?2 AND seq > ?3 ORDER BY seq LIMIT ?4"
+    ))?;
+    let rows = stmt
+        .query_map(params![item_id, scope_id, after_seq, limit as i64], |r| Ok((visit_from_row(r)?, r.get::<_, i64>(19)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn load_visit(tx: &Transaction, id: &str) -> Result<Visit> {
     tx.query_row(&format!("SELECT {VISIT_COLS} FROM visits WHERE id = ?1"), [id], visit_from_row)
         .optional()?

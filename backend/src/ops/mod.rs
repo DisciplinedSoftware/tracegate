@@ -29,6 +29,7 @@ pub mod project;
 pub mod report;
 pub mod resources;
 pub mod storage;
+pub mod structure;
 
 pub struct Ctx<'a> {
     pub tx: &'a Transaction<'a>,
@@ -190,6 +191,7 @@ pub fn registry() -> &'static [Op] {
         let mut ops = Vec::new();
         ops.extend(project::ops());
         ops.extend(process::ops());
+        ops.extend(structure::ops());
         ops.extend(item::ops());
         ops.extend(job::ops());
         ops.extend(event::ops());

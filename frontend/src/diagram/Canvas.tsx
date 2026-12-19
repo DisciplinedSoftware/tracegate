@@ -40,6 +40,12 @@ interface Props {
   onSelect: (s: Selection | null) => void;
   /** Edit mode: called with the changed graph. */
   onChange?: (g: Graph) => void;
+  /** View state only, never saved: sub-processes shown closed (what is inside them is hidden). */
+  collapsed?: Set<string>;
+  /** View state only: the sub-process worked on; the rest is dimmed and the view fits it. */
+  focus?: string | null;
+  /** View state only: steps chosen together (to group them). */
+  chosen?: Set<string>;
 }
 
 const nodeTypes = { tg: TgNodeView };
@@ -121,7 +127,7 @@ function Palette({ meta, onAdd }: { meta: Meta; onAdd: (kind: NodeKind) => void 
 }
 
 function Inner(props: Props) {
-  const { meta, resolved, mode, tracking, attachments, occupancy, selection, onSelect, onChange } = props;
+  const { meta, resolved, mode, tracking, attachments, occupancy, selection, onSelect, onChange, collapsed, focus, chosen } = props;
   const flow = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
   const editable = mode === "edit" && !!onChange;
@@ -170,7 +176,17 @@ function Inner(props: Props) {
       return d;
     };
     const insideNow = new Set((tracking?.inside ?? []).map((v) => v.node_id));
+    const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+    /** The frames around a node (and the action a boundary event sits on), nearest first. */
+    const around = (n: GNode): string[] => {
+      const out: string[] = [];
+      for (let at = byId.get(n.attached_to ?? n.parent ?? ""); at && out.length < 50; at = byId.get(at.attached_to ?? at.parent ?? "")) out.push(at.id);
+      return out;
+    };
     return graph.nodes.map((n) => {
+        const up = around(n);
+        const hidden = !!collapsed && up.some((id) => collapsed.has(id) && byId.get(id)?.kind === "bpmn:subProcess");
+        const outside = !!focus && n.id !== focus && !up.includes(focus);
         const kind = kinds.get(n.kind);
         const width = n.size?.width ?? kind?.width ?? 120;
         const height = n.size?.height ?? kind?.height ?? 60;
@@ -208,6 +224,8 @@ function Inner(props: Props) {
           height,
           // Lanes at the very back, then frames (inner ones above outer ones), then steps, then boundary events.
           zIndex: lane ? -40 : expanded ? -20 + depthOf(n) : isBoundary(n) ? 6 : 0,
+          hidden,
+          className: [outside && "out-of-focus", chosen?.has(n.id) && "chosen", collapsed?.has(n.id) && "is-collapsed"].filter(Boolean).join(" ") || undefined,
           selected: selection?.type === "node" && selection.id === n.id,
           draggable: editable,
           deletable: editable,
@@ -239,7 +257,7 @@ function Inner(props: Props) {
           },
         };
       });
-  }, [graph, kinds, attachments, selection, editable, resolved, mode, tracking, occupancy, who, drawing]);
+  }, [graph, kinds, attachments, selection, editable, resolved, mode, tracking, occupancy, who, drawing, collapsed, focus, chosen]);
 
   const edges: TgEdge[] = useMemo(
     () =>
@@ -533,6 +551,15 @@ function Inner(props: Props) {
       void flow.setViewport({ x: 40 - bounds.x * zoom, y, zoom });
     }
   }, [ready, flow, tracking, boundsOf]);
+
+  // Focus: the view fits the sub-process worked on.
+  useEffect(() => {
+    const box = wrapper.current?.getBoundingClientRect();
+    const b = focus ? boundsOf([focus]) : null;
+    if (!ready || !box || !b) return;
+    const zoom = Math.max(0.3, Math.min(1.4, Math.min((box.width - 80) / b.width, (box.height - 110) / b.height)));
+    void flow.setCenter(b.x + b.width / 2, b.y + b.height / 2, { zoom, duration: 300 });
+  }, [focus, ready, flow, boundsOf]);
 
   // Tracking: bring the selected state into view when it is off screen (e.g. after the item moved on).
   const selectedNode = mode === "track" && selection?.type === "node" ? selection.id : null;

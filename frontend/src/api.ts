@@ -972,6 +972,43 @@ export interface ShareLink {
   revoked_at: string | null;
 }
 
+/** What a regrouping would do (`dry_run`), or did. */
+export interface StructureResult {
+  dry_run: boolean;
+  preview: {
+    subprocess?: string;
+    moved?: string[];
+    boundary_events?: string[];
+    redirected?: { edge: string; was: string; now: string }[];
+    added_nodes?: string[];
+    added_edges?: string[];
+    removed_nodes?: string[];
+    removed_edges?: string[];
+    node?: string;
+    from?: string | null;
+    to?: string | null;
+    with?: string[];
+    shifted?: boolean;
+    flows?: string[];
+    variables?: string;
+  };
+  graph?: Graph;
+  process?: Process;
+}
+
+/** One state of an item in a trace page: how many it holds, and the child item a call started. */
+export interface TraceVisit extends Visit {
+  inside: number;
+  child_item: string | null;
+}
+
+export interface TracePage {
+  item_id: string;
+  scope_id: string | null;
+  visits: TraceVisit[];
+  next_after_seq: number | null;
+}
+
 export interface ProgressLoop {
   node_id: string;
   node_name: string;
@@ -1500,6 +1537,14 @@ export const api = {
     call<{ state: string; message: string }>("DELETE", `/projects/${p}/sharing/links/${id}`),
   shareWithdraw: (p: string) => call<{ state: string; message: string }>("POST", `/projects/${p}/sharing/withdraw`, {}),
   shareRepair: (p: string) => call<unknown>("POST", `/projects/${p}/sharing/repair`, {}),
+  nodeGroup: (processId: string, body: { node_ids: string[]; id?: string; name?: string; dry_run?: boolean; expected_version?: number }) =>
+    call<StructureResult>("POST", `/processes/${processId}/groups`, body),
+  nodeUngroup: (processId: string, nodeId: string, body: { dry_run?: boolean; expected_version?: number }) =>
+    call<StructureResult>("POST", `/processes/${processId}/nodes/${nodeId}/ungroup`, body),
+  nodeMove: (processId: string, nodeId: string, body: { parent?: string | null; dry_run?: boolean; expected_version?: number }) =>
+    call<StructureResult>("POST", `/processes/${processId}/nodes/${nodeId}/move`, { ...body, parent: body.parent ?? undefined }),
+  itemTrace: (itemId: string, scopeId?: string | null, afterSeq?: number | null, limit?: number) =>
+    call<TracePage>("GET", `/items/${itemId}/trace`, undefined, { scope_id: scopeId ?? undefined, after_seq: afterSeq ?? undefined, limit }),
   itemProgress: (id: string) => call<{ loops: ProgressLoop[] }>("GET", `/items/${id}/progress`),
   progressResume: (id: string, nodeId: string, reason: string, actor?: string, ceiling?: number) =>
     call<{ resumed: string }>("POST", `/items/${id}/progress/resume`, { node_id: nodeId, reason, actor, ceiling }),

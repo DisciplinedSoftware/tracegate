@@ -1,10 +1,11 @@
 // The read-only viewer of a published project, served by the publication service. It reads what
 // a desktop published; it has no way to change, run or start anything, and no desktop controls.
 
-import { StrictMode, useEffect, useMemo, useState } from "react";
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../app.css";
 import "./viewer.css";
+import { StepTree, type Cursor, type StepPage, type StepRow } from "../execution/StepTree";
 
 interface Entry {
   id: string;
@@ -69,25 +70,63 @@ async function open(): Promise<string> {
   return p;
 }
 
+/** What the address says to show: a revision, a process or an item, and a state of it (the path of scopes to it). */
+function fromAddress(): { revision: number | null; selected: Selection | null } {
+  const q = new URLSearchParams(window.location.search);
+  const revision = Number(q.get("revision")) || null;
+  const visit = q.get("visit")?.split("/").filter(Boolean);
+  const selected: Selection | null = q.get("item")
+    ? { kind: "item", id: q.get("item")!, visit: visit?.length ? visit : undefined }
+    : q.get("process")
+      ? { kind: "process", id: q.get("process")! }
+      : q.get("view") === "all"
+        ? { kind: "all", id: "" }
+        : null;
+  return { revision, selected };
+}
+
+/** Keeps the address in step with what is shown, so it can be copied as a link to it. */
+function address(project: string, revision: number | null, selected: Selection | null): string {
+  const q = new URLSearchParams({ project });
+  if (revision !== null) q.set("revision", String(revision));
+  if (selected?.kind === "item") q.set("item", selected.id);
+  if (selected?.kind === "process") q.set("process", selected.id);
+  if (selected?.kind === "all") q.set("view", "all");
+  if (selected?.kind === "item" && selected.visit?.length) q.set("visit", selected.visit.join("/"));
+  return `/view?${q.toString().replace(/%2F/g, "/")}`;
+}
+
+/** The address names a revision only when one was chosen (or linked to): otherwise it follows the latest. */
+function toAddress(project: string, revision: number | null, selected: Selection | null) {
+  const next = address(project, revision, selected);
+  if (window.location.pathname + window.location.search !== next) window.history.replaceState(null, "", next);
+}
+
 function Viewer() {
   const [project, setProject] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revisions, setRevisions] = useState<RevisionRow[]>([]);
   const [servedAt, setServedAt] = useState("");
   const [chosen, setChosen] = useState<number | null>(null);
+  // A revision the reader chose or opened a link to: kept in the address. Otherwise it follows the latest.
+  const [fixed, setFixed] = useState(() => fromAddress().revision !== null);
   // What is open stays open when another revision is chosen.
-  const [selected, setSelected] = useState<Selection | null>(null);
+  const [selected, setSelected] = useState<Selection | null>(() => fromAddress().selected);
   useEffect(() => {
+    const wanted = fromAddress().revision;
     open()
       .then(async (p) => {
         setProject(p);
         const info = await get<{ head: number | null; revisions: RevisionRow[]; served_at: string }>(encodeURIComponent(p));
         setRevisions(info.revisions);
         setServedAt(info.served_at);
-        setChosen(info.head);
+        setChosen(wanted && info.revisions.some((r) => r.revision === wanted) ? wanted : info.head);
       })
       .catch((e: Error) => setError(e.message));
   }, []);
+  useEffect(() => {
+    if (project && chosen !== null) toAddress(project, fixed ? chosen : null, selected);
+  }, [project, chosen, selected, fixed]);
   if (error) {
     return (
       <main className="viewer">
@@ -110,7 +149,11 @@ function Viewer() {
       revision={chosen}
       revisions={revisions}
       servedAt={servedAt}
-      onChoose={setChosen}
+      onChoose={(r) => {
+        setFixed(true);
+        setChosen(r);
+      }}
+      permalink={address(project, chosen, selected)}
       onGone={setError}
       selected={selected}
       onSelect={setSelected}
@@ -118,7 +161,8 @@ function Viewer() {
   );
 }
 
-type Selection = { kind: "process" | "item" | "overview" | "all"; id: string };
+/** `visit`: a state of the item, as the path of states from the top level to it. */
+type Selection = { kind: "process" | "item" | "overview" | "all"; id: string; visit?: string[] };
 
 interface IndexRecord {
   processes: { id: string; name: string; version: number; items: { id: string; name: string; status: string; outcome: string }[] }[];
@@ -130,6 +174,7 @@ function needs(selected: Selection | null, index: IndexRecord | undefined): stri
   if (selected.kind === "process") return [`process:${selected.id}`, `process:${selected.id}/drawing`];
   if (selected.kind !== "item") return [];
   const process = index.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id;
+  // The states it went through are loaded when its history is opened, one scope at a time.
   const item = ["state", "history", "gates", "progress", "documents", "notes", "jobs", "external", "attempts"].map((r) => `item:${selected.id}/${r}`);
   return process ? [`process:${process}`, `process:${process}/drawing`, ...item] : item;
 }
@@ -143,6 +188,8 @@ function Revision(props: {
   onGone: (m: string) => void;
   selected: Selection | null;
   onSelect: (s: Selection) => void;
+  /** A link to exactly what is shown, in this revision. */
+  permalink: string;
 }) {
   const { project, revision } = props;
   const base = `${encodeURIComponent(project)}/revisions/${revision}`;
@@ -155,6 +202,26 @@ function Revision(props: {
     return m;
   }, [manifest]);
   const record = <T,>(id: string): T | undefined => records[id] as T | undefined;
+  // Records loaded on demand (a page of states): each is asked for once.
+  const asked = useRef(new Map<string, Promise<unknown>>());
+  const fetchRecord = useCallback(
+    (id: string): Promise<unknown> => {
+      const entry = byId[id];
+      if (!entry) return Promise.reject(new Error(`This revision does not have ${id}.`));
+      let p = asked.current.get(id);
+      if (!p) {
+        p = get<unknown>(`${base}/records/${entry.sha256}`).catch((e: unknown) => {
+          asked.current.delete(id);
+          if (e instanceof Gone) props.onGone(e.message);
+          throw e;
+        });
+        asked.current.set(id, p);
+      }
+      return p;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [byId, base],
+  );
   const load = async (ids: string[]) => {
     const missing = ids.filter((id) => byId[id] && !(id in records));
     if (!missing.length) return;
@@ -207,7 +274,7 @@ function Revision(props: {
       <p className="as-of" role="note">
         A published copy, not live: revision {revision}, taken {when(note?.taken_at ?? manifest?.created_at)}, published{" "}
         {when(committed?.committed_at)}. Durations of what was still open are as of when it was taken. Read{" "}
-        {when(props.servedAt)}.
+        {when(props.servedAt)}. <a href={props.permalink}>Link to this revision</a>
       </p>
       <div className="viewer-body">
         <nav aria-label="Published processes">
@@ -251,11 +318,18 @@ function Revision(props: {
             <ProcessView graph={record(`process:${selected.id}`)} drawing={record(`process:${selected.id}/drawing`)} kinds={record("meta:kinds")} />
           ) : (
             <ItemView
+              key={selected.id}
               id={selected.id}
               process={index?.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id ?? ""}
               record={record}
+              load={load}
+              fetchRecord={fetchRecord}
               entries={byId}
               base={base}
+              visit={selected.visit}
+              onVisit={(path) => setSelected({ kind: "item", id: selected.id, visit: path })}
+              onItem={(item) => setSelected({ kind: "item", id: item })}
+              hasItem={(item) => !!index?.processes.some((p) => p.items.some((i) => i.id === item))}
             />
           )}
         </section>
@@ -391,12 +465,18 @@ function ProcessView({
   kinds,
   visited,
   current,
+  taken,
+  marks,
 }: {
   graph: unknown;
   drawing: unknown;
   kinds: unknown;
   visited?: Set<string>;
   current?: Set<string>;
+  /** How often each flow was taken: a flow never taken is drawn faint and dashed. */
+  taken?: Record<string, number>;
+  /** What to say on a node, in words (also read out): mandatory, waiting, paused, a run, a request. */
+  marks?: Record<string, string[]>;
 }) {
   const g = (graph as { graph?: { nodes: GNode[]; edges: GEdge[] }; name?: string } | undefined)?.graph;
   const lines = (drawing as { lines?: Record<string, [number, number][]> } | undefined)?.lines ?? {};
@@ -428,14 +508,29 @@ function ProcessView({
           const s = at(e.source);
           const t = at(e.target);
           const points = line && line.length > 1 ? line : s && t ? [[s.x + s.w / 2, s.y + s.h / 2], [t.x + t.w / 2, t.y + t.h / 2]] : [];
-          return <polyline key={e.id} points={points.map((p) => p.join(",")).join(" ")} fill="none" stroke="#667085" strokeWidth={1.5} markerEnd="url(#arrow)" />;
+          const count = taken?.[e.id] ?? 0;
+          const unused = !!taken && count === 0;
+          return (
+            <polyline
+              key={e.id}
+              points={points.map((p) => p.join(",")).join(" ")}
+              fill="none"
+              stroke={unused ? "#c3c8d1" : taken ? "#344054" : "#667085"}
+              strokeWidth={taken && !unused ? 2.2 : 1.5}
+              strokeDasharray={unused ? "5 4" : undefined}
+              markerEnd="url(#arrow)"
+            >
+              {taken && <title>{unused ? "Not taken" : `Taken ${count} time${count === 1 ? "" : "s"}`}</title>}
+            </polyline>
+          );
         })}
         {boxes.map(({ n, b }) => {
           const state = current?.has(n.id) ? "current" : visited?.has(n.id) ? "visited" : "idle";
           const cls = `shape ${state}`;
           const label = n.name || n.id;
+          const said = marks?.[n.id] ?? [];
           return (
-            <g key={n.id} aria-label={`${label}${state === "current" ? " (here now)" : state === "visited" ? " (passed)" : ""}`}>
+            <g key={n.id} aria-label={`${label}${state === "current" ? " (here now)" : state === "visited" ? " (passed)" : ""}`} aria-description={said.join("; ") || undefined}>
               {b.category === "event" ? (
                 <circle className={cls} cx={b.x + b.w / 2} cy={b.y + b.h / 2} r={Math.min(b.w, b.h) / 2} />
               ) : b.category === "gate" ? (
@@ -447,13 +542,18 @@ function ProcessView({
                 {state === "current" ? "▶ " : state === "visited" ? "✓ " : ""}
                 {label}
               </text>
+              {said.map((m, i) => (
+                <text key={m} className="mark" x={b.x + b.w / 2} y={b.y - 6 - (said.length - 1 - i) * 13} textAnchor="middle">
+                  {m}
+                </text>
+              ))}
             </g>
           );
         })}
       </svg>
       {current && (
         <figcaption className="muted">
-          ▶ where the item is now · ✓ where it has been
+          ▶ where the item is now · ✓ where it has been · a dashed flow was not taken
         </figcaption>
       )}
     </figure>
@@ -472,15 +572,53 @@ interface VisitRow {
   close_actor: string;
 }
 
-function ItemView({ id, process, record, entries, base }: { id: string; process: string; record: <T>(id: string) => T | undefined; entries: Record<string, Entry>; base: string }) {
+function ItemView(props: {
+  id: string;
+  process: string;
+  record: <T>(id: string) => T | undefined;
+  load: (ids: string[]) => Promise<void>;
+  fetchRecord: (id: string) => Promise<unknown>;
+  entries: Record<string, Entry>;
+  base: string;
+  visit?: string[];
+  onVisit: (path: string[]) => void;
+  onItem: (item: string) => void;
+  hasItem: (item: string) => boolean;
+}) {
+  const { id, process, record, entries, base, fetchRecord } = props;
   const state = record<{
     name: string;
     status: string;
     outcome: string;
-    tracking: { current: VisitRow[]; problems: string[] };
-    snapshot?: { root: string; version: number; processes: { process_id: string; version: number; current_version: number | null; changed_since: boolean }[] };
+    tracking: {
+      current: VisitRow[];
+      waiting?: VisitRow[];
+      problems: string[];
+      nodes?: Record<string, { visits: number }>;
+      edges?: Record<string, number>;
+      jobs?: Record<string, { status: string; attempt?: number }>;
+    };
+    snapshot?: {
+      root: string;
+      version: number;
+      graph_record?: string;
+      processes: { process_id: string; version: number; current_version: number | null; changed_since: boolean }[];
+    };
   }>(`item:${id}/state`);
-  const history = record<{ visits: VisitRow[] }>(`item:${id}/history`);
+  const pinned = state?.snapshot?.graph_record;
+  useEffect(() => {
+    if (pinned) void props.load([pinned]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinned]);
+  const drawn = pinned ? record<{ graph: unknown; drawing: unknown }>(pinned) : undefined;
+  // The states, one scope (and one page) at a time, from the `trace:` records.
+  const loadSteps = useCallback(
+    async (scope: string | null, cursor: Cursor): Promise<StepPage> => {
+      const page = (await fetchRecord(typeof cursor === "string" ? cursor : `trace:${id}:${scope ?? "top"}:0`)) as { visits: StepRow[]; next: string | null };
+      return { visits: page.visits, next: page.next };
+    },
+    [fetchRecord, id],
+  );
   const gates = record<{ gates?: { node_id: string; node_name: string; state: string; mandatory: boolean }[]; unfinished?: string[] }>(`item:${id}/gates`);
   const progress = record<{ loops?: { node_id: string; node_name: string; runs?: number; ceiling?: number; paused?: { detail: string } | null }[] }>(`item:${id}/progress`);
   const documents = record<{ documents?: { id: string; name: string; sha256: string | null; size: number | null; kind: string; url: string | null }[] }>(`item:${id}/documents`);
@@ -490,9 +628,18 @@ function ItemView({ id, process, record, entries, base }: { id: string; process:
   const attempts = record<{ attempts?: Record<string, unknown>[]; evidence?: Record<string, unknown>[]; receipts?: Record<string, unknown>[] }>(
     `item:${id}/attempts`,
   );
-  const visits = history?.visits ?? [];
-  const visited = new Set(visits.map((v) => v.node_id));
+  const visited = new Set(Object.entries(state?.tracking.nodes ?? {}).filter(([, t]) => t.visits > 0).map(([n]) => n));
   const current = new Set((state?.tracking.current ?? []).map((v) => v.node_id));
+  // What each step says, in words: mandatory checks, waiting, paused loops, runs, outside requests.
+  const marks: Record<string, string[]> = {};
+  const mark = (node: string | undefined, text: string) => {
+    if (node) (marks[node] ??= []).push(text);
+  };
+  for (const g of gates?.gates ?? []) if (g.mandatory) mark(g.node_id, `⚑ mandatory: ${g.state}`);
+  for (const w of state?.tracking.waiting ?? []) mark(w.node_id, "⏳ waiting");
+  for (const l of progress?.loops ?? []) if (l.paused) mark(l.node_id, `⏸ paused: ${l.paused.detail}`);
+  for (const [node, j] of Object.entries(state?.tracking.jobs ?? {})) if (j.status !== "succeeded") mark(node, `⚙ run ${j.status}`);
+  for (const r of (external ?? []) as { node_id?: string; status?: string }[]) if (r.status && r.status !== "done") mark(r.node_id, `↗ request ${r.status}`);
   if (!state) return <p className="muted">Loading…</p>;
   return (
     <div>
@@ -506,13 +653,22 @@ function ItemView({ id, process, record, entries, base }: { id: string; process:
           ))}
         </ul>
       )}
-      {state.snapshot?.processes.some((p) => p.process_id === state.snapshot!.root && p.changed_since) && (
-        <p className="muted">
-          This item runs on version {state.snapshot.version} of its process, which has changed since: the diagram is the current
-          version, its history is this item&apos;s own.
+      {pinned ? (
+        <p className="muted" role="note">
+          This item runs on version {state.snapshot!.version} of its process, as it was when the item started
+          {state.snapshot!.processes.some((p) => p.process_id === state.snapshot!.root && p.changed_since) ? " (the process has changed since)" : ""}: the
+          diagram is that version.
         </p>
-      )}
-      <ProcessView graph={record(`process:${process}`)} drawing={record(`process:${process}/drawing`)} kinds={record("meta:kinds")} visited={visited} current={current} />
+      ) : null}
+      <ProcessView
+        graph={pinned ? drawn : record(`process:${process}`)}
+        drawing={pinned ? drawn?.drawing : record(`process:${process}/drawing`)}
+        kinds={record("meta:kinds")}
+        visited={visited}
+        current={current}
+        taken={state.tracking.edges ?? {}}
+        marks={marks}
+      />
       {(gates?.gates?.length ?? 0) > 0 && (
         <>
           <h3>Mandatory checks</h3>
@@ -539,28 +695,24 @@ function ItemView({ id, process, record, entries, base }: { id: string; process:
         </>
       )}
       <h3>History</h3>
-      <table className="table" aria-label="History">
-        <thead>
-          <tr>
-            <th>State</th>
-            <th>Status</th>
-            <th>Entered</th>
-            <th>Closed</th>
-            <th>Outcome</th>
-          </tr>
-        </thead>
-        <tbody>
-          {visits.map((v) => (
-            <tr key={v.id}>
-              <td>{v.node_name}</td>
-              <td>{v.status}</td>
-              <td>{when(v.entered_at)}</td>
-              <td>{when(v.closed_at)}</td>
-              <td>{v.outcome_label}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <p className="muted small">States inside a sub-process or a repeated action open to show their own; a link to a state can be copied from the address bar.</p>
+      <StepTree
+        label="History"
+        load={loadSteps}
+        when={when}
+        selected={props.visit?.[props.visit.length - 1] ?? null}
+        openFirst={props.visit?.slice(0, -1)}
+        onSelect={(_, path) => props.onVisit(path)}
+        child={(item) =>
+          props.hasItem(item) ? (
+            <button className="btn link" onClick={() => props.onItem(item)}>
+              its own item
+            </button>
+          ) : (
+            <span className="muted">its own item (not published)</span>
+          )
+        }
+      />
       <Rows label="Notes" rows={notes} columns={[["created_at", "Written"], ["author", "By"], ["node_id", "On"], ["body", "Note"]]} />
       <Rows
         label="Runs"

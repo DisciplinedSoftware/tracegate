@@ -130,6 +130,44 @@ impl Collector<'_> {
     }
 }
 
+/// How many states one `trace:` record holds.
+const TRACE_PAGE: u32 = 500;
+
+/// The states of an item, one record per page of one scope: `trace:<item>:top:<page>` for the top
+/// level and `trace:<item>:<visit>:<page>` for what a visit holds. Each page names the next.
+fn trace(c: &mut Collector, item: &str, name: &str) -> Result<()> {
+    let mut scopes: Vec<Option<String>> = vec![None];
+    while let Some(scope) = scopes.pop() {
+        let (mut page, mut after) = (0, Value::Null);
+        loop {
+            let got = call_in(
+                c.ctx,
+                "item_trace",
+                json!({ "item_id": item, "scope_id": scope, "after_seq": after, "limit": TRACE_PAGE }),
+            )?;
+            for v in got["visits"].as_array().into_iter().flatten() {
+                if v["inside"].as_i64().unwrap_or(0) > 0 {
+                    scopes.push(v["id"].as_str().map(str::to_string));
+                }
+            }
+            let label = scope.as_deref().unwrap_or("top");
+            let next = got["next_after_seq"].clone();
+            let next_id = if next.is_null() { Value::Null } else { json!(format!("trace:{item}:{label}:{}", page + 1)) };
+            c.record(
+                "history",
+                format!("trace:{item}:{label}:{page}"),
+                name,
+                json!({ "item_id": item, "scope_id": scope, "page": page, "visits": got["visits"], "next": next_id }),
+            );
+            if next.is_null() {
+                break;
+            }
+            (page, after) = (page + 1, next);
+        }
+    }
+    Ok(())
+}
+
 /// The revision `revision` of a project, following `parent`. Reads only: storing it is the caller's.
 pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, parent: Option<u64>, at: &str) -> Result<Built> {
     let reviewed: BTreeMap<String, (String, String)> =
@@ -150,6 +188,8 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
 
     let processes = db::list_processes(ctx.tx, Some("process"), Some(project_id))?;
     let mut snapshots = BTreeSet::new();
+    // The diagrams pinned items ran on, by the digest of the diagram: published once each.
+    let mut pinned_graphs: BTreeMap<String, Value> = BTreeMap::new();
     // What the viewer lists first: the processes and their items, without loading each one.
     let mut index = Vec::new();
     for p in &processes {
@@ -179,10 +219,27 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
             if let Some(s) = &item.snapshot_id {
                 snapshots.insert(s.clone());
             }
-            c.read_model("states", format!("item:{id}/state"), &name, "item_get", json!({ "item_id": id }));
+            // The item as the desktop shows it; a pinned diagram is published once, by reference.
+            let mut state =
+                call_in(ctx, "item_get", json!({ "item_id": id })).unwrap_or_else(|e| json!({ "unavailable": e.to_string() }));
+            if let Some(graph) = state.get_mut("snapshot").and_then(|s| s.as_object_mut()).and_then(|s| s.remove("graph")) {
+                let key = format!("pinned:{}", sha256_hex(canonical(&graph).as_bytes()));
+                state["snapshot"]["graph_record"] = json!(key);
+                pinned_graphs.entry(key).or_insert(graph);
+            }
+            c.record("states", format!("item:{id}/state"), &name, state);
             c.read_model("states", format!("item:{id}/gates"), &name, "item_gates", json!({ "item_id": id }));
             c.read_model("states", format!("item:{id}/progress"), &name, "item_progress", json!({ "item_id": id }));
-            c.read_model("history", format!("item:{id}/history"), &name, "item_history", json!({ "item_id": id }));
+            // The states it went through are read one scope at a time (`trace:` records), not at once.
+            let mut history = call_in(ctx, "item_history", json!({ "item_id": id }))
+                .unwrap_or_else(|e| json!({ "unavailable": e.to_string() }));
+            if let Some(h) = history.as_object_mut() {
+                h.remove("visits");
+                h.remove("events");
+                h.insert("trace".into(), json!(format!("trace:{id}:top:0")));
+            }
+            c.record("history", format!("item:{id}/history"), &name, history);
+            trace(&mut c, &id, &name)?;
             c.read_model("history", format!("item:{id}/jobs"), &name, "job_list", json!({ "item_id": id }));
             c.read_model("history", format!("item:{id}/external"), &name, "external_list", json!({ "item_id": id }));
             c.read_model("history", format!("item:{id}/notes"), &name, "note_list", json!({ "item_id": id }));
@@ -204,6 +261,10 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         index.push(json!({ "id": p.id, "name": p.name, "version": p.version, "items": items_index }));
     }
     c.record("project", "index".into(), "Index", json!({ "processes": index }));
+    for (key, graph) in pinned_graphs {
+        let drawing = call_in(ctx, "process_drawing", json!({ "graph": graph })).unwrap_or(Value::Null);
+        c.record("definitions", key, "Pinned diagram", json!({ "graph": graph, "drawing": drawing }));
+    }
     // How each kind of node is drawn, for the viewer's diagrams.
     c.read_model("definitions", "meta:kinds".into(), "Kinds", "meta_kinds", json!({}));
     // The definitions each item was pinned to when it started: the history shows what ran, not

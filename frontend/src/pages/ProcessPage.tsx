@@ -12,6 +12,7 @@ import { edgeLanguage, roles, timerDuration } from "../diagram/performer";
 import { isExpanded, removeNode } from "../diagram/structure";
 import { CallFields, ComplexGateFields, ContractFields, DataObjectFields, DecisionFields, EventFields, EventGateFields, ExternalFields, Field, MappingFields, ProgressFields, ReceiveFields, RepeatFields, ScriptFields, SendFields, SplitField, SubProcessFields } from "./BpmnFields";
 import { useProject } from "../project";
+import { Outline } from "./Outline";
 import { ErrorBox, Icon, ItemPill, Modal, ago, duration, errorText, parseValue } from "../util";
 
 type SaveState = "saved" | "dirty" | "saving" | "conflict" | "error";
@@ -32,9 +33,12 @@ export function ProcessPage() {
   // Kept here so they survive that replacement: the open tab and the remarks of the last import.
   const [tab, setTab] = useState<Tab>("diagram");
   const [remarks, setRemarks] = useState<string[]>([]);
+  // What the editor shows and can undo, kept while the local copy is replaced by the server's.
+  const session = useRef<Session>(newSession());
   useEffect(() => {
     setTab("diagram");
     setRemarks([]);
+    session.current = newSession();
   }, [processId]);
 
   if (process.error || meta.error) {
@@ -56,9 +60,27 @@ export function ProcessPage() {
       onTab={setTab}
       remarks={remarks}
       onRemarks={setRemarks}
+      session={session.current}
     />
   );
 }
+
+/** The editor's view state and undo history: never part of the process. */
+interface Session {
+  undo: Graph[];
+  redo: Graph[];
+  lastPush: number;
+  selection: Selection | null;
+  collapsed: Set<string>;
+  chosen: Set<string>;
+  focus: string | null;
+}
+
+function newSession(): Session {
+  return { undo: [], redo: [], lastPush: 0, selection: null, collapsed: new Set(), chosen: new Set(), focus: null };
+}
+
+type StructureAction = { op: "group"; node_ids: string[] } | { op: "ungroup"; node_id: string } | { op: "move"; node_id: string };
 
 function Editor(props: {
   process: Process;
@@ -68,6 +90,7 @@ function Editor(props: {
   onTab: (t: Tab) => void;
   remarks: string[];
   onRemarks: (r: string[]) => void;
+  session: Session;
 }) {
   const { process, meta, onReload, tab } = props;
   const setTab = props.onTab;
@@ -77,7 +100,40 @@ function Editor(props: {
   const [name, setName] = useState(process.name);
   const [description, setDescription] = useState(process.description);
   const [pinItems, setPinItems] = useState(process.pin_items);
-  const [selection, setSelection] = useState<Selection | null>(null);
+  const session = props.session;
+  const [selection, setSelectionState] = useState<Selection | null>(session.selection);
+  const setSelection = useCallback(
+    (sel: Selection | null) => {
+      session.selection = sel;
+      setSelectionState(sel);
+    },
+    [session],
+  );
+  const [collapsed, setCollapsedState] = useState(session.collapsed);
+  const setCollapsed = (c: Set<string>) => {
+    session.collapsed = c;
+    setCollapsedState(c);
+  };
+  const [chosen, setChosenState] = useState(session.chosen);
+  const setChosen = (c: Set<string>) => {
+    session.chosen = c;
+    setChosenState(c);
+  };
+  const [focus, setFocusState] = useState(session.focus);
+  const setFocus = (f: string | null) => {
+    session.focus = f;
+    setFocusState(f);
+  };
+  const [structure, setStructure] = useState<StructureAction | null>(null);
+  // The outline: hidden until opened, then as last chosen.
+  const [showOutline, setShowOutline] = useState(() => localStorage.getItem("tracegate.outline") === "on");
+  const toggleOutline = () => {
+    localStorage.setItem("tracegate.outline", showOutline ? "off" : "on");
+    setShowOutline(!showOutline);
+  };
+  const [, bump] = useState(0);
+  const graphNow = useRef(graph);
+  graphNow.current = graph;
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [saveError, setSaveError] = useState("");
   const [dialog, setDialog] = useState<"template" | "instantiate" | null>(null);
@@ -137,17 +193,71 @@ function Editor(props: {
   useEffect(() => () => void flush(), [flush]);
 
   // Someone else (another browser, the API, an MCP client) changed the process: adopt it when nothing is unsaved here.
+  // Undo would then take their change back too: what was undoable is forgotten.
   useEffect(() => {
-    if (process.version > version.current && stateRef.current === "saved") onReload();
-  }, [process.version, onReload]);
+    if (process.version > version.current && stateRef.current === "saved") {
+      session.undo = [];
+      session.redo = [];
+      onReload();
+    }
+  }, [process.version, onReload, session]);
 
+  /** Remembers the diagram before a change; quick successive changes (a drag) are one step. */
+  const remember = useCallback(
+    (before: Graph) => {
+      const at = Date.now();
+      if (at - session.lastPush > 700) {
+        session.undo.push(before);
+        if (session.undo.length > 100) session.undo.shift();
+      }
+      session.lastPush = at;
+      session.redo = [];
+      bump((x) => x + 1);
+    },
+    [session],
+  );
   const changeGraph = useCallback(
     (g: Graph) => {
+      remember(graphNow.current);
       setGraph(g);
       queue({ graph: g });
     },
-    [queue],
+    [queue, remember],
   );
+  const undo = useCallback(() => {
+    const prev = session.undo.pop();
+    if (!prev) return;
+    session.redo.push(graphNow.current);
+    session.lastPush = 0;
+    setGraph(prev);
+    queue({ graph: prev });
+    bump((x) => x + 1);
+  }, [session, queue]);
+  const redo = useCallback(() => {
+    const next = session.redo.pop();
+    if (!next) return;
+    session.undo.push(graphNow.current);
+    session.lastPush = 0;
+    setGraph(next);
+    queue({ graph: next });
+    bump((x) => x + 1);
+  }, [session, queue]);
+  // Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) on the diagram, not while typing in a field.
+  useEffect(() => {
+    if (tab !== "diagram") return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.closest("input, textarea, select, [contenteditable=true], .cm-editor") || t.isContentEditable)) return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) undo();
+      else if ((key === "z" && e.shiftKey) || key === "y") redo();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tab, undo, redo]);
 
   const reload = async () => {
     pending.current = null;
@@ -279,19 +389,55 @@ function Editor(props: {
       </div>
 
       {tab === "diagram" && (
-        <div className="split">
-          <Canvas
-            graph={graph}
-            meta={meta}
-            resolved={process.resolved}
-            mode="edit"
-            reworkEdges={process.rework_edges}
-            attachments={process.attachments}
-            occupancy={process.occupancy}
-            selection={selection}
-            onSelect={setSelection}
-            onChange={changeGraph}
-          />
+        <div className="split with-outline">
+          {showOutline && (
+            <Outline
+              processId={process.id}
+              processName={name}
+              projectId={process.project_id ?? null}
+              graph={graph}
+              selection={selection}
+              onSelect={setSelection}
+              collapsed={collapsed}
+              onCollapsed={setCollapsed}
+              chosen={chosen}
+              onChosen={setChosen}
+            />
+          )}
+          <div className="canvas-col">
+            <StructureBar
+              graph={graph}
+              processName={name}
+              selection={selection}
+              onSelect={setSelection}
+              focus={focus}
+              onFocus={setFocus}
+              chosen={chosen}
+              onChosen={setChosen}
+              canUndo={session.undo.length > 0}
+              canRedo={session.redo.length > 0}
+              onUndo={undo}
+              onRedo={redo}
+              onStructure={setStructure}
+              outline={showOutline}
+              onOutline={toggleOutline}
+            />
+            <Canvas
+              graph={graph}
+              meta={meta}
+              resolved={process.resolved}
+              mode="edit"
+              reworkEdges={process.rework_edges}
+              attachments={process.attachments}
+              occupancy={process.occupancy}
+              selection={selection}
+              onSelect={setSelection}
+              onChange={changeGraph}
+              collapsed={collapsed}
+              focus={focus}
+              chosen={chosen}
+            />
+          </div>
           <aside className="side">
             <Properties
               process={process}
@@ -314,12 +460,234 @@ function Editor(props: {
           </aside>
         </div>
       )}
-      {tab === "code" && <CodeTab process={process} flush={flush} onApplied={adopt} remarks={props.remarks} onRemarks={props.onRemarks} />}
+      {tab === "code" && <CodeTab
+          process={process}
+          flush={flush}
+          onApplied={(p) => {
+            // Imported as code: not an editor change, and undo stops before it.
+            session.undo = [];
+            session.redo = [];
+            adopt(p);
+          }}
+          remarks={props.remarks}
+          onRemarks={props.onRemarks}
+        />}
       {tab === "items" && <ItemsTab process={process} />}
       {tab === "report" && <ReportTab process={process} />}
 
       {dialog && <CopyDialog process={process} mode={dialog} flush={flush} onClose={() => setDialog(null)} />}
+      {structure && (
+        <StructureDialog
+          process={process}
+          graph={graph}
+          action={structure}
+          flush={flush}
+          version={() => version.current}
+          onClose={() => setStructure(null)}
+          onApplied={(p, select) => {
+            remember(graphNow.current);
+            session.lastPush = 0;
+            setChosen(new Set());
+            if (select) setSelection({ type: "node", id: select });
+            setStructure(null);
+            adopt(p);
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+// ------------------------------------------------------------- structure
+
+/** Where the selected step is (breadcrumbs), and what can be done to how the process is nested. */
+function StructureBar(props: {
+  graph: Graph;
+  processName: string;
+  selection: Selection | null;
+  onSelect: (s: Selection | null) => void;
+  focus: string | null;
+  onFocus: (f: string | null) => void;
+  chosen: Set<string>;
+  onChosen: (c: Set<string>) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onStructure: (a: StructureAction) => void;
+  outline: boolean;
+  onOutline: () => void;
+}) {
+  const { graph, selection } = props;
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const selected = selection?.type === "node" ? byId.get(selection.id) : undefined;
+  const path: GNode[] = [];
+  for (let at = selected; at && path.length < 50; at = byId.get(at.attached_to ?? at.parent ?? "")) path.unshift(at);
+  const frame = selected?.kind === "bpmn:subProcess" ? selected : path.slice(0, -1).reverse().find((n) => n.kind === "bpmn:subProcess");
+  return (
+    <div className="structure-bar">
+      <nav aria-label="Breadcrumbs" className="breadcrumbs">
+        <button className="btn link" onClick={() => props.onSelect(null)}>
+          {props.processName}
+        </button>
+        {path.map((n) => (
+          <span key={n.id}>
+            <span className="crumb-sep">›</span>
+            <button className="btn link" aria-current={n.id === selected?.id ? "location" : undefined} onClick={() => props.onSelect({ type: "node", id: n.id })}>
+              {n.name || n.id}
+            </button>
+          </span>
+        ))}
+      </nav>
+      <div className="structure-actions">
+        <button className="btn small" aria-pressed={props.outline} onClick={props.onOutline} title="The process as a tree, read with the keyboard">
+          Outline
+        </button>
+        <button className="btn small" onClick={props.onUndo} disabled={!props.canUndo} title="Undo (Ctrl+Z)">
+          Undo
+        </button>
+        <button className="btn small" onClick={props.onRedo} disabled={!props.canRedo} title="Redo (Ctrl+Shift+Z)">
+          Redo
+        </button>
+        {props.focus ? (
+          <button className="btn small" onClick={() => props.onFocus(null)}>
+            Leave focus
+          </button>
+        ) : (
+          <button className="btn small" disabled={!frame} onClick={() => frame && props.onFocus(frame.id)} title="Dim everything but this sub-process">
+            Focus{frame ? ` on ${frame.name || frame.id}` : ""}
+          </button>
+        )}
+        <button
+          className="btn small"
+          disabled={props.chosen.size === 0}
+          onClick={() => props.onStructure({ op: "group", node_ids: [...props.chosen] })}
+          title={props.outline ? "Choose steps with the boxes in the outline" : "Open the outline to choose steps"}
+        >
+          Group {props.chosen.size || ""} into a sub-process…
+        </button>
+        {props.chosen.size > 0 && (
+          <button className="btn small link" onClick={() => props.onChosen(new Set())}>
+            Clear choice
+          </button>
+        )}
+        <button
+          className="btn small"
+          disabled={selected?.kind !== "bpmn:subProcess"}
+          onClick={() => selected && props.onStructure({ op: "ungroup", node_id: selected.id })}
+        >
+          Ungroup…
+        </button>
+        <button
+          className="btn small"
+          disabled={!selected || selected.kind === "bpmn:boundaryEvent"}
+          onClick={() => selected && props.onStructure({ op: "move", node_id: selected.id })}
+        >
+          Move to…
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Asks the server what a regrouping would do, shows it, and applies it only when confirmed. */
+function StructureDialog(props: {
+  process: Process;
+  graph: Graph;
+  action: StructureAction;
+  flush: () => Promise<void>;
+  version: () => number;
+  onClose: () => void;
+  onApplied: (p: Process, select?: string) => void;
+}) {
+  const { process, action, graph } = props;
+  const [name, setName] = useState("");
+  const [target, setTarget] = useState<string>("");
+  const label = (id: string) => graph.nodes.find((n) => n.id === id)?.name || id;
+  const moving = action.op === "move" ? action.node_id : null;
+  // Where a step can go: the top level, or a sub-process that is not the step itself or inside it.
+  const scopes = graph.nodes.filter((n) => {
+    if (n.kind !== "bpmn:subProcess" || !moving) return false;
+    for (let at: GNode | undefined = n; at; at = graph.nodes.find((x) => x.id === at!.parent)) if (at.id === moving) return false;
+    return true;
+  });
+  const send = (dry_run: boolean) => async () => {
+    await props.flush();
+    const expected_version = props.version();
+    if (action.op === "group") return api.nodeGroup(process.id, { node_ids: action.node_ids, name: name || undefined, dry_run, expected_version });
+    if (action.op === "ungroup") return api.nodeUngroup(process.id, action.node_id, { dry_run, expected_version });
+    return api.nodeMove(process.id, action.node_id, { parent: target || null, dry_run, expected_version });
+  };
+  const preview = useQuery({ queryKey: ["structure-preview", action, name, target, process.version], queryFn: send(true), retry: false, staleTime: 0 });
+  const apply = useMutation({
+    mutationFn: send(false),
+    onSuccess: (r) => r.process && props.onApplied(r.process, r.preview.subprocess ?? (action.op === "move" ? action.node_id : undefined)),
+  });
+  const title =
+    action.op === "group"
+      ? `Group ${action.node_ids.length} step${action.node_ids.length === 1 ? "" : "s"} into a sub-process`
+      : action.op === "ungroup"
+        ? `Ungroup ${label(action.node_id)}`
+        : `Move ${label(action.node_id)}`;
+  const p = preview.data?.preview;
+  return (
+    <Modal title={title} onClose={props.onClose}>
+      <div className="form" aria-label="Preview">
+        {action.op === "group" && (
+          <label>
+            Name of the sub-process
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Review" />
+          </label>
+        )}
+        {action.op === "move" && (
+          <label>
+            Into
+            <select value={target} onChange={(e) => setTarget(e.target.value)} aria-label="Into">
+              <option value="">The top level</option>
+              {scopes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.name || n.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {preview.isPending && <p className="muted">Checking…</p>}
+        {preview.error ? (
+          <div className="banner" role="alert">
+            <Icon name="warn" />
+            <span>Not possible without changing what the process does: {errorText(preview.error)}</span>
+          </div>
+        ) : null}
+        {p && (
+          <div role="status" aria-label="What will change">
+            <p>What will change (ids are kept):</p>
+            <ul className="plain">
+              {p.subprocess && <li>A new sub-process '{name || p.subprocess}' holds {p.moved?.map(label).join(", ")}.</li>}
+              {(p.boundary_events?.length ?? 0) > 0 && <li>The events on them move along: {p.boundary_events!.map(label).join(", ")}.</li>}
+              {p.removed_nodes && <li>Removed: {p.removed_nodes.map(label).join(", ")}; its steps go to the scope around it.</li>}
+              {p.redirected?.map((r) => (
+                <li key={r.edge}>
+                  Flow {r.edge}: {r.was} becomes {r.now}
+                </li>
+              ))}
+              {p.added_nodes && <li>Added inside: a start and an end event ({p.added_nodes.join(", ")}).</li>}
+              {p.variables && <li>Variables: {p.variables}.</li>}
+              {action.op === "move" && <li>{p.shifted ? "It is placed inside its new frame." : "It keeps its place on the diagram."}</li>}
+            </ul>
+          </div>
+        )}
+        <ErrorBox error={apply.error} />
+        <footer>
+          <button type="button" className="btn" onClick={props.onClose}>
+            Cancel
+          </button>
+          <button type="button" className="btn primary" disabled={!p || apply.isPending} onClick={() => apply.mutate()}>
+            Apply
+          </button>
+        </footer>
+      </div>
+    </Modal>
   );
 }
 
