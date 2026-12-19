@@ -40,6 +40,11 @@ export function MandatoryChecks(props: { item: ItemView; gates: GateReport; acto
       <h4>
         <Icon name="check" size={13} /> Mandatory checks
       </h4>
+      {(gates.unfinished ?? []).length > 0 && (
+        <p className="held">
+          <strong>Not completed</strong>: nothing is left open, but {(gates.unfinished ?? []).join("; ")}
+        </p>
+      )}
       {gates.held.map((h) => (
         <p key={h.visit_id} className="held">
           <strong>{h.node_name}</strong> is held: {h.why.join("; ")}

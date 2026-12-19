@@ -2793,9 +2793,36 @@ impl<'a> Run<'a> {
             [&self.item.id],
             |r| r.get(0),
         )?;
+        // Nothing is left open: the item completes, unless the proof it owes is missing on the way it
+        // took (a path that ended where no end event looked at it). It then stays in progress, and says
+        // why, until a revalidation proves what is missing.
+        let unproven = if open == 0 && self.item.status == "in_progress" {
+            gates::completion_unproven(self.ctx, self.item, g)?
+        } else {
+            Vec::new()
+        };
+        if open == 0 && self.item.status == "in_progress" {
+            let had = self.item.metadata.get("unfinished").is_some();
+            if !self.item.metadata.is_object() {
+                self.item.metadata = json!({});
+            }
+            if let Some(m) = self.item.metadata.as_object_mut() {
+                if unproven.is_empty() {
+                    m.remove("unfinished");
+                } else {
+                    m.insert("unfinished".into(), json!(unproven));
+                }
+            }
+            if had || !unproven.is_empty() {
+                self.ctx.tx.execute(
+                    "UPDATE items SET metadata = ?2 WHERE id = ?1",
+                    params![self.item.id, self.item.metadata.to_string()],
+                )?;
+            }
+        }
         let at = now();
         let item = &mut *self.item;
-        if open == 0 && item.status == "in_progress" {
+        if open == 0 && item.status == "in_progress" && unproven.is_empty() {
             item.status = "completed".into();
             item.completed_at = Some(at.clone());
             // Nothing listens for a completed item any more: the event sub-processes of the top level stop.
@@ -4331,6 +4358,11 @@ pub fn retry_job(ctx: &Ctx, job: &Job) -> Result<()> {
     vars.extend(locals.clone());
     let mut rendered = render_spec(&spec, run.item, &vars)
         .map_err(|problem| AppError::invalid(format!("the command cannot be prepared: {problem}")))?;
+    if let Some(claims) = rendered.get("claims")
+        && let Some(why) = crate::locks::impossible(ctx, claims)?
+    {
+        return Err(AppError::conflict(format!("the command cannot be handed out: {why}")));
+    }
     add_script(&mut rendered, graph.node(&job.node_id));
     if !locals.is_empty() {
         rendered["locals"] = Value::Object(locals);

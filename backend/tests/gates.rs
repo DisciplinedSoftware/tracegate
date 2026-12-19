@@ -660,3 +660,29 @@ edges:
     assert!(i["snapshot_id"].is_null());
     assert!(i.get("gates").is_none());
 }
+
+#[test]
+fn steps_that_rightly_have_no_flow_out_are_allowed_in_a_strict_process() {
+    let app = App::temporary().unwrap();
+    // Steps of an ad-hoc sub-process and a link that jumps have no flow out, rightly.
+    let adhoc = source(
+        r#"
+name: Ad hoc
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: check, kind: "bpmn:task", run: { command: ./c, result: CONTRACT }, data: { mandatory: { accept: [pass] } } }
+  - { id: tidy, kind: "bpmn:subProcess", data: { ad_hoc: true } }
+  - { id: a, kind: "bpmn:task", trigger: manual, parent: tidy }
+  - { id: b, kind: "bpmn:task", trigger: manual, parent: tidy }
+  - { id: jump, kind: "bpmn:intermediateEvent", auto_complete: true, data: { event_type: link, link: away } }
+  - { id: land, kind: "bpmn:intermediateEvent", data: { event_type: link, link: away } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: tidy }
+  - { from: tidy, to: jump }
+  - { from: land, to: end }
+"#,
+    );
+    run(&app, "process_create", json!({ "source": adhoc }));
+}

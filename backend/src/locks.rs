@@ -387,6 +387,11 @@ pub fn pick(ctx: &Ctx, may_take: impl Fn(&Candidate) -> bool) -> Result<Option<S
             }
             continue;
         }
+        // Work that can never run (a limit was lowered below what it needs) waits for a person and
+        // holds nothing back.
+        if impossible(ctx, &c.claims)?.is_some() {
+            continue;
+        }
         let blockers = board.blockers(&c);
         if blockers.is_empty() {
             if may_take(&c) {
@@ -447,6 +452,13 @@ pub fn release_settled(ctx: &Ctx) -> Result<()> {
     let at = now();
     // Taken away while it ran (cancelled, its state closed, its item deleted): the command goes on
     // until its worker stops it, and holds until the worker says so (`stopped`).
+    // A request taken by a responder whose item was deleted: the responder may still be at work.
+    ctx.tx.execute(
+        "UPDATE holds SET in_doubt = 'its item was deleted while a responder held the request'
+          WHERE released_at IS NULL AND holder_kind = 'request' AND in_doubt = ''
+            AND NOT EXISTS (SELECT 1 FROM external_requests r WHERE r.id = holds.holder)",
+        [],
+    )?;
     // A protected command whose outcome is not settled holds until it is.
     ctx.tx.execute(
         "UPDATE holds SET in_doubt = 'the outcome of its protected command is not settled'
@@ -478,9 +490,8 @@ pub fn release_settled(ctx: &Ctx) -> Result<()> {
     )?;
     ctx.tx.execute(
         "UPDATE holds SET released_at = ?1, released_why = 'the request ended'
-          WHERE released_at IS NULL AND holder_kind = 'request'
-            AND (NOT EXISTS (SELECT 1 FROM external_requests r WHERE r.id = holds.holder)
-                 OR holder IN (SELECT id FROM external_requests
+          WHERE released_at IS NULL AND holder_kind = 'request' AND in_doubt = ''
+            AND (holder IN (SELECT id FROM external_requests
                                 WHERE status IN ('completed', 'cancelled', 'withdrawn', 'pending')
                                   AND recovery NOT IN ('unresolved', 'blocked')))",
         [&at],
@@ -593,12 +604,18 @@ pub fn status(ctx: &Ctx, item_id: Option<&str>) -> Result<Value> {
         if !claims_anything(&c.claims) {
             continue;
         }
-        let blockers = board.blockers(&c);
+        let never = impossible(ctx, &c.claims)?;
+        let blockers = match &never {
+            Some(why) => vec![(format!("{why}; raise the limit or cancel it"), String::new())],
+            None => board.blockers(&c),
+        };
         if blockers.is_empty() {
             continue;
         }
         position += 1;
-        board.reserve(&c, &blockers);
+        if never.is_none() {
+            board.reserve(&c, &blockers);
+        }
         if item_id.is_some_and(|i| i != c.item_id) {
             continue;
         }

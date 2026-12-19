@@ -1501,6 +1501,17 @@ impl Graph {
 
     /// A strict process: one with mandatory actions. Its items' results are kept as receipts, with
     /// what they were worked out from, and nothing moves on past an obligation that is not met.
+    /// A node that rightly has no outgoing flow: an end, a step of an ad-hoc sub-process, a link
+    /// that jumps, what only undoes or handles another.
+    pub fn may_end_without_flow(&self, n: &Node) -> bool {
+        n.role() == Role::End
+            || n.for_compensation()
+            || n.is_event_sub()
+            || n.parent.as_deref().and_then(|p| self.node(p)).is_some_and(|p| p.is_ad_hoc())
+            || (n.throws() && n.event_type() == "link")
+            || (n.role() == Role::Boundary && n.event_type() == "compensation")
+    }
+
     pub fn is_strict(&self) -> bool {
         self.nodes.iter().any(|n| n.data.contains_key("mandatory"))
     }
@@ -1621,11 +1632,7 @@ impl Graph {
         // The proof is looked at where a path ends, at an end event: a step with no way out would
         // end the item without it.
         if self.is_strict() {
-            for n in self
-                .nodes
-                .iter()
-                .filter(|n| n.role().is_flow() && n.role() != Role::End && !n.for_compensation() && !n.is_event_sub())
-            {
+            for n in self.nodes.iter().filter(|n| n.role().is_flow() && !self.may_end_without_flow(n)) {
                 if self.flow_out(&n.id).is_empty() {
                     return Err(AppError::invalid(format!(
                         "'{}' has no way out: in a process with mandatory actions every path ends at an end event, where the checks are looked at",
@@ -1851,12 +1858,7 @@ impl Graph {
                 out.push(format!("'{}' cannot be reached from a start.", n.label()));
             }
             let outs = self.flow_out(&n.id);
-            let ends_here = n.role() == Role::End
-                || n.for_compensation()
-                || n.is_event_sub()
-                || n.parent.as_deref().and_then(|p| self.node(p)).is_some_and(|p| p.is_ad_hoc())
-                || (n.throws() && n.event_type() == "link")
-                || (n.role() == Role::Boundary && n.event_type() == "compensation");
+            let ends_here = self.may_end_without_flow(n);
             if outs.is_empty() && !ends_here && self.nodes.iter().any(|x| x.role() == Role::End && x.parent == n.parent) {
                 out.push(format!("'{}' has no outgoing flow and is not an end event.", n.label()));
             }

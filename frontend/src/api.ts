@@ -860,6 +860,8 @@ export type GateState =
 
 export interface GateReport {
   strict: boolean;
+  /** Why an item with nothing left open has not completed: the proof its route owes is missing. */
+  unfinished?: string[];
   gates: {
     node_id: string;
     node_name: string;

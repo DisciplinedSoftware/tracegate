@@ -409,7 +409,7 @@ pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<S
     let wanted = node.requires();
     let mut reasons = Vec::new();
     if node.role() == Role::End {
-        reasons.extend(route_unproven(ctx, item, graph, node, &wanted)?);
+        reasons.extend(route_unproven(ctx, item, graph, node.event_type() == "terminate", &wanted)?);
     }
     for id in wanted {
         let label = graph.node(&id).map(Node::label).unwrap_or_else(|| id.clone());
@@ -437,8 +437,16 @@ pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<S
 /// result too); not closed by hand, cut off by an event, a sub-process or a person, nor stale. Each
 /// strict process it called completed by its own end, with nothing stale. A terminate end, which
 /// cuts off what is still open, also finds open mandatory actions.
-fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, end: &Node, skip: &[String]) -> Result<Vec<String>> {
-    let terminates = end.event_type() == "terminate";
+/// What keeps an item that has nothing left open from completing: the same as an end event, for
+/// a path that ended where no end event looks (a condition that held for no flow, for instance).
+pub(super) fn completion_unproven(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Vec<String>> {
+    if !graph.is_strict() {
+        return Ok(Vec::new());
+    }
+    route_unproven(ctx, item, graph, false, &[])
+}
+
+fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, terminates: bool, skip: &[String]) -> Result<Vec<String>> {
     let mut reasons = Vec::new();
     for m in graph.nodes.iter().filter(|n| n.mandatory().is_some() && !skip.contains(&n.id)) {
         let Some(last) = latest_visit(ctx, &item.id, &m.id)? else { continue };
@@ -766,5 +774,6 @@ pub fn report(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Value> {
             Some(json!({ "visit_id": v.id, "node_id": v.node_id, "node_name": v.node_name, "status": v.status, "why": why }))
         })
         .collect();
-    Ok(json!({ "strict": graph.is_strict(), "gates": gates, "held": held, "receipts": receipts }))
+    let unfinished = item.metadata.get("unfinished").cloned().unwrap_or(json!([]));
+    Ok(json!({ "strict": graph.is_strict(), "gates": gates, "held": held, "receipts": receipts, "unfinished": unfinished }))
 }

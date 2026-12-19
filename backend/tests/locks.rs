@@ -381,3 +381,50 @@ fn a_protected_writer_cancelled_while_it_ran_holds_until_settled() {
     assert!(run(&app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract", "protected"] }))["job"].is_null());
     assert!(hold_of(&app, &job["id"])["in_doubt"].as_str().unwrap().contains("not settled"), "{}", status(&app));
 }
+
+#[test]
+fn work_that_can_never_run_holds_nothing_back() {
+    let app = App::temporary().unwrap();
+    run(&app, "capacity_set", json!({ "name": "farm", "slots": 3 }));
+    let big = process(&app, "Big", "Big", "capacity: { farm: 3 }, resources: [{ key: \"name:model\" }]");
+    let small = process(&app, "Small", "Small", "resources: [{ key: \"name:model\" }]");
+    let blocker = process(&app, "Blocker", "Blocker", "capacity: { farm: 1 }");
+    item(&app, &blocker, "first", json!({}));
+    let big_id = item(&app, &big, "big", json!({}));
+    let first = claim(&app);
+    assert_eq!(claimed_item(&first), "first");
+    // The big one waits for slots; then the limit goes below what it needs.
+    run(&app, "capacity_set", json!({ "name": "farm", "slots": 2 }));
+    item(&app, &small, "small", json!({}));
+    assert_eq!(claimed_item(&claim(&app)), "small", "the big one, which can never run, holds back nothing");
+    let s = run(&app, "resource_status", json!({ "item_id": big_id }));
+    assert!(s["waiting"][0]["waits_for"][0].as_str().unwrap().contains("could never run"), "{s}");
+}
+
+#[test]
+fn a_responder_still_at_work_keeps_its_lock_when_its_item_goes() {
+    let app = App::temporary().unwrap();
+    let source = |name: &str| {
+        format!(
+            "name: {name}\nnodes:\n  - {{ id: start, kind: \"bpmn:startEvent\" }}\n  - id: write\n    kind: \"bpmn:task\"\n    data: {{ external: {{ type: writes, resources: [{{ key: \"name:shared\" }}], result: {{ version: 1, outcomes: {{ done: {{}} }} }} }} }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: write }}\n  - {{ from: write, to: end }}\n"
+        )
+    };
+    let outside = run(&app, "process_create", json!({ "source": source("Outside") }));
+    let other = run(&app, "process_create", json!({ "source": source("Other") }));
+    let gone = item(&app, &outside, "gone", json!({}));
+    item(&app, &other, "next", json!({}));
+    let taken = run(&app, "external_claim", json!({ "owner": "r1", "types": ["writes"] }))["request"].clone();
+    assert!(!taken.is_null());
+    // The item alone cannot go while its responder may be at work.
+    assert!(fails(&app, "item_delete", json!({ "item_id": gone })).contains("a responder still holds"));
+    // Its whole process can, by force: the lock stays, in doubt, for a person to release.
+    run(&app, "process_delete", json!({ "process_id": outside["id"], "force": true }));
+    assert!(
+        run(&app, "external_claim", json!({ "owner": "r2", "types": ["writes"] }))["request"].is_null(),
+        "r1 may still be writing"
+    );
+    let hold = hold_of(&app, &taken["id"]);
+    assert!(hold["in_doubt"].as_str().unwrap_or_default().contains("deleted"), "{}", status(&app));
+    run(&app, "hold_release", json!({ "hold_id": hold["id"], "reason": "r1 confirmed it stopped" }));
+    assert!(!run(&app, "external_claim", json!({ "owner": "r2", "types": ["writes"] }))["request"].is_null());
+}
