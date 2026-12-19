@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use rusqlite::{Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, TransactionBehavior};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -287,13 +287,16 @@ impl App {
         let mut input = if input.is_null() { json!({}) } else { input };
         if let Some(direct) = &op.direct {
             let output = direct(self, input.clone())?;
-            if op.mutating() && op.audit {
-                let conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
-                let actor = input.get("actor").and_then(Value::as_str).unwrap_or("");
-                conn.execute(
-                    "INSERT INTO audit_log (at, op, source, actor, process_id, item_id, detail) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
-                    params![now(), op.name, source, actor, audit_detail(&input).to_string()],
-                )?;
+            if op.mutating() {
+                let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if op.audit {
+                    let actor = input.get("actor").and_then(Value::as_str).unwrap_or("");
+                    crate::journal::record_op(&tx, op.name, source, actor, None, None, &audit_detail(&input).to_string())?;
+                } else {
+                    crate::journal::drain(&tx)?;
+                }
+                tx.commit()?;
             }
             return Ok(output);
         }
@@ -315,19 +318,24 @@ impl App {
         };
         let result = (op.run)(&ctx, input.clone()).and_then(|output| {
             if op.mutating() && op.audit {
-                let actor = ["actor", "author"]
-                    .iter()
-                    .find_map(|k| input.get(k).and_then(Value::as_str))
-                    .unwrap_or("");
+                let actor = ["actor", "author"].iter().find_map(|k| input.get(k).and_then(Value::as_str)).unwrap_or("");
                 let refs = ctx.refs.borrow();
                 let pick = |key: &str, touched: &Option<String>| {
                     touched.clone().or_else(|| input.get(key).and_then(Value::as_str).map(str::to_string))
                 };
-                tx.execute(
-                    "INSERT INTO audit_log (at, op, source, actor, process_id, item_id, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![now(), op.name, source, actor, pick("process_id", &refs.0), pick("item_id", &refs.1), audit_detail(&input).to_string()],
+                crate::journal::record_op(
+                    &tx,
+                    op.name,
+                    source,
+                    actor,
+                    pick("process_id", &refs.0).as_deref(),
+                    pick("item_id", &refs.1).as_deref(),
+                    &audit_detail(&input).to_string(),
                 )?;
             }
+            // Every row the operation changed is journaled before it commits (a reading operation
+            // normally changes none; when it does, its rows are journaled all the same).
+            crate::journal::drain(&tx)?;
             Ok(output)
         });
         let created = ctx.created.take();
@@ -382,6 +390,7 @@ impl App {
             + crate::engine::fire_schedules(&ctx)?
             + crate::engine::check_start_conditions(&ctx)?;
         drop(ctx);
+        crate::journal::drain(&tx)?;
         tx.commit()?;
         Ok(done)
     }

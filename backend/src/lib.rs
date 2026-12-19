@@ -12,6 +12,7 @@ pub mod error;
 pub mod expr;
 pub mod feel;
 pub mod http;
+pub mod journal;
 pub mod layout;
 pub mod locks;
 pub mod mcp;

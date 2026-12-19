@@ -189,6 +189,21 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at   TEXT NOT NULL,
     expires_at   TEXT NOT NULL
 );
+-- The end of the project's journal each committed revision carried: kept for good, even after a
+-- withdrawal, so that a journal rewritten later on the desktop no longer matches them.
+CREATE TABLE IF NOT EXISTS journal_heads (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id  TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    n           INTEGER NOT NULL,
+    hash        TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS journal_heads_project ON journal_heads(project_id, seq);
+CREATE TRIGGER IF NOT EXISTS journal_heads_fixed BEFORE UPDATE ON journal_heads
+BEGIN SELECT RAISE(ABORT, 'a journal head is never changed'); END;
+CREATE TRIGGER IF NOT EXISTS journal_heads_kept BEFORE DELETE ON journal_heads
+BEGIN SELECT RAISE(ABORT, 'a journal head is never deleted'); END;
 -- What happened to publications and access. A link names no person, and neither does this.
 CREATE TABLE IF NOT EXISTS events (
     seq        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -667,6 +682,12 @@ async fn commit(
         params![project, revision as i64],
     )?;
     tx.execute("DELETE FROM staged WHERE project_id = ?1", [&project])?;
+    if let Some(h) = &manifest.journal_head {
+        tx.execute(
+            "INSERT INTO journal_heads (project_id, revision, n, hash, received_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![project, revision as i64, h.n as i64, h.hash, at],
+        )?;
+    }
     Share::event(&tx, "revision_committed", Some(&project), json!({ "revision": revision, "manifest_sha256": manifest_sha }))?;
     tx.commit()?;
     let receipt = Receipt { project_id: project, revision, manifest_sha256: manifest_sha, committed_at: at };
@@ -917,6 +938,39 @@ fn revision_manifest(db: &Connection, project: &str, revision: u64) -> Result<Ma
     serde_json::from_str(&text).map_err(|e| ShareError::invalid(e.to_string()))
 }
 
+/// Every journal head the project's revisions carried, oldest first: what a proof is checked against.
+pub fn journal_heads(db: &Connection, project: &str) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare("SELECT revision, n, hash, received_at FROM journal_heads WHERE project_id = ?1 ORDER BY seq")?;
+    let heads = stmt
+        .query_map([project], |r| {
+            Ok(json!({ "project_id": project, "revision": r.get::<_, i64>(0)?, "n": r.get::<_, i64>(1)?,
+                       "hash": r.get::<_, String>(2)?, "received_at": r.get::<_, String>(3)? }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(heads)
+}
+
+async fn view_journal_heads(
+    State(share): State<Arc<Share>>,
+    headers: HeaderMap,
+    UrlPath(project): UrlPath<String>,
+) -> Result<Json<Value>> {
+    viewer(&share, &headers, &project)?;
+    let db = share.db();
+    Ok(Json(json!({ "project_id": project, "heads": journal_heads(&db, &project)?, "served_at": now() })))
+}
+
+async fn publisher_journal_heads(
+    State(share): State<Arc<Share>>,
+    headers: HeaderMap,
+    UrlPath(project): UrlPath<String>,
+) -> Result<Json<Value>> {
+    let p = publisher(&share, &headers)?;
+    let db = share.db();
+    own_project(&db, &p, &project, false)?;
+    Ok(Json(json!({ "project_id": project, "heads": journal_heads(&db, &project)?, "served_at": now() })))
+}
+
 async fn view_revision(
     State(share): State<Arc<Share>>,
     headers: HeaderMap,
@@ -1031,11 +1085,13 @@ pub fn router(share: Arc<Share>) -> Router {
         .route("/projects/{project}/links", get(links_list).post(link_create))
         .route("/projects/{project}/links/{link}", delete(link_revoke))
         .route("/projects/{project}/links/{link}/rotate", post(link_rotate))
-        .route("/projects/{project}/withdraw", post(withdraw));
+        .route("/projects/{project}/withdraw", post(withdraw))
+        .route("/projects/{project}/journal-heads", get(publisher_journal_heads));
     let view = Router::new()
         .route("/session", post(session_create))
         .route("/projects/{project}", get(view_project))
         .route("/projects/{project}/session", delete(session_end))
+        .route("/projects/{project}/journal-heads", get(view_journal_heads))
         .route("/projects/{project}/revisions/{revision}", get(view_revision))
         .route("/projects/{project}/revisions/{revision}/records/{sha}", get(view_record))
         .route("/projects/{project}/revisions/{revision}/blobs/{sha}", get(view_blob));

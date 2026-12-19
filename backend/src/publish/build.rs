@@ -229,9 +229,12 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
     // The publisher credentials of the services this workspace shares with, and the environment's
     // secrets: never published, whatever they look like.
     let services = rows(ctx, "SELECT DISTINCT service_url FROM sharing", &[])?;
-    let known = scan::known_with(services.iter().filter_map(|r| r["service_url"].as_str()).filter_map(|url| {
-        super::secrets::credential(url).ok().flatten().map(|(v, _)| v)
-    }));
+    let known = scan::known_with(
+        services
+            .iter()
+            .filter_map(|r| r["service_url"].as_str())
+            .filter_map(|url| super::secrets::credential(url).ok().flatten().map(|(v, _)| v)),
+    );
     let mut c = Collector { ctx, objects: Vec::new(), findings: Vec::new(), reviewed, known };
 
     let project = call_in(ctx, "project_get", json!({ "project_id": project_id }))?;
@@ -470,6 +473,8 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         parent_revision: parent,
         created_at: at.to_string(),
         sections,
+        journal_head: crate::journal::head(ctx.tx, project_id)?
+            .map(|h| tracegate_types::publication::JournalHead { n: h.n, hash: h.hash }),
     };
     Ok(Built { manifest, objects: c.objects, findings: c.findings, review, withheld })
 }

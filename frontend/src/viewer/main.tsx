@@ -24,6 +24,15 @@ interface Manifest {
   parent_revision: number | null;
   created_at: string;
   sections: Record<string, Entry[]>;
+  /** The end of the project's journal when the revision was taken. */
+  journal_head?: { n: number; hash: string };
+}
+
+interface JournalHead {
+  revision: number;
+  n: number;
+  hash: string;
+  received_at: string;
 }
 
 interface RevisionRow {
@@ -329,7 +338,7 @@ function Revision(props: {
         </nav>
         <section className="viewer-main">
           {selected?.kind === "all" ? (
-            <Everything manifest={manifest} base={base} record={record} load={load} />
+            <Everything manifest={manifest} base={base} project={project} record={record} load={load} />
           ) : !selected || selected.kind === "overview" ? (
             <Overview report={record("report:overview")} withheld={note?.withheld ?? []} />
           ) : selected.kind === "campaign" ? (
@@ -437,14 +446,82 @@ function Rows({ label, rows, columns }: { label: string; rows: Record<string, un
 }
 
 /** Every record and file of the revision, by section: records open as data, files download. */
+/**
+ * The ends of the project's journal the service received, one per revision, kept even when the
+ * project was withdrawn: a proof exported from the desktop is checked against them
+ * (`tracegate verify proof.json --heads heads.json`), which shows its history was not cut short or
+ * rewritten since.
+ */
+function JournalHeads({ project, current }: { project: string; current?: { n: number; hash: string } }) {
+  const [heads, setHeads] = useState<JournalHead[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    get<{ heads: JournalHead[] }>(`${encodeURIComponent(project)}/journal-heads`)
+      .then((r) => setHeads(r.heads))
+      .catch((e: Error) => setError(e.message));
+  }, [project]);
+  if (error) return <p role="alert">{error}</p>;
+  if (!heads) return <p className="muted">Loading…</p>;
+  const download = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify({ project_id: project, heads }, null, 2)], { type: "application/json" }));
+    a.download = `heads-${project}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  return (
+    <section aria-label="Journal heads">
+      <h3>Journal</h3>
+      <p className="muted">
+        {current
+          ? `This revision was taken at entry ${current.n} of the project's journal.`
+          : "This revision carries no journal head."}{" "}
+        Each revision sends the end of the journal here, and every one is kept: a proof of a run is checked against them with{" "}
+        <code>tracegate verify proof.json --heads heads.json</code>.
+      </p>
+      {heads.length > 0 && (
+        <>
+          <table className="rows">
+            <thead>
+              <tr>
+                <th>Revision</th>
+                <th>Entry</th>
+                <th>Hash</th>
+                <th>Received</th>
+              </tr>
+            </thead>
+            <tbody>
+              {heads.map((h) => (
+                <tr key={`${h.revision}-${h.n}`}>
+                  <td>{h.revision}</td>
+                  <td>{h.n}</td>
+                  <td>
+                    <code title={h.hash}>{h.hash.slice(0, 16)}…</code>
+                  </td>
+                  <td>{when(h.received_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <button className="link-like" onClick={download}>
+            Download the journal heads
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
 function Everything({
   manifest,
   base,
+  project,
   record,
   load,
 }: {
   manifest: Manifest | null;
   base: string;
+  project: string;
   record: <T>(id: string) => T | undefined;
   load: (ids: string[]) => Promise<void>;
 }) {
@@ -453,6 +530,7 @@ function Everything({
   return (
     <div>
       <h2>Everything in this revision</h2>
+      <JournalHeads project={project} current={manifest.journal_head} />
       {Object.entries(manifest.sections).map(([section, entries]) => (
         <section key={section} aria-label={`Section ${section}`}>
           <h3>

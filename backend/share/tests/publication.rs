@@ -127,6 +127,7 @@ fn revision(
             parent_revision: parent,
             created_at: "2026-12-19T00:00:00.000Z".into(),
             sections,
+            journal_head: Some(tracegate_types::publication::JournalHead { n: revision, hash: format!("{revision:064x}") }),
         },
         objects,
     }
@@ -310,6 +311,26 @@ fn a_rotated_link_replaces_the_old_one_and_a_withdrawal_closes_everything() {
     assert_eq!(stage(&s, &token, &behind).status, 409);
     let again = revision(&pub_id, "prj_a", 2, None, &[("x", json!(2))], &[]);
     assert_eq!(publish(&s, &token, &again).status, 200);
+    // The journal heads the revisions carried are kept, those from before the withdrawal too: what
+    // a proof of the project is checked against. The publisher and a viewer of the project read them.
+    let expected = json!([[1, format!("{:064x}", 1)], [2, format!("{:064x}", 2)]]);
+    let heads = get(&agent(), &format!("{}/api/publish/projects/prj_a/journal-heads", s.base), Some(&token));
+    assert_eq!(heads.status, 200, "{}", heads.body);
+    let pairs =
+        |a: &Answer| json!(a.body["heads"].as_array().unwrap().iter().map(|h| json!([h["n"], h["hash"]])).collect::<Vec<_>>());
+    assert_eq!(pairs(&heads), expected);
+    assert_eq!(heads.body["heads"][1]["revision"], 2);
+    let (_, fresh) = link(&s, &token, "prj_a");
+    let viewer = browser();
+    assert_eq!(open(&s, &viewer, &fresh).status, 200);
+    let seen = get(&viewer, &format!("{}/api/view/projects/prj_a/journal-heads", s.base), None);
+    assert_eq!(seen.status, 200, "{}", seen.body);
+    assert_eq!(pairs(&seen), expected);
+    assert_eq!(get(&browser(), &format!("{}/api/view/projects/prj_a/journal-heads", s.base), None).status, 401);
+    // Nobody removes one: the service's own store refuses.
+    let db = rusqlite::Connection::open(s.dir.join("share.db")).unwrap();
+    assert!(db.execute("DELETE FROM journal_heads", []).is_err());
+    assert!(db.execute("UPDATE journal_heads SET hash = 'x'", []).is_err());
 }
 
 #[test]

@@ -152,6 +152,12 @@ impl Viewer {
     }
 }
 
+/// The journal heads the service kept for a project, as a viewer of it reads them.
+fn viewer_heads(svc: &Service, link_address: &str, project: &str) -> Vec<tracegate::journal::Head> {
+    let answer = svc.viewer(link_address).json(&format!("{project}/journal-heads"));
+    tracegate::journal::parse_heads(&answer.to_string()).unwrap()
+}
+
 fn memory_secrets() {
     secrets::use_store(Arc::new(secrets::MemoryStore::default()));
 }
@@ -414,6 +420,7 @@ fn a_lost_acknowledgment_and_a_conflicting_revision_are_settled_without_duplicat
         parent_revision: Some(3),
         created_at: "2026-12-19T00:00:00.000Z".into(),
         sections: Default::default(),
+        journal_head: None,
     };
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     let base = format!("{}/api/publish/projects/{}", svc.base, desk.project);
@@ -649,9 +656,27 @@ fn a_viewer_reads_published_history_with_the_desktop_gone() {
     let link = run(desk.app(), "share_link_create", json!({ "project_id": desk.project, "label": "auditor" }));
     let project = desk.project.clone();
     let history_before = run(desk.app(), "item_history", json!({ "item_id": item }));
+    let proof = run(desk.app(), "item_proof", json!({ "item_id": item }));
 
     // The owner's machine is off: the desktop is closed and its workspace is gone.
     drop(desk);
+
+    // The proof kept from it is checked against what the service received: the revision carried
+    // the end of the project's journal then, and the proof's chain goes through it.
+    let heads = viewer_heads(&svc, link["address"].as_str().unwrap(), &project);
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].revision, Some(1));
+    let checked = tracegate::journal::verify_bundle(&proof, &heads);
+    assert!(checked.ok(), "{:#?}", checked.problems);
+    // Cut before what was published, it no longer holds, even with its own head made to fit.
+    let mut cut = proof.clone();
+    let kept: Vec<Value> =
+        proof["chain"].as_array().unwrap().iter().filter(|e| e["n"].as_u64() < Some(heads[0].n)).cloned().collect();
+    cut["head"] = json!({ "n": kept.last().unwrap()["n"], "hash": kept.last().unwrap()["hash"] });
+    cut["chain"] = Value::Array(kept);
+    assert!(tracegate::journal::verify_bundle(&cut, &[]).ok());
+    let problems = tracegate::journal::verify_bundle(&cut, &heads).problems;
+    assert!(problems.iter().any(|p| p.contains("removed from its end") && p.contains("revision 1")), "{problems:#?}");
 
     let viewer = svc.viewer(link["address"].as_str().unwrap());
     let info = viewer.json(&project);
@@ -756,7 +781,13 @@ fn the_whole_audit_log_is_published_and_only_its_last_part_is_sent_again() {
     // and the full records before it are not sent again.
     let digest = |r: u64, id: &str| {
         let manifest = viewer.json(&format!("{project}/revisions/{r}"));
-        manifest["sections"].as_object().unwrap().values().flat_map(|v| v.as_array().unwrap().clone()).find(|e| e["id"] == id).map(|e| e["sha256"].as_str().unwrap().to_string())
+        manifest["sections"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|v| v.as_array().unwrap().clone())
+            .find(|e| e["id"] == id)
+            .map(|e| e["sha256"].as_str().unwrap().to_string())
     };
     let first: Vec<_> = chunks.iter().map(|c| digest(1, c).unwrap()).collect();
     svc.faults.put_objects.lock().unwrap().clear();
@@ -779,8 +810,12 @@ fn a_revision_shows_locks_and_attempts_by_step_and_bytes_only_under_the_limit() 
     let (svc, desk, credential, _) = setup("locks");
     run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));
     let source = "name: Edit\nnodes:\n  - { id: start, kind: \"bpmn:startEvent\" }\n  - { id: work, kind: \"bpmn:task\", name: Edit it, run: { command: ./work, resources: [{ key: \"name:repo\", mode: write }] } }\n  - { id: end, kind: \"bpmn:endEvent\" }\nedges:\n  - { from: start, to: work }\n  - { from: work, to: end }\n";
-    let p = run(desk.app(), "process_create", json!({ "source": source, "project_id": desk.project }))["id"].as_str().unwrap().to_string();
-    let item = |name: &str| run(desk.app(), "item_create", json!({ "process_id": p, "name": name }))["id"].as_str().unwrap().to_string();
+    let p = run(desk.app(), "process_create", json!({ "source": source, "project_id": desk.project }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let item =
+        |name: &str| run(desk.app(), "item_create", json!({ "process_id": p, "name": name }))["id"].as_str().unwrap().to_string();
     let (a, b) = (item("a"), item("b"));
     // a holds the lock while it runs; b waits for it.
     let job = run(desk.app(), "job_claim", json!({ "worker": "w" }))["job"].clone();
@@ -805,7 +840,10 @@ fn a_revision_shows_locks_and_attempts_by_step_and_bytes_only_under_the_limit() 
     assert!(locks.get("capacity").is_none(), "the workspace's pools are not the project's: {locks}");
     let waits = viewer.record(&project, 1, &format!("item:{b}/locks"));
     assert_eq!(waits["waiting"][0]["node_id"], "work", "{waits}");
-    assert!(waits["waiting"][0]["waits_for"][0].as_str().unwrap().contains("name:repo is held (write) by 'Edit it' of 'a'"), "{waits}");
+    assert!(
+        waits["waiting"][0]["waits_for"][0].as_str().unwrap().contains("name:repo is held (write) by 'Edit it' of 'a'"),
+        "{waits}"
+    );
     let attempts = viewer.record(&project, 1, &format!("item:{a}/attempts"));
     let attempt = &attempts["attempts"][0];
     assert_eq!((attempt["node_id"].as_str(), attempt["status"].as_str()), (Some("work"), Some("running")), "{attempts}");
@@ -824,7 +862,11 @@ fn a_revision_shows_locks_and_attempts_by_step_and_bytes_only_under_the_limit() 
     assert_eq!(desk.step(send::now()).committed.len(), 1);
     let locks = viewer.record(&project, 2, &format!("item:{a}/locks"));
     assert_eq!(locks["holds"], json!([]));
-    assert_eq!((locks["released"][0]["node_id"].as_str(), locks["released"][0]["key"].as_str()), (Some("work"), Some("name:repo")), "{locks}");
+    assert_eq!(
+        (locks["released"][0]["node_id"].as_str(), locks["released"][0]["key"].as_str()),
+        (Some("work"), Some("name:repo")),
+        "{locks}"
+    );
     assert_eq!(viewer.record(&project, 2, &format!("item:{b}/locks"))["holds"][0]["node_id"], "work");
 }
 
@@ -833,15 +875,24 @@ fn work_of_another_project_is_not_named_in_what_a_revision_says_about_locks() {
     let (svc, desk, credential, _) = setup("locks-other");
     run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));
     let source = |name: &str| {
-        format!("name: {name}\nnodes:\n  - {{ id: start, kind: \"bpmn:startEvent\" }}\n  - {{ id: work, kind: \"bpmn:task\", name: {name} it, run: {{ command: ./work, resources: [{{ key: \"name:shared-bench\", mode: write }}] }} }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: work }}\n  - {{ from: work, to: end }}\n")
+        format!(
+            "name: {name}\nnodes:\n  - {{ id: start, kind: \"bpmn:startEvent\" }}\n  - {{ id: work, kind: \"bpmn:task\", name: {name} it, run: {{ command: ./work, resources: [{{ key: \"name:shared-bench\", mode: write }}] }} }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: work }}\n  - {{ from: work, to: end }}\n"
+        )
     };
     // Another project of the same workspace holds the bench; the shared project's item waits.
     let other = run(desk.app(), "project_create", json!({ "name": "Confidential" }))["id"].as_str().unwrap().to_string();
-    let secret = run(desk.app(), "process_create", json!({ "source": source("Tune"), "project_id": other }))["id"].as_str().unwrap().to_string();
+    let secret = run(desk.app(), "process_create", json!({ "source": source("Tune"), "project_id": other }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     run(desk.app(), "item_create", json!({ "process_id": secret, "name": "prototype x" }));
     assert_eq!(run(desk.app(), "job_claim", json!({ "worker": "w" }))["job"]["item"]["name"], "prototype x");
-    let mine = run(desk.app(), "process_create", json!({ "source": source("Test"), "project_id": desk.project }))["id"].as_str().unwrap().to_string();
-    let waiting = run(desk.app(), "item_create", json!({ "process_id": mine, "name": "mine" }))["id"].as_str().unwrap().to_string();
+    let mine = run(desk.app(), "process_create", json!({ "source": source("Test"), "project_id": desk.project }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let waiting =
+        run(desk.app(), "item_create", json!({ "process_id": mine, "name": "mine" }))["id"].as_str().unwrap().to_string();
     // On the desktop, its owner sees who.
     let local = run(desk.app(), "resource_status", json!({ "item_id": waiting }));
     assert!(local["waiting"][0]["waits_for"][0].as_str().unwrap().contains("'Tune it' of 'prototype x'"), "{local}");

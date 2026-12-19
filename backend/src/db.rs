@@ -363,16 +363,7 @@ CREATE TABLE IF NOT EXISTS external_recoveries (
     at           TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS external_recoveries_request ON external_recoveries(request_id);
-CREATE TABLE IF NOT EXISTS audit_log (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    at         TEXT NOT NULL,
-    op         TEXT NOT NULL,
-    source     TEXT NOT NULL,
-    actor      TEXT NOT NULL DEFAULT '',
-    process_id TEXT,
-    item_id    TEXT,
-    detail     TEXT NOT NULL DEFAULT '{}'
-);
+-- The audit log is a view of the operations recorded in the journal (see journal.rs).
 -- The content of file documents and evidence, kept once per SHA-256 (see blobstore.rs). A row
 -- says the bytes are in place; who refers to them is in documents and evidence.
 CREATE TABLE IF NOT EXISTS blobs (
@@ -824,6 +815,9 @@ impl App {
                 )?;
             }
         }
+        // Every change from here on is journaled; what the store held before is recorded once.
+        crate::journal::install(&conn)?;
+        crate::journal::drain(&conn)?;
         let blobs = std::sync::Arc::new(crate::blobstore::LocalBlobStore::new(&data_dir.join("blobs"))?);
         let changes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         {

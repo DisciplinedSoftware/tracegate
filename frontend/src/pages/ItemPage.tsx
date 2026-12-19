@@ -73,6 +73,20 @@ export function ItemPage() {
     },
   });
 
+  // The proof is saved as a file, named after the run.
+  const proof = useMutation({
+    mutationFn: () => api.itemProof(itemId),
+    onSuccess: (bundle) => {
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      const name = (item.data?.name ?? itemId).replace(/[^\w.-]+/g, "-");
+      a.download = `proof-${name}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    },
+  });
+
   const error = item.error ?? process.error ?? meta.error;
   if (error) {
     return (
@@ -126,12 +140,20 @@ export function ItemPage() {
             ) : (
               <span className="ellipsis">{it.external_ref}</span>
             ))}
+          <button
+            className="btn small"
+            disabled={proof.isPending}
+            onClick={() => proof.mutate()}
+            title="The journal of this run (every change, bound by hashes), its evidence and receipts: check it with `tracegate verify <file>`"
+          >
+            <Icon name="download" size={14} /> Export proof
+          </button>
           <button className="btn small danger" onClick={() => confirm(`Delete '${it.name}' and its whole history?`) && remove.mutate()}>
             <Icon name="trash" size={14} /> Delete
           </button>
         </div>
       </div>
-      <ErrorBox error={remove.error} />
+      <ErrorBox error={remove.error ?? proof.error} />
       {t.problems.length > 0 && (
         <div className="banner problems" role="alert">
           <Icon name="warn" />

@@ -1672,6 +1672,8 @@ export const api = {
       undefined,
       { item_id: itemId },
     ).then((r) => r.subscriptions),
+  /** The proof of a run (see `tracegate verify`): JSON to keep or hand over. */
+  itemProof: (itemId: string) => call<Record<string, unknown>>("GET", `/items/${itemId}/proof`),
   itemHistory: (id: string) =>
     call<{
       visits: Visit[];

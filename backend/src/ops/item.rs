@@ -122,7 +122,19 @@ pub fn ops() -> Vec<Op> {
             "An item's states one scope at a time, for long or deeply nested histories: the states directly inside `scope_id` (a visit id; omitted: the top level), in order, `limit` at a time (default 200, at most 1000) after `after_seq`. Each says how many states it holds (`inside`: open it with its id as `scope_id`) and, for a call, the child item it started (`child_item`). `next_after_seq` continues the list; null at its end. `at_visit` (a state's id) gives the page that holds it, wherever it is in the list; `has_previous` and `previous_after_seq` (null: from the start) read back toward the start; `first_index` is where the page starts in the list.",
             item_trace,
         ),
+        op(
+            "item_proof",
+            "GET",
+            "/items/{item_id}/proof",
+            "The proof of what was done in a run, to keep or hand over: its project's journal chain (every change, each entry bound to the one before by a hash), with the content of the entries about this run and the runs it called and only the hashes of the others; its evidence and receipts; the definitions it ran on; the chain's head. `tracegate verify <file>` checks it without the workspace; given the journal heads the publication service kept, it also shows that the history was not rewritten since.",
+            item_proof,
+        ),
     ]
+}
+
+fn item_proof(ctx: &Ctx, input: ItemRef) -> Result<Value> {
+    db::load_item(ctx.tx, &input.item_id)?;
+    crate::journal::bundle(ctx.tx, &input.item_id)
 }
 
 #[derive(Deserialize, JsonSchema)]

@@ -90,6 +90,17 @@ enum Command {
     Seed,
     /// Print the OpenAPI description of the local REST API.
     Openapi,
+    /// Check a proof: a run's proof bundle (exported from its page), or a copy of a workspace's
+    /// database (tracegate.db) or its folder. Says where something was changed, removed, moved or
+    /// added. Needs no running Tracegate. Exits with 1 when the proof does not hold.
+    Verify {
+        /// The bundle (.json), the database, or the workspace folder.
+        path: PathBuf,
+        /// The journal heads the publication service kept (as the viewer offers them): also show
+        /// that the history was not rewritten or cut short since they were published.
+        #[arg(long)]
+        heads: Option<PathBuf>,
+    },
 }
 
 /// Tracegate's folder in this user's application data.
@@ -183,7 +194,50 @@ async fn main() -> anyhow::Result<()> {
             let app = open_or_explain(&data_dir)?;
             seed(&app)
         }
+        Some(Command::Verify { path, heads }) => verify(&path, heads.as_deref()),
         None => desktop(data_dir, cli.desktop).await,
+    }
+}
+
+/// `tracegate verify`: prints what holds and where it does not; exits with 1 when it does not.
+fn verify(path: &Path, heads: Option<&Path>) -> anyhow::Result<()> {
+    use tracegate::journal;
+    let heads = match heads {
+        Some(h) => journal::parse_heads(&std::fs::read_to_string(h)?).map_err(|e| anyhow::anyhow!("{}: {e}", h.display()))?,
+        None => Vec::new(),
+    };
+    let path = if path.is_dir() { path.join("tracegate.db") } else { path.to_path_buf() };
+    let mut head = [0u8; 16];
+    let is_db = std::fs::File::open(&path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok()
+        && &head == b"SQLite format 3\0";
+    let (what, report) = if is_db {
+        ("database", journal::verify_db(&path, &heads).map_err(|e| anyhow::anyhow!("{e}"))?)
+    } else {
+        let bundle: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)
+            .map_err(|e| anyhow::anyhow!("{}: not a proof bundle: {e}", path.display()))?;
+        ("proof bundle", journal::verify_bundle(&bundle, &heads))
+    };
+    let entries: u64 = report.chains.values().sum();
+    println!(
+        "{}: {what}, {entries} journal entr{} in {} chain{}{}{}",
+        path.display(),
+        if entries == 1 { "y" } else { "ies" },
+        report.chains.len(),
+        if report.chains.len() == 1 { "" } else { "s" },
+        if is_db { format!(", {} rows checked against it", report.rows) } else { String::new() },
+        if heads.is_empty() { String::new() } else { format!(", {} published head(s)", heads.len()) },
+    );
+    for note in &report.notes {
+        println!("note: {note}");
+    }
+    if report.ok() {
+        println!("ok: nothing was changed, removed, moved or added");
+        Ok(())
+    } else {
+        for p in &report.problems {
+            println!("not ok: {p}");
+        }
+        std::process::exit(1);
     }
 }
 

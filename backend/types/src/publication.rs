@@ -38,6 +38,17 @@ pub struct Manifest {
     pub created_at: String,
     /// Objects by section (see [`SECTIONS`]).
     pub sections: BTreeMap<String, Vec<Entry>>,
+    /// The end of the project's journal when the revision was taken: the service keeps every one
+    /// it receives, so that a journal rewritten later no longer matches them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_head: Option<JournalHead>,
+}
+
+/// The last entry of a project's journal chain: its place and its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalHead {
+    pub n: u64,
+    pub hash: String,
 }
 
 /// One object of a revision.
