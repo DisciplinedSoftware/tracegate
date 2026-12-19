@@ -892,8 +892,7 @@ function ItemView(props: {
 interface LocksRecord {
   holds?: { node_id?: string; node_name: string; key: string; mode: string; amount: number; since: string; in_doubt: string }[];
   waiting?: { node_id?: string; node_name: string; waits_for: string[]; since: string; position: number }[];
-  released?: { node_id?: string; node_name: string; key: string; mode: string; acquired_at: string; released_at: string; released_why: string }[];
-  as_of?: string;
+  released?: { node_id?: string; node_name: string; key: string; mode: string; since: string; released_at: string; released_why: string }[];
 }
 
 interface PublicationNote {
@@ -1126,20 +1125,20 @@ function Locks({ locks }: { locks?: LocksRecord }) {
             </tr>
           ))}
           {released.map((r) => (
-            <tr key={`r-${r.key}-${r.acquired_at}`}>
+            <tr key={`r-${r.key}-${r.since}`}>
               <td>{r.node_name}</td>
               <td>
                 {r.key} ({r.mode})
               </td>
               <td>released</td>
-              <td>{r.acquired_at}</td>
+              <td>{r.since}</td>
               <td>{r.released_at}</td>
               <td>{r.released_why}</td>
             </tr>
           ))}
         </tbody>
       </table>
-      {locks?.as_of && <p className="muted small">As of {locks.as_of}, when this revision was taken.</p>}
+      <p className="muted small">As when this revision was taken.</p>
     </>
   );
 }

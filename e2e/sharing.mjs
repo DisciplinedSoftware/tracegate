@@ -134,7 +134,9 @@ await viewer.screenshot({ path: `${shots}/sharing-viewer.png`, fullPage: true })
 await viewer.getByRole("button", { name: /nightly 17/ }).click();
 // What holds a step is said on it, in words: the failed run, and nothing on a step without one.
 assert.match((await viewer.locator('g[aria-label^="Run the checks"]').getAttribute("aria-description")) ?? "", /run failed/);
-const attempts = viewer.getByRole("table", { name: "Attempts" });
+// Its runs, opened from the step: the failed attempt with its exit code.
+await viewer.getByRole("link", { name: "Runs of Run the checks" }).click();
+const attempts = viewer.getByRole("region", { name: "Runs of Run the checks" });
 await attempts.getByRole("cell", { name: "failed" }).first().waitFor();
 await attempts.getByRole("cell", { name: "3", exact: true }).first().waitFor();
 await viewer.getByRole("button", { name: "Everything in this revision" }).click();

@@ -217,19 +217,21 @@ pub struct Candidate {
     pub operation_id: Option<String>,
     /// The step the work is for.
     pub node_id: String,
+    /// The project of its item.
+    pub project_id: String,
 }
 
 /// Everything waiting, oldest first: queued commands and pending external requests together.
 pub fn queue(ctx: &Ctx) -> Result<Vec<Candidate>> {
     let mut stmt = ctx.tx.prepare(
         "SELECT 'job', j.id, j.pool, j.requires, COALESCE(json_extract(j.spec, '$.claims'), '{}'), j.item_id, i.name, j.node_name,
-                j.created_at, j.operation_id, j.rowid, j.node_id
-           FROM jobs j JOIN items i ON i.id = j.item_id
+                j.created_at, j.operation_id, j.rowid, j.node_id, COALESCE(p.project_id, '')
+           FROM jobs j JOIN items i ON i.id = j.item_id LEFT JOIN processes p ON p.id = i.process_id
           WHERE j.status = 'queued' AND j.kind = 'command'
          UNION ALL
          SELECT 'request', r.id, r.pool, json_array(r.type), r.claims, r.item_id, i.name, r.node_name, r.created_at, r.operation_id,
-                r.rowid, r.node_id
-           FROM external_requests r JOIN items i ON i.id = r.item_id
+                r.rowid, r.node_id, COALESCE(p.project_id, '')
+           FROM external_requests r JOIN items i ON i.id = r.item_id LEFT JOIN processes p ON p.id = i.process_id
           WHERE r.status = 'pending'
          ORDER BY 9, 11",
     )?;
@@ -249,6 +251,7 @@ pub fn queue(ctx: &Ctx) -> Result<Vec<Candidate>> {
             created_at: r.get(8)?,
             operation_id: r.get(9)?,
             node_id: r.get(11)?,
+            project_id: r.get(12)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -264,12 +267,14 @@ struct Hold {
     in_doubt: String,
     node_name: String,
     item_name: String,
+    project_id: String,
 }
 
 fn holds_in_force(ctx: &Ctx) -> Result<Vec<Hold>> {
     let mut stmt = ctx.tx.prepare(
-        "SELECT h.holder, h.key, h.mode, h.amount, h.in_doubt, h.node_name, COALESCE(i.name, '')
-           FROM holds h LEFT JOIN items i ON i.id = h.item_id WHERE h.released_at IS NULL ORDER BY h.acquired_at, h.rowid",
+        "SELECT h.holder, h.key, h.mode, h.amount, h.in_doubt, h.node_name, COALESCE(i.name, ''), COALESCE(p.project_id, '')
+           FROM holds h LEFT JOIN items i ON i.id = h.item_id LEFT JOIN processes p ON p.id = i.process_id
+          WHERE h.released_at IS NULL ORDER BY h.acquired_at, h.rowid",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(Hold {
@@ -280,6 +285,7 @@ fn holds_in_force(ctx: &Ctx) -> Result<Vec<Hold>> {
             in_doubt: r.get(4)?,
             node_name: r.get(5)?,
             item_name: r.get(6)?,
+            project_id: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -289,9 +295,12 @@ fn holds_in_force(ctx: &Ctx) -> Result<Vec<Hold>> {
 struct Board {
     holds: Vec<Hold>,
     limits: HashMap<String, i64>,
-    /// What older waiting work reserves: a key with the mode it wants, or a capacity pool.
-    reserved_keys: HashMap<String, (String, String)>,
-    reserved_pools: HashMap<String, String>,
+    /// What older waiting work reserves: a key with the mode it wants (and who, of which project),
+    /// or a capacity pool.
+    reserved_keys: HashMap<String, (String, String, String)>,
+    reserved_pools: HashMap<String, (String, String)>,
+    /// Whose eyes the reasons are for: work of another project is not named to them.
+    for_project: Option<String>,
 }
 
 impl Board {
@@ -299,7 +308,16 @@ impl Board {
         let mut stmt = ctx.tx.prepare("SELECT name, slots FROM capacity_pools")?;
         let limits = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         drop(stmt);
-        Ok(Board { holds: holds_in_force(ctx)?, limits, reserved_keys: HashMap::new(), reserved_pools: HashMap::new() })
+        Ok(Board { holds: holds_in_force(ctx)?, limits, reserved_keys: HashMap::new(), reserved_pools: HashMap::new(), for_project: None })
+    }
+
+    /// Who holds or wants something, as the reasons say it: by name, unless the reasons are for
+    /// another project's eyes.
+    fn who(&self, project: &str, named: String) -> String {
+        match &self.for_project {
+            Some(p) if p != project => "work of another project".into(),
+            _ => named,
+        }
     }
 
     /// Why this work cannot have what it needs now; empty when it can. What it waits for is listed
@@ -315,10 +333,9 @@ impl Board {
                 if wants_write || h.mode == "write" {
                     out.push((
                         format!(
-                            "{key} is held ({}) by '{}' of '{}'{}",
+                            "{key} is held ({}) by {}{}",
                             h.mode,
-                            h.node_name,
-                            h.item_name,
+                            self.who(&h.project_id, format!("'{}' of '{}'", h.node_name, h.item_name)),
                             if h.in_doubt.is_empty() { String::new() } else { format!(", in doubt: {}", h.in_doubt) }
                         ),
                         key.to_string(),
@@ -328,10 +345,10 @@ impl Board {
             if own {
                 continue;
             }
-            for (reserved, (mode, by)) in self.reserved_keys.iter().filter(|(k, _)| overlaps(k, key)) {
+            for (reserved, (mode, by, project)) in self.reserved_keys.iter().filter(|(k, _)| overlaps(k, key)) {
                 if wants_write || mode == "write" {
                     out.push((
-                        format!("{reserved} is wanted first ({mode}) by '{by}', which has waited longer"),
+                        format!("{reserved} is wanted first ({mode}) by {}, which has waited longer", self.who(project, format!("'{by}'"))),
                         key.to_string(),
                     ));
                 }
@@ -350,9 +367,9 @@ impl Board {
                 _ => {}
             }
             if own < amount
-                && let Some(by) = self.reserved_pools.get(pool.as_str())
+                && let Some((by, project)) = self.reserved_pools.get(pool.as_str())
             {
-                out.push((format!("'{pool}' is wanted first by '{by}', which has waited longer"), key.clone()));
+                out.push((format!("'{pool}' is wanted first by {}, which has waited longer", self.who(project, format!("'{by}'"))), key.clone()));
             }
         }
         out
@@ -364,13 +381,13 @@ impl Board {
         let by = format!("{} of {}", c.node_name, c.item_name);
         for (_, key) in waits_for {
             if let Some(pool) = key.strip_prefix("capacity:") {
-                self.reserved_pools.entry(pool.to_string()).or_insert_with(|| by.clone());
+                self.reserved_pools.entry(pool.to_string()).or_insert_with(|| (by.clone(), c.project_id.clone()));
             }
         }
         for r in c.claims["resources"].as_array().into_iter().flatten() {
             let (key, mode) =
                 (r["key"].as_str().unwrap_or_default().to_string(), r["mode"].as_str().unwrap_or("write").to_string());
-            let entry = self.reserved_keys.entry(key).or_insert_with(|| (mode.clone(), by.clone()));
+            let entry = self.reserved_keys.entry(key).or_insert_with(|| (mode.clone(), by.clone(), c.project_id.clone()));
             if mode == "write" {
                 entry.0 = mode;
             }
@@ -619,6 +636,70 @@ pub fn waiting_now(ctx: &Ctx) -> Result<Vec<(String, String, Vec<String>)>> {
             board.reserve(&c, &blockers);
         }
         out.push((c.item_id.clone(), c.node_name.clone(), blockers.into_iter().map(|(why, _)| why).collect()));
+    }
+    Ok(out)
+}
+
+/// What a project's items hold and wait for, for a publication: read only (nothing is released
+/// or changed), the queue walked once, and the reasons naming no work of another project.
+/// By item: `{ holds, waiting, released }`; an item with none of them is left out.
+pub fn published(ctx: &Ctx, project_id: &str) -> Result<std::collections::BTreeMap<String, Value>> {
+    let mut out: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    fn entry<'a>(out: &'a mut std::collections::BTreeMap<String, Value>, item: &str) -> &'a mut Value {
+        out.entry(item.to_string()).or_insert_with(|| json!({ "holds": [], "waiting": [], "released": [] }))
+    }
+    let mut board = Board::new(ctx)?;
+    board.for_project = Some(project_id.to_string());
+    let mut position = 0;
+    let mut waiting = Vec::new();
+    for c in queue(ctx)? {
+        if !claims_anything(&c.claims) {
+            continue;
+        }
+        let never = impossible(ctx, &c.claims)?;
+        let blockers = match &never {
+            Some(why) => vec![(why.clone(), String::new())],
+            None => board.blockers(&c),
+        };
+        if blockers.is_empty() {
+            continue;
+        }
+        position += 1;
+        if never.is_none() {
+            board.reserve(&c, &blockers);
+        }
+        if c.project_id == project_id {
+            waiting.push((c.item_id.clone(), json!({
+                "kind": c.kind, "node_id": c.node_id, "node_name": c.node_name, "position": position, "since": c.created_at,
+                "waits_for": blockers.iter().map(|(why, _)| why.clone()).collect::<Vec<_>>(),
+            })));
+        }
+    }
+    for (item, w) in waiting {
+        entry(&mut out, &item)["waiting"].as_array_mut().expect("a list").push(w);
+    }
+    let mut stmt = ctx.tx.prepare(
+        "SELECT h.item_id, h.key, h.mode, h.amount, h.holder_kind, h.node_name, h.in_doubt, h.acquired_at, h.released_at, h.released_why,
+                COALESCE((SELECT node_id FROM jobs WHERE id = h.holder), (SELECT node_id FROM external_requests WHERE id = h.holder), '')
+           FROM holds h JOIN items i ON i.id = h.item_id JOIN processes p ON p.id = i.process_id
+          WHERE p.project_id = ?1 ORDER BY h.acquired_at, h.rowid",
+    )?;
+    let rows = stmt.query_map([project_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(8)?,
+            json!({
+                "key": r.get::<_, String>(1)?, "mode": r.get::<_, String>(2)?, "amount": r.get::<_, i64>(3)?,
+                "holder_kind": r.get::<_, String>(4)?, "node_name": r.get::<_, String>(5)?, "in_doubt": r.get::<_, String>(6)?,
+                "since": r.get::<_, String>(7)?, "released_at": r.get::<_, Option<String>>(8)?, "released_why": r.get::<_, String>(9)?,
+                "node_id": r.get::<_, String>(10)?,
+            }),
+        ))
+    })?;
+    for row in rows {
+        let (item, released, hold) = row?;
+        let list = if released.is_some() { "released" } else { "holds" };
+        entry(&mut out, &item)[list].as_array_mut().expect("a list").push(hold);
     }
     Ok(out)
 }

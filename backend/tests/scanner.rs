@@ -100,3 +100,11 @@ fn what_the_audit_log_keeps_is_redacted_of_secrets_this_desktop_holds() {
     assert_eq!(kept["body"], "the box: <redacted>, then reboot");
     assert_eq!(kept["n"], 3);
 }
+
+#[test]
+fn a_worker_lease_under_its_name_is_found() {
+    // What a published attempt once carried: the worker's key to report on it.
+    let found = scan("item:1/attempts", r#"{"attempt_id":"att_1","token":"lease_0123456789ab","status":"running"}"#);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["field"], "token");
+}

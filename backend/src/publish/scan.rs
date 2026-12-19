@@ -214,7 +214,8 @@ fn random_strings() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"[A-Za-z0-9+_=~-]{24,}").expect("pattern"))
 }
 
-/// The JSON key a position of a record's text is under, when the text is a record.
+/// The JSON key whose value ends at `at` (searched back from the end of the match: a match may
+/// start inside the key itself, as `token": "…` does).
 fn field_at(text: &str, at: usize) -> Option<String> {
     static R: OnceLock<Regex> = OnceLock::new();
     let re = R.get_or_init(|| Regex::new(r#""([A-Za-z0-9_.:-]{1,64})"\s*:"#).expect("pattern"));
@@ -239,7 +240,7 @@ pub fn scan_known(object: &str, text: &str, known: &Known) -> Vec<Value> {
         found.push(json!({
             "object": object,
             "kind": kind,
-            "field": field_at(text, start),
+            "field": field_at(text, end),
             // Enough to find it, never the secret itself.
             "excerpt": format!("{shown}…"),
             "at": text[..start].chars().count(),

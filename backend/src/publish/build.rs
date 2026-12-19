@@ -239,6 +239,8 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
     c.record("project", "project".into(), &project_name, project);
 
     let processes = db::list_processes(ctx.tx, Some("process"), Some(project_id))?;
+    // What every item of the project holds and waits for, worked out once.
+    let mut locks = crate::locks::published(ctx, project_id)?;
     let mut snapshots = BTreeSet::new();
     // The diagrams pinned items ran on, by the digest of the diagram: published once each.
     let mut pinned_graphs: BTreeMap<String, Value> = BTreeMap::new();
@@ -305,18 +307,10 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
             }
             let evidence = rows(ctx, "SELECT * FROM evidence WHERE item_id = ?1 ORDER BY created_at, id", &[&id])?;
             let receipts = rows(ctx, "SELECT * FROM receipts WHERE item_id = ?1 ORDER BY rowid", &[&id])?;
-            // The locks and capacity it holds and waits for, as when the revision was taken, and
-            // those it held before.
-            let mut locks = crate::locks::status(ctx, Some(&id)).unwrap_or_else(|e| json!({ "unavailable": e.to_string() }));
-            locks["as_of"] = json!(at);
-            locks["released"] = json!(rows(
-                ctx,
-                "SELECT h.key, h.mode, h.amount, h.holder, h.holder_kind, h.node_name, h.acquired_at, h.released_at, h.released_why,
-                        COALESCE((SELECT node_id FROM jobs WHERE id = h.holder), (SELECT node_id FROM external_requests WHERE id = h.holder), '') AS node_id
-                   FROM holds h WHERE h.item_id = ?1 AND h.released_at IS NOT NULL ORDER BY h.acquired_at, h.id",
-                &[&id],
-            )?);
-            c.record("states", format!("item:{id}/locks"), &name, locks);
+            // The locks and capacity it holds and waits for, and those it held before (none: no record).
+            if let Some(l) = locks.remove(&id) {
+                c.record("states", format!("item:{id}/locks"), &name, l);
+            }
             c.record(
                 "history",
                 format!("item:{id}/attempts"),
