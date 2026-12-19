@@ -158,6 +158,16 @@ export async function untidy(page, process, { wait = true } = {}) {
   for (const badge of m.badges) {
     for (const a of m.labels) if (overlap(a.box, badge.box, 1)) out.push(`the label '${a.text}' sits on the badge '${badge.text}' of '${badge.id}'`);
   }
+  // A diagram with lines missing: say what the page showed, so a failure can be told apart from a slow page.
+  if (out.some((o) => o.endsWith(" is not drawn"))) {
+    const seen = await page.evaluate(() => ({
+      url: location.pathname + location.search,
+      drawn: document.querySelector(".canvas")?.getAttribute("data-drawn") ?? "no canvas",
+      nodes: document.querySelectorAll(".react-flow__node").length,
+      edges: document.querySelectorAll(".react-flow__edge").length,
+    }));
+    out.push(`the page showed ${JSON.stringify(seen)}`);
+  }
   return [...new Set(out)];
 }
 

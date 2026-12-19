@@ -10,9 +10,11 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  Position,
   type Connection,
   type EdgeChangeset,
   type NodeChangeset,
+  type NodeHandle,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import type { AttachmentCount, GEdge, GNode, Graph, Meta, NodeKind, Occupant, Resolved, Side, Tracking } from "../api";
@@ -65,6 +67,21 @@ const PALETTE: { title: string; kinds: string[] }[] = [
     kinds: ["vsm:process", "vsm:inventory", "vsm:supermarket", "vsm:supplier", "vsm:customer", "vsm:productionControl", "vsm:kaizen"],
   },
 ];
+
+/** How big a handle is drawn (`.tg-handle`): centred on the middle of each side. */
+const HANDLE = 9;
+
+/** The four handles of a node, where the browser draws them: every one can start or end a flow. */
+function sideHandles(w: number, h: number): NodeHandle[] {
+  const half = HANDLE / 2;
+  const at: [Position, number, number][] = [
+    [Position.Top, w / 2 - half, -half],
+    [Position.Right, w - half, h / 2 - half],
+    [Position.Bottom, w / 2 - half, h - half],
+    [Position.Left, -half, h / 2 - half],
+  ];
+  return at.map(([position, x, y]) => ({ id: position, type: "source", position, x, y, width: HANDLE, height: HANDLE }));
+}
 
 /** The edge without the detour the layout gave it: that was worked out for where things stood then. */
 function withoutDetour(e: GEdge): GEdge {
@@ -225,6 +242,11 @@ function Inner(props: Props) {
           position: n.position ?? { x: 0, y: 0 },
           width,
           height,
+          // The size and the handles are known here: given with the node, the lines do not wait for
+          // the browser to measure it. (A node rebuilt after it was measured, as when its drawing
+          // arrives, would otherwise lose its handles until measured again, and its lines with them.)
+          measured: { width, height },
+          handles: lane ? undefined : sideHandles(width, height),
           // Lanes at the very back, then frames (inner ones above outer ones), then steps, then boundary events.
           zIndex: lane ? -40 : expanded ? -20 + depthOf(n) : isBoundary(n) ? 6 : 0,
           hidden,
