@@ -633,9 +633,13 @@ fn definitions() -> Value {
 /// The bypasses in effect in the runs an item called, and theirs in turn.
 fn bypassed_inside(ctx: &Ctx, item_id: &str) -> Result<Vec<Value>> {
     let mut stmt = ctx.tx.prepare(
+        // A called run is found through its call, also once the call was closed by hand or
+        // interrupted (the run no longer reports to it, the call still names it).
         "WITH RECURSIVE called(id) AS (
-             SELECT i.id FROM items i JOIN visits v ON v.id = i.parent_visit_id WHERE v.item_id = ?1
-             UNION SELECT i.id FROM items i JOIN visits v ON v.id = i.parent_visit_id JOIN called c ON v.item_id = c.id)
+             SELECT i.id FROM items i JOIN visits v ON v.id = i.parent_visit_id OR json_extract(v.meta, '$.child_item') = i.id
+              WHERE v.item_id = ?1
+             UNION SELECT i.id FROM items i JOIN visits v ON v.id = i.parent_visit_id OR json_extract(v.meta, '$.child_item') = i.id
+               JOIN called c ON v.item_id = c.id)
          SELECT DISTINCT b.item_id, b.node_id, b.kind FROM bypasses b JOIN called c ON c.id = b.item_id WHERE b.state = 'approved'",
     )?;
     let found: Vec<(String, String, String)> =

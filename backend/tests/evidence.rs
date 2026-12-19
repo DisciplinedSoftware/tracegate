@@ -149,6 +149,11 @@ fn what_a_failed_attempt_uploaded_is_kept_as_its_evidence() {
     assert_eq!(kept[0]["document_id"], log["id"]);
     assert_eq!(kept[0]["attempt_id"], job["attempt_id"]);
     assert!(fails(&app, "document_delete", json!({ "document_id": log["id"] })).contains("cited as evidence"));
+    // The run's proof lists it, and holds whole.
+    let proof = run(&app, "item_proof", json!({ "item_id": item_id }));
+    assert_eq!(proof["evidence"].as_array().unwrap().len(), 1, "{}", proof["evidence"]);
+    let checked = tracegate::journal::verify_bundle(&proof, &[]);
+    assert!(checked.problems.is_empty(), "{:?}", checked.problems);
 }
 
 #[test]

@@ -497,6 +497,7 @@ edges:
     assert_eq!(caller["counts"]["runs.acceptance.no_obligations"].as_i64().unwrap_or(0), 0, "{caller}");
     let called_group = groups.iter().find(|g| g["key"]["process_name"] == "Checked").unwrap();
     assert_eq!(called_group["counts"]["obligations.bypassed"], 1, "{called_group}");
+    proof_holds(&app, top["id"].as_str().unwrap());
 }
 
 #[test]
@@ -546,6 +547,20 @@ fn what_was_let_past_a_bypass_goes_stale_when_the_bypass_no_longer_holds() {
     assert_eq!(verify["state"], "stale", "{verify}");
     assert!(verify["cause"].as_str().unwrap().contains("stale"), "{verify}");
     assert_eq!(gate(&r, "check")["state"], "stale");
+    // Run again: the stale result is superseded. The proof of a run with stale and superseded
+    // results holds whole.
+    proof_holds(&r.app, &r.item);
+    let r = failed_check();
+    run(&r.app, "item_revalidate", json!({ "item_id": r.item, "node_id": "check", "reason": "run it again" }));
+    let c = claim(&r.app, "check");
+    complete(&r.app, &c, "pass");
+    run(&r.app, "item_update", json!({ "item_id": r.item, "variables": { "baseline": "b2" } }));
+    run(&r.app, "item_revalidate", json!({ "item_id": r.item, "node_id": "check", "reason": "new baseline" }));
+    let c = claim(&r.app, "check");
+    complete(&r.app, &c, "pass");
+    let statuses = run(&r.app, "item_gates", json!({ "item_id": r.item }))["receipts"].to_string();
+    assert!(statuses.contains("superseded") && statuses.contains("stale"), "{statuses}");
+    proof_holds(&r.app, &r.item);
 }
 
 #[test]
@@ -677,7 +692,17 @@ edges:
             .to_string();
     let p = claim(&app, "precheck");
     complete(&app, &p, "pass");
-    claim(&app, "check");
+    // Inside, the check fails and is bypassed; then the call is closed by hand before the run it
+    // called ends.
+    let c = claim(&app, "check");
+    complete(&app, &c, "fail");
+    let child = run(&app, "item_list", json!({ "process_id": app_process(&app, "Checked") }))["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inner = run(&app, "bypass_request", json!({ "item_id": child, "node_id": "check", "reason": "by hand", "actor": "ann" }));
+    run(&app, "bypass_confirm", json!({ "bypass_id": inner["id"], "typed": "Check the build", "actor": "ann" }));
+    run(&app, "bypass_approve", json!({ "bypass_id": inner["id"], "actor": "ann" }));
     run(&app, "state_close", json!({ "item_id": top, "node_id": "call" }));
     let status = |id: &str| run(&app, "item_get", json!({ "item_id": id }))["status"].as_str().unwrap().to_string();
     assert_eq!(status(&top), "in_progress", "the called run was cut off: it proves nothing");
@@ -695,6 +720,9 @@ edges:
     let group = report["groups"].as_array().unwrap().iter().find(|g| g["key"]["process_name"] == "Caller").unwrap().clone();
     assert_eq!(group["counts"]["obligations.bypassed"], 1, "{group}");
     assert_eq!(group["counts"]["runs.acceptance.bypassed"], 1, "{group}");
+    // The run it called, cut off from it, is still found: its bypass counts as inside.
+    assert_eq!(group["counts"]["obligations.bypassed_inside"], 1, "{group}");
+    proof_holds(&app, &top);
 }
 
 /// A step still under way (a command failing, a request outside never answered) holds nothing
@@ -747,4 +775,37 @@ edges:
     run(&r.app, "bypass_confirm", json!({ "bypass_id": id, "typed": "Sign off", "actor": "ann" }));
     run(&r.app, "bypass_approve", json!({ "bypass_id": id, "actor": "ann" }));
     assert_eq!(status(&r), "completed");
+}
+
+/// A reason that looks like a credential is not repeated in the run's proof, and the proof still holds.
+#[test]
+fn a_reason_with_a_secret_is_withheld_from_the_proof_which_still_holds() {
+    let r = failed_check();
+    allow(&r);
+    let b = run(
+        &r.app,
+        "bypass_request",
+        json!({ "item_id": r.item, "node_id": "check", "reason": "signed on paper, see AKIAABCDEFGHIJKLMNOP", "actor": "ann" }),
+    );
+    run(&r.app, "bypass_confirm", json!({ "bypass_id": b["id"], "typed": "Check the build", "actor": "ann" }));
+    run(&r.app, "bypass_approve", json!({ "bypass_id": b["id"], "actor": "ann" }));
+    let proof = run(&r.app, "item_proof", json!({ "item_id": r.item }));
+    assert!(!proof.to_string().contains("AKIAABCDEFGHIJKLMNOP"), "the secret is not in the proof");
+    assert!(proof["bypasses"][0]["reason_withheld"].is_string(), "{}", proof["bypasses"]);
+    let checked = tracegate::journal::verify_bundle(&proof, &[]);
+    assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+    assert!(checked.notes.iter().any(|n| n.contains("given by hash only")), "{:?}", checked.notes);
+}
+
+/// The proof of a run holds whole: nothing its journal recorded is said to be left out.
+fn proof_holds(app: &App, item: &str) {
+    let proof = run(app, "item_proof", json!({ "item_id": item }));
+    let checked = tracegate::journal::verify_bundle(&proof, &[]);
+    assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+}
+
+fn app_process(app: &App, name: &str) -> String {
+    let list = run(app, "process_list", json!({}));
+    let all = list["processes"].as_array().or_else(|| list.as_array()).unwrap().clone();
+    all.iter().find(|p| p["name"] == name).unwrap()["id"].as_str().unwrap().to_string()
 }

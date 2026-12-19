@@ -43,7 +43,8 @@ export function BypassPanel(props: { item: ItemView; actor: string; onDone: () =
         <ol className="bypass-history">
           {past.map((b) => (
             <li key={b.id}>
-              <strong>{b.node_name}</strong> <span className={`gate-state bypass-${b.state}`}>{STATE[b.state]}</span>
+              <strong>{b.node_name}</strong>
+              {b.kind === "progress" && " (its loop's check)"} <span className={`gate-state bypass-${b.state}`}>{STATE[b.state]}</span>
               <span className="muted small">
                 {" "}
                 by {b.decided_by || "?"} {b.decided_at && ago(b.decided_at)} · asked by {b.requested_by || "someone"}
@@ -131,7 +132,8 @@ function Pending(props: { bypass: Bypass; actor: string; onDone: () => void }) {
   return (
     <div className="bypass-pending" data-bypass={b.id}>
       <p>
-        <strong>{b.node_name}</strong> <span className={`gate-state bypass-${b.state}`}>{STATE[b.state]}</span>
+        <strong>{b.node_name}</strong>
+        {b.kind === "progress" && " (its loop's check)"} <span className={`gate-state bypass-${b.state}`}>{STATE[b.state]}</span>
         <span className="muted small">
           {" "}
           asked by {b.requested_by || "someone"}

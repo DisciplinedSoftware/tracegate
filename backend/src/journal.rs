@@ -716,10 +716,18 @@ pub fn bundle(conn: &Connection, item_id: &str) -> Result<Value> {
         "SELECT id, item_id, node_id, outcome, accepted, status, fingerprint, created_at FROM receipts WHERE item_id IN ({items}) ORDER BY rowid",
     )?;
     // Each step a person let the run past without its proof, and who asked, confirmed and decided.
-    let bypasses = rows(
+    let mut bypasses = rows(
         "SELECT id, item_id, node_id, kind, state, reason, requested_by, confirmed_by, decided_by, decided_at
            FROM bypasses WHERE item_id IN ({items}) ORDER BY requested_at, id",
     )?;
+    // A reason that looks like a credential is not repeated here: its journal entries are given by
+    // hash only, for the same reason.
+    for b in &mut bypasses {
+        if !crate::publish::scan::scan_known("bypass", b["reason"].as_str().unwrap_or(""), &known).is_empty() {
+            b["reason"] = Value::Null;
+            b["reason_withheld"] = json!(WITHHELD);
+        }
+    }
     let definitions = rows(
         "SELECT i.id AS item_id, i.snapshot_id, s.digest, p.id AS process_id, p.version FROM items i
            LEFT JOIN snapshots s ON s.id = i.snapshot_id LEFT JOIN processes p ON p.id = i.process_id WHERE i.id IN ({items})",
@@ -1110,9 +1118,16 @@ pub fn verify_bundle(bundle: &Value, heads: &[Head]) -> Report {
         for e in bundle[list].as_array().into_iter().flatten() {
             let id = e["id"].as_str().unwrap_or("");
             match rows.get(&format!("{table}:{id}")) {
+                // Its journal entries are given by hash only: it cannot be compared, which is said.
+                None if e["item_id"].as_str().is_some_and(|i| withheld_subjects_of.contains(&tag(Some(i)))) => report
+                    .notes
+                    .push(format!("{table}:{id}: its journal entries are given by hash only, so it is not checked against them")),
                 None => report.problems.push(format!("{table}:{id}: listed in the bundle but not in its journal")),
                 Some(row) => {
                     for f in fields {
+                        if *f == "reason" && e["reason_withheld"].is_string() {
+                            continue;
+                        }
                         if row[f] != e[f] {
                             report.problems.push(format!("{table}:{id}: its {f} differs from what its journal recorded"));
                         }
