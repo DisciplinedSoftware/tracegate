@@ -1576,15 +1576,21 @@ impl Graph {
     }
 
     /// Whether a flow can lead from `from` back to `to` (or to itself, through at least one flow).
+    /// A boundary event on an action counts as a way out of it.
     pub fn leads_to(&self, from: &str, to: &str) -> bool {
+        let next = |at: &str| -> Vec<&str> {
+            let mut out: Vec<&str> = self.flow_out(at).into_iter().map(|e| e.target.as_str()).collect();
+            out.extend(self.nodes.iter().filter(|n| n.attached_to.as_deref() == Some(at)).map(|n| n.id.as_str()));
+            out
+        };
         let mut seen = std::collections::HashSet::new();
-        let mut todo: Vec<&str> = self.flow_out(from).into_iter().map(|e| e.target.as_str()).collect();
+        let mut todo: Vec<&str> = next(from);
         while let Some(at) = todo.pop() {
             if at == to {
                 return true;
             }
             if seen.insert(at) {
-                todo.extend(self.flow_out(at).into_iter().map(|e| e.target.as_str()));
+                todo.extend(next(at));
             }
         }
         false

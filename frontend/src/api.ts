@@ -874,14 +874,14 @@ export interface ProgressPolicy {
 export interface ProgressMark {
   seq: number;
   epoch: string;
-  kind: "baseline" | "iteration" | "correction" | "epoch";
+  kind: "entry" | "baseline" | "iteration" | "correction" | "epoch";
   item_id: string;
   visit_id: string | null;
   measure: number | null;
   units: string[] | null;
   unresolved: number | null;
   eligible: number | null;
-  verdict: "" | "progress" | "no_progress" | "repeated" | "finished" | "stop";
+  verdict: "" | "progress" | "no_progress" | "repeated" | "unmeasured" | "finished" | "stop";
   code: string;
   detail: string;
   ceiling: number | null;

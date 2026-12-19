@@ -698,7 +698,7 @@ pub fn revalidate(ctx: &Ctx, item: &mut Item, graph: &Graph, node_id: &str, acto
 
 /// Refuses to start or close a state that its obligations hold back.
 pub fn check_manual(ctx: &Ctx, item: &Item, graph: &Graph, visit: &Visit, closing: bool) -> Result<()> {
-    if !graph.is_strict() {
+    if !graph.is_strict() && !graph.has_termination() {
         return Ok(());
     }
     if closing && let Some(blocked) = visit.meta.get("blocked") {

@@ -111,14 +111,25 @@ pub(super) fn place(
     let inputs = inputs_digest(policy, vars);
     let latest: Option<(String, String)> = ctx
         .tx
-        .query_row("SELECT epoch, inputs FROM progress_marks WHERE scope = ?1 ORDER BY seq DESC LIMIT 1", [&scope], |r| {
+        .query_row("SELECT epoch, at FROM progress_marks WHERE scope = ?1 ORDER BY seq DESC LIMIT 1", [&scope], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
+    // Inputs count as changed only when the change came from outside the loop: a person or a caller
+    // set them on the item (item_update), or a newer item brought them. A step of the loop that
+    // writes them does not renew the loop's checks.
+    let from_outside = |since: &str| {
+        item.created_at.as_str() > since
+            || policy.inputs.iter().any(|name| {
+                let top = name.split('.').next().unwrap_or(name);
+                item.metadata["changed_from_outside"][top].as_str().is_some_and(|at| at > since)
+            })
+    };
     let epoch = match &latest {
         None => inputs.clone(),
-        Some((epoch, at_last)) if *epoch == inputs || *at_last == inputs => epoch.clone(),
-        Some(_) => inputs.clone(),
+        Some((epoch, _)) if *epoch == inputs => epoch.clone(),
+        Some((_, at)) if from_outside(at) => inputs.clone(),
+        Some((epoch, _)) => epoch.clone(),
     };
     let new_epoch = latest.is_some() && {
         let known: i64 = ctx.tx.query_row(
@@ -168,8 +179,9 @@ fn measurements(ctx: &Ctx, scope: &str, epoch: &str, since: i64) -> Result<Vec<M
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The runs the scope let through, measured or not.
 fn runs_in_scope(ctx: &Ctx, scope: &str) -> Result<i64> {
-    Ok(ctx.tx.query_row("SELECT COUNT(*) FROM progress_marks WHERE scope = ?1 AND kind = 'iteration'", [scope], |r| r.get(0))?)
+    Ok(ctx.tx.query_row("SELECT COUNT(*) FROM progress_marks WHERE scope = ?1 AND kind = 'entry'", [scope], |r| r.get(0))?)
 }
 
 fn ceiling(ctx: &Ctx, scope: &str, policy: &ProgressPolicy) -> Result<i64> {
@@ -182,9 +194,9 @@ fn ceiling(ctx: &Ctx, scope: &str, policy: &ProgressPolicy) -> Result<i64> {
 
 /// Why the loop is paused, if it is: its ceiling is reached, or a run of this epoch stopped it and
 /// no correction came after.
-fn paused(ctx: &Ctx, place: &Place, policy: &ProgressPolicy) -> Result<Option<(String, String)>> {
+fn paused(ctx: &Ctx, place: &Place, policy: &ProgressPolicy, at_entry: bool) -> Result<Option<(String, String)>> {
     let (used, limit) = (runs_in_scope(ctx, &place.scope)?, ceiling(ctx, &place.scope, policy)?);
-    if used >= limit {
+    if at_entry && used >= limit {
         return Ok(Some((
             "exhausted".into(),
             format!("it ran {used} times in this scope, which is its ceiling of {limit}, progress or not"),
@@ -324,11 +336,13 @@ fn judge(
         );
     }
     let (mut verdict, mut detail) = ("progress".to_string(), String::new());
-    if let Some(previous) = round.last() {
+    // Runs that ended without a measurement have no state to compare.
+    let states: Vec<&Mark> = round.iter().filter(|r| !r.fingerprint.is_empty()).collect();
+    if let Some(previous) = states.last() {
         if previous.fingerprint == m.fingerprint {
             verdict = "repeated".into();
-        } else if let Some(at) = round.iter().position(|r| r.fingerprint == m.fingerprint) {
-            let back = round.len() - at;
+        } else if let Some(at) = states.iter().position(|r| r.fingerprint == m.fingerprint) {
+            let back = states.len() - at;
             return stop(
                 "oscillation",
                 format!("it is back in the state it was in {back} measurements ago: it goes round in circles (A → B → A)"),
@@ -349,7 +363,11 @@ fn judge(
         }
     }
     if verdict != "progress" {
-        let streak = 1 + round.iter().rev().take_while(|r| r.verdict == "repeated" || r.verdict == "no_progress").count();
+        let streak = 1 + round
+            .iter()
+            .rev()
+            .take_while(|r| matches!(r.verdict.as_str(), "repeated" | "no_progress" | "unmeasured"))
+            .count();
         let unchanged = verdict == "repeated"
             && round
                 .iter()
@@ -383,7 +401,7 @@ fn judge(
         }
         detail = format!("no progress ({streak} of the {} allowed)", policy.allowance);
     }
-    if used + 1 >= limit {
+    if used >= limit {
         return stop("exhausted", format!("it reached its ceiling of {limit} runs in this scope"));
     }
     (verdict, String::new(), detail)
@@ -394,6 +412,9 @@ impl Run<'_> {
     /// a baseline when its round has none yet. `false`: it is paused, and says why.
     pub(super) fn progress_entry(&mut self, visit: &Visit, node: &Node) -> Result<bool> {
         let Some(policy) = node.progress() else { return Ok(true) };
+        if visit.meta.get("revalidation").is_some() {
+            return Ok(true);
+        }
         let vars = self.vars_at(visit)?;
         let place = match place(self.ctx, self.item, node, &policy, &vars)? {
             Ok(p) => p,
@@ -418,7 +439,10 @@ impl Run<'_> {
                 "",
             )?;
         }
-        if let Some((code, detail)) = paused(self.ctx, &place, &policy)? {
+        // The run before this one ended without being measured (it failed, was interrupted or closed
+        // by hand): that is a run without progress too.
+        self.unmeasured(&place, &policy, node, &visit.id)?;
+        if let Some((code, detail)) = paused(self.ctx, &place, &policy, true)? {
             let text = format!(
                 "Paused by its progress check: {detail}. It goes on once a person records a correction with a reason{}.",
                 if policy.inputs.is_empty() {
@@ -434,6 +458,14 @@ impl Run<'_> {
             })?;
             return Ok(false);
         }
+        let entered: bool = self.ctx.tx.query_row(
+            "SELECT COUNT(*) > 0 FROM progress_marks WHERE visit_id = ?1 AND kind = 'entry'",
+            [&visit.id],
+            |r| r.get(0),
+        )?;
+        if !entered {
+            insert(self.ctx, &place, "entry", self.item, node, Some(&visit.id), None, "", "", "", None, "")?;
+        }
         let since = last_correction(self.ctx, &place.scope, &place.epoch)?;
         let measured = measure(&policy, &vars);
         if measurements(self.ctx, &place.scope, &place.epoch, since)?.is_empty() && measured.measure.is_some() {
@@ -446,46 +478,123 @@ impl Run<'_> {
         Ok(true)
     }
 
-    /// A run of the action of a loop completed by itself: it is measured, once.
-    pub(super) fn progress_mark(&mut self, visit: &Visit, node: &Node) -> Result<()> {
-        let Some(policy) = node.progress() else { return Ok(()) };
+    /// A run of the action of a loop completed by itself: it is measured, once. `true`: the
+    /// measurement stopped the loop, and the run is held where it is (done, not moving on) until a
+    /// person records a correction: what follows the loop does not run on a stopped loop's result.
+    pub(super) fn progress_mark(&mut self, visit: &Visit, node: &Node) -> Result<bool> {
+        let Some(policy) = node.progress() else { return Ok(false) };
         if visit.is_instance() || visit.meta.get("revalidation").is_some() {
-            return Ok(());
+            return Ok(false);
+        }
+        let vars = self.vars_at(visit)?;
+        let mut place = match place(self.ctx, self.item, node, &policy, &vars)? {
+            Ok(p) => p,
+            Err(_) => return Ok(false),
+        };
+        // Held or not by where the loop is now: inputs changed from outside since start a new epoch.
+        let now_at = place.clone();
+        // Measured where it was entered, whatever the run itself changed.
+        if let Some(entered) = visit.meta.get("progress") {
+            place.scope = entered["scope"].as_str().unwrap_or(&place.scope).to_string();
+            place.epoch = entered["epoch"].as_str().unwrap_or(&place.epoch).to_string();
         }
         let done: bool = self.ctx.tx.query_row(
             "SELECT COUNT(*) > 0 FROM progress_marks WHERE visit_id = ?1 AND kind = 'iteration'",
             [&visit.id],
             |r| r.get(0),
         )?;
-        if done {
-            return Ok(());
+        if !done {
+            let since = last_correction(self.ctx, &place.scope, &place.epoch)?;
+            let epoch = measurements(self.ctx, &place.scope, &place.epoch, 0)?;
+            let round: Vec<Mark> = epoch.iter().filter(|m| m.seq > since).cloned().collect();
+            let (used, limit) = (runs_in_scope(self.ctx, &place.scope)?, ceiling(self.ctx, &place.scope, &policy)?);
+            let measured = measure(&policy, &vars);
+            let (verdict, code, detail) = judge(&policy, &measured, &round, &epoch, used, limit);
+            let m = Some(&measured);
+            insert(
+                self.ctx,
+                &place,
+                "iteration",
+                self.item,
+                node,
+                Some(&visit.id),
+                m,
+                &verdict,
+                &code,
+                &detail,
+                None,
+                ENGINE_ACTOR,
+            )?;
         }
-        let vars = self.vars_at(visit)?;
-        let mut place = match place(self.ctx, self.item, node, &policy, &vars)? {
-            Ok(p) => p,
-            Err(_) => return Ok(()),
+        let Some((code, detail)) = paused(self.ctx, &now_at, &policy, false)? else {
+            set_meta(self.ctx, &visit.id, |m| {
+                m.remove("progress_paused");
+            })?;
+            return Ok(false);
         };
-        // Measured where it was entered, whatever the run itself changed.
-        if let Some(entered) = visit.meta.get("progress") {
-            place.scope = entered["scope"].as_str().unwrap_or(&place.scope).to_string();
-            place.epoch = entered["epoch"].as_str().unwrap_or(&place.epoch).to_string();
-        }
+        let text = format!(
+            "Stopped by its progress check: {detail}. This run is held here, and the loop goes on once a person records a correction with a reason{}.",
+            if policy.inputs.is_empty() {
+                String::new()
+            } else {
+                format!(", or its inputs ({}) are changed from outside it", policy.inputs.join(", "))
+            }
+        );
+        set_meta(self.ctx, &visit.id, |m| {
+            m.insert("work_done".into(), json!(true));
+            m.insert("problem".into(), json!(text));
+            m.insert("progress_paused".into(), json!({ "code": code, "detail": detail, "scope": place.scope }));
+            m.remove("scope");
+        })?;
+        Ok(true)
+    }
+
+    /// The last run let through before `current` that ended without a measurement: recorded as a
+    /// run without progress, which the allowance holds like any other.
+    fn unmeasured(&mut self, place: &Place, policy: &ProgressPolicy, node: &Node, current: &str) -> Result<()> {
+        let last: Option<String> = self
+            .ctx
+            .tx
+            .query_row(
+                "SELECT e.visit_id FROM progress_marks e JOIN visits v ON v.id = e.visit_id
+                  WHERE e.scope = ?1 AND e.epoch = ?2 AND e.kind = 'entry' AND e.visit_id != ?3 AND v.status = 'closed'
+                    AND NOT EXISTS (SELECT 1 FROM progress_marks i WHERE i.kind = 'iteration' AND i.visit_id = e.visit_id)
+                  ORDER BY e.seq DESC LIMIT 1",
+                params![place.scope, place.epoch, current],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(last) = last else { return Ok(()) };
         let since = last_correction(self.ctx, &place.scope, &place.epoch)?;
-        let epoch = measurements(self.ctx, &place.scope, &place.epoch, 0)?;
-        let round: Vec<Mark> = epoch.iter().filter(|m| m.seq > since).cloned().collect();
-        let (used, limit) = (runs_in_scope(self.ctx, &place.scope)?, ceiling(self.ctx, &place.scope, &policy)?);
-        let measured = measure(&policy, &vars);
-        let (verdict, code, detail) = judge(&policy, &measured, &round, &epoch, used, limit);
+        let round = measurements(self.ctx, &place.scope, &place.epoch, since)?;
+        let streak = 1 + round
+            .iter()
+            .rev()
+            .take_while(|r| matches!(r.verdict.as_str(), "repeated" | "no_progress" | "unmeasured"))
+            .count();
+        let (verdict, code, detail) = if streak as u32 > policy.allowance {
+            (
+                "stop",
+                "missing_measure",
+                format!(
+                    "{streak} run{} in a row ended without a measurement (it failed, was interrupted or closed by hand) or without progress",
+                    if streak == 1 { "" } else { "s" }
+                ),
+            )
+        } else {
+            ("unmeasured", "", format!("ended without a measurement ({streak} of the {} allowed)", policy.allowance))
+        };
+        let blank = Measured { fingerprint: String::new(), measure: None, unresolved: None, eligible: None };
         insert(
             self.ctx,
-            &place,
+            place,
             "iteration",
             self.item,
             node,
-            Some(&visit.id),
-            Some(&measured),
-            &verdict,
-            &code,
+            Some(&last),
+            Some(&blank),
+            verdict,
+            code,
             &detail,
             None,
             ENGINE_ACTOR,
@@ -569,7 +678,7 @@ pub fn resume(
     }
     let place = place(ctx, item, node, &policy, item.vars())?
         .map_err(|problem| AppError::invalid(format!("the scope cannot be told: {problem}")))?;
-    let Some((code, detail)) = paused(ctx, &place, &policy)? else {
+    let Some((code, detail)) = paused(ctx, &place, &policy, true)? else {
         return Err(AppError::conflict(format!("the loop of '{}' is not paused: there is nothing to correct", node.label())));
     };
     let used = runs_in_scope(ctx, &place.scope)?;
@@ -609,7 +718,7 @@ pub fn report(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Value> {
                 continue;
             }
         };
-        let paused = paused(ctx, &place, &policy)?;
+        let paused = paused(ctx, &place, &policy, true)?;
         let mut stmt = ctx.tx.prepare(
             "SELECT seq, epoch, kind, item_id, visit_id, measure, units, unresolved, eligible, verdict, code, detail, ceiling, actor, at
                FROM progress_marks WHERE scope = ?1 ORDER BY seq DESC LIMIT 200",

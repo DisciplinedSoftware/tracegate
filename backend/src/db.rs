@@ -482,7 +482,7 @@ CREATE TABLE IF NOT EXISTS progress_marks (
     id           TEXT NOT NULL UNIQUE,
     scope        TEXT NOT NULL,
     epoch        TEXT NOT NULL,
-    kind         TEXT NOT NULL CHECK (kind IN ('baseline', 'iteration', 'correction', 'epoch')),
+    kind         TEXT NOT NULL CHECK (kind IN ('entry', 'baseline', 'iteration', 'correction', 'epoch')),
     item_id      TEXT NOT NULL,
     node_id      TEXT NOT NULL,
     visit_id     TEXT,
@@ -493,7 +493,7 @@ CREATE TABLE IF NOT EXISTS progress_marks (
     eligible     INTEGER,
     fingerprint  TEXT NOT NULL DEFAULT '',   -- digest of the declared state and the measure
     inputs       TEXT NOT NULL DEFAULT '',   -- digest of the declared inputs when this was written
-    verdict      TEXT NOT NULL DEFAULT '',   -- progress, no_progress, repeated, finished, stop
+    verdict      TEXT NOT NULL DEFAULT '',   -- progress, no_progress, repeated, unmeasured, finished, stop
     code         TEXT NOT NULL DEFAULT '',   -- why it stopped
     detail       TEXT NOT NULL DEFAULT '',
     ceiling      INTEGER,                    -- a correction that raises the ceiling
@@ -502,6 +502,7 @@ CREATE TABLE IF NOT EXISTS progress_marks (
 );
 CREATE INDEX IF NOT EXISTS progress_marks_scope ON progress_marks(scope, epoch, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS progress_marks_one_per_run ON progress_marks(visit_id) WHERE kind = 'iteration';
+CREATE UNIQUE INDEX IF NOT EXISTS progress_marks_one_entry ON progress_marks(visit_id) WHERE kind = 'entry';
 CREATE TRIGGER IF NOT EXISTS progress_marks_kept BEFORE DELETE ON progress_marks
 BEGIN SELECT RAISE(ABORT, 'progress marks are never deleted'); END;
 CREATE TRIGGER IF NOT EXISTS progress_marks_fixed BEFORE UPDATE ON progress_marks

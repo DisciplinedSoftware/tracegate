@@ -1219,7 +1219,10 @@ impl<'a> Run<'a> {
             return self.problem(visit, problem);
         }
         // One run of a loop's action that completed by itself: measured once, whatever retries it took.
-        self.progress_mark(visit, node)?;
+        // A measurement that stops the loop holds the run here.
+        if self.progress_mark(visit, node)? {
+            return Ok(());
+        }
         if visit.is_instance() {
             return self.close(&visit.id, &[], ENGINE);
         }
@@ -3328,7 +3331,24 @@ fn resolve<'g>(graph: &'g Graph, outs: &[&'g Edge], wanted: &str) -> Result<&'g 
 }
 
 /// Sets item variables. A `null` value removes the variable.
+/// Variables set on the item from outside (a person, an outside caller): recorded as such, so that
+/// the progress checks of its loops can tell new inputs from what a loop wrote itself.
 pub fn merge_variables(ctx: &Ctx, item: &mut Item, variables: &Vars) -> Result<()> {
+    if !variables.is_empty() {
+        if !item.metadata.is_object() {
+            item.metadata = json!({});
+        }
+        let at = now();
+        if let Some(m) = item.metadata.as_object_mut() {
+            let changed = m.entry("changed_from_outside").or_insert_with(|| json!({}));
+            if let Some(changed) = changed.as_object_mut() {
+                for name in variables.keys() {
+                    changed.insert(name.clone(), json!(at));
+                }
+            }
+        }
+        ctx.tx.execute("UPDATE items SET metadata = ?2 WHERE id = ?1", params![item.id, item.metadata.to_string()])?;
+    }
     merge_into(ctx, item, None, variables)
 }
 

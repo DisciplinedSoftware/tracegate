@@ -98,7 +98,7 @@ pub fn ops() -> Vec<Op> {
             "progress_resume",
             "POST",
             "/items/{item_id}/progress/resume",
-            "Let a loop that its progress check paused go on, after a correction: `reason` says what was corrected and is kept with the loop's history; comparisons start afresh from here. A loop that reached its ceiling needs a higher `ceiling`. Checking again, retrying or starting the state by hand does not lift such a pause; this, or a change of the loop's declared inputs from outside it, does.",
+            "Let a loop that its progress check paused go on, after a correction: `reason` says what was corrected and is kept with the loop's history; runs without progress are counted anew from here, and repeated states are looked for from here (the measure is still judged against the best of its epoch). A loop that reached its ceiling needs a higher `ceiling`. Checking again, retrying or starting the state by hand does not lift such a pause; this, or a change of the loop's declared inputs from outside it, does.",
             progress_resume,
         ),
         op(

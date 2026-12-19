@@ -7,6 +7,7 @@ const VERDICT: Record<string, string> = {
   progress: "progress",
   no_progress: "no progress",
   repeated: "unchanged",
+  unmeasured: "not measured",
   finished: "finished",
   stop: "stopped",
 };
@@ -36,11 +37,23 @@ export function ProgressChecks(props: { item: ItemView; actor: string; onDone: (
   const report = useQuery({ queryKey: ["progress", item.id, item.updated_at], queryFn: () => api.itemProgress(item.id) });
   const loops = report.data?.loops ?? [];
   if (loops.length === 0) return null;
+  // In a strict process the Mandatory checks panel says why an end is held; otherwise it is said here.
+  const gates = item.gates && !item.gates.strict ? item.gates : undefined;
   return (
     <section className="progress-checks" aria-label="Progress checks">
       <h4>
         <Icon name="check" size={13} /> Progress checks
       </h4>
+      {gates?.held.map((h) => (
+        <p key={h.visit_id} className="held small">
+          <strong>{h.node_name}</strong> is held: {h.why.join("; ")}
+        </p>
+      ))}
+      {(gates?.unfinished ?? []).length > 0 && (
+        <p className="held small">
+          <strong>Not completed</strong>: nothing is left open, but {(gates?.unfinished ?? []).join("; ")}
+        </p>
+      )}
       {loops.map((l) => (
         <LoopCard key={l.node_id} loop={l} item={item} actor={actor} onDone={onDone} />
       ))}
@@ -70,7 +83,8 @@ function LoopCard(props: { loop: ProgressLoop; item: ItemView; actor: string; on
       </p>
     );
   }
-  const marks = loop.marks ?? [];
+  // Each run let through also leaves an entry mark, for the ceiling: not shown.
+  const marks = (loop.marks ?? []).filter((m) => m.kind !== "entry");
   return (
     <div className={`loop-card ${loop.paused ? "paused" : ""}`}>
       <p className="small">

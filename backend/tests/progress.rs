@@ -167,14 +167,16 @@ fn a_stalled_loop_pauses_and_nothing_but_a_correction_lets_it_go_on() {
     assert!(!fix(&app, json!({})), "the third run in a row without change is not handed out");
     assert_eq!(paused_code(&app, &id), "repeated");
     let now = run(&app, "item_get", json!({ "item_id": id }));
-    assert!(now.to_string().contains("Paused by its progress check"), "{}", now["tracking"]);
+    assert!(now.to_string().contains("Stopped by its progress check"), "{}", now["tracking"]);
     let before = iterations(&app, &id);
 
-    // Checking again, or closing the paused state by hand to go round once more, lifts nothing.
+    // Checking again lifts nothing; closing the held run by hand only goes round to the paused action.
     run(&app, "item_advance", json!({ "item_id": id }));
     assert!(!fix(&app, json!({})));
+    assert_eq!(run(&app, "item_get", json!({ "item_id": id }))["tracking"]["current"][0]["node_id"], "fix");
     run(&app, "state_close", json!({ "item_id": id, "node_id": "fix" }));
-    run(&app, "state_close", json!({ "item_id": id, "node_id": "more", "outcome": "again" }));
+    let back = run(&app, "item_get", json!({ "item_id": id }));
+    assert!(back.to_string().contains("Paused by its progress check"), "{}", back["tracking"]);
     assert!(!fix(&app, json!({})), "back at the action: still paused");
     assert_eq!(iterations(&app, &id), before, "a run closed by hand is no measurement");
     assert_eq!(paused_code(&app, &id), "repeated");
@@ -245,12 +247,18 @@ fn an_outstanding_refusal_is_neither_eligible_work_nor_done() {
     assert!(progress(&app, &id)["paused"]["detail"].as_str().unwrap().contains("u3"));
 
     // Taken out of the loop by hand, it still does not end: the partial success is kept, not completed.
+    // The stopped run is held: what follows the loop does not run.
+    let held = run(&app, "item_get", json!({ "item_id": id }));
+    assert_eq!(held["tracking"]["current"][0]["node_id"], "fix", "{}", held["tracking"]);
+    run(&app, "item_update", json!({ "item_id": id, "variables": { "fix": { "more": false } } }));
     run(&app, "state_close", json!({ "item_id": id, "node_id": "fix" }));
-    run(&app, "state_close", json!({ "item_id": id, "node_id": "more", "outcome": "done" }));
     let now = run(&app, "item_get", json!({ "item_id": id }));
     assert_ne!(now["status"], "completed");
     let gates = run(&app, "item_gates", json!({ "item_id": id }));
     assert!(gates["held"].to_string().contains("leaves 1 unresolved (u3)"), "{gates} {} {}", now["tracking"], now["status"]);
+    // Nor can a person start or close the held end by hand.
+    assert!(fails(&app, "state_start", json!({ "item_id": id, "node_id": "end" })).contains("unresolved"));
+    fails(&app, "state_close", json!({ "item_id": id, "node_id": "end" }));
     let accepted =
         progress(&app, &id)["marks"].as_array().unwrap().iter().find(|m| m["kind"] == "iteration").unwrap()["units"].clone();
     assert_eq!(accepted, json!(["u1", "u2"]));
@@ -388,4 +396,217 @@ fn a_progress_check_that_could_not_work_is_refused() {
         "{ id: more, kind: \"bpmn:exclusiveGateway\", name: More?, data: { progress: { measure: fix.remaining, ceiling: 3 } } }",
     );
     assert!(fails(&app, "process_create", json!({ "source": on_gate })).contains("does no work"));
+}
+
+#[test]
+fn runs_that_never_complete_by_themselves_are_counted_too() {
+    let app = App::temporary().unwrap();
+    // The command always fails, and an error boundary sends it round again: no run is ever measured.
+    let source = r#"
+name: Failing
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: fix
+    kind: "bpmn:task"
+    name: Fix
+    run: { command: ./fix }
+    data: { progress: { measure: fix.remaining, allowance: 1, ceiling: 100 } }
+  - { id: caught, kind: "bpmn:boundaryEvent", attached_to: fix, data: { event_type: error } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: fix }
+  - { from: fix, to: end }
+  - { from: caught, to: fix }
+"#;
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "f", "variables": {} }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut runs = 0;
+    loop {
+        let job = claim(&app);
+        if job.is_null() {
+            break;
+        }
+        run(&app, "job_fail", json!({ "job_id": job["id"], "token": job["token"], "error": "broken", "error_code": "E1" }));
+        runs += 1;
+        assert!(runs < 20, "the loop never stopped");
+    }
+    assert_eq!(runs, 2, "the allowance of one run without a measurement, then a pause");
+    assert_eq!(paused_code(&app, &id), "missing_measure");
+}
+
+#[test]
+fn a_called_process_goes_round_a_thousand_times_and_pauses_when_it_stalls() {
+    let app = App::temporary().unwrap();
+    run(
+        &app,
+        "process_create",
+        json!({ "source": "name: Unit\nnodes:\n  - { id: start, kind: \"bpmn:startEvent\" }\n  - { id: work, kind: \"bpmn:task\", name: Work, run: { command: ./work } }\n  - { id: end, kind: \"bpmn:endEvent\" }\nedges:\n  - { from: start, to: work }\n  - { from: work, to: end }\n" }),
+    );
+    let source = r#"
+name: Units
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: each
+    kind: "bpmn:callActivity"
+    name: Next unit
+    data: { called_process: Unit, progress: { measure: each.variables.work.remaining, state: [each.variables.work.remaining], ceiling: 5000 } }
+  - { id: more, kind: "bpmn:exclusiveGateway" }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: each }
+  - { from: each, to: more }
+  - { id: again, from: more, to: each, condition: "each.variables.work.remaining > 0" }
+  - { id: done, from: more, to: end }
+"#;
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "units", "variables": {} }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rounds = 1001;
+    for left in (0..rounds).rev() {
+        let job = claim(&app);
+        assert_eq!(
+            job["node"]["id"],
+            "work",
+            "at {left}: {}",
+            run(&app, "item_get", json!({ "item_id": id }))["tracking"]["problems"]
+        );
+        run(
+            &app,
+            "job_complete",
+            json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0, "output": { "remaining": left } }),
+        );
+    }
+    assert_eq!(run(&app, "item_get", json!({ "item_id": id }))["status"], "completed");
+    assert_eq!(progress(&app, &id)["runs"], rounds);
+
+    // The same loop, stalled: it pauses at the call, and sends out no more items.
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "stuck", "variables": {} }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..2 {
+        let job = claim(&app);
+        run(
+            &app,
+            "job_complete",
+            json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0, "output": { "remaining": 7 } }),
+        );
+    }
+    assert!(claim(&app).is_null());
+    assert_eq!(paused_code(&app, &id), "repeated");
+}
+
+#[test]
+fn an_embedded_sub_process_is_measured_as_one_run() {
+    let app = App::temporary().unwrap();
+    let source = r#"
+name: Rounds
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: round
+    kind: "bpmn:subProcess"
+    name: One round
+    data: { progress: { measure: round_left, state: [round_left], ceiling: 100 } }
+  - { id: r_start, kind: "bpmn:startEvent", parent: round }
+  - { id: work, kind: "bpmn:task", name: Work, parent: round, run: { command: ./work }, data: { output: { round_left: work.remaining } } }
+  - { id: r_end, kind: "bpmn:endEvent", parent: round }
+  - { id: more, kind: "bpmn:exclusiveGateway" }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: round }
+  - { from: r_start, to: work }
+  - { from: work, to: r_end }
+  - { from: round, to: more }
+  - { id: again, from: more, to: round, condition: "round_left > 0" }
+  - { id: done, from: more, to: end }
+"#;
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "r", "variables": {} }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for left in [3, 3] {
+        let job = claim(&app);
+        assert_eq!(job["node"]["id"], "work", "{}", run(&app, "item_get", json!({ "item_id": id }))["tracking"]["problems"]);
+        run(
+            &app,
+            "job_complete",
+            json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0, "output": { "remaining": left } }),
+        );
+    }
+    assert!(claim(&app).is_null(), "the second round changed nothing: paused");
+    assert_eq!(paused_code(&app, &id), "repeated");
+    assert_eq!(iterations(&app, &id), 2);
+}
+
+#[test]
+fn a_stopped_loop_does_not_let_the_item_run_on_past_it() {
+    let app = App::temporary().unwrap();
+    let source = r#"
+name: Then publish
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: fix
+    kind: "bpmn:task"
+    name: Fix
+    run: { command: ./fix }
+    data: { progress: { measure: fix.accepted, direction: increase, eligible: fix.eligible, unresolved: fix.unresolved, ceiling: 100 } }
+  - { id: more, kind: "bpmn:exclusiveGateway" }
+  - { id: publish, kind: "bpmn:task", name: Publish, run: { command: ./publish } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: fix }
+  - { from: fix, to: more }
+  - { id: again, from: more, to: fix, condition: "fix.more" }
+  - { id: out, from: more, to: publish }
+  - { from: publish, to: end }
+"#;
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "p", "variables": {} }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(fix(&app, json!({ "accepted": ["u1"], "unresolved": ["u2"], "eligible": [], "more": false })));
+    assert!(claim(&app).is_null(), "publish is not handed out: the loop stopped with u2 unresolved");
+    assert_eq!(paused_code(&app, &id), "no_eligible_work");
+    assert_eq!(run(&app, "item_get", json!({ "item_id": id }))["tracking"]["current"][0]["node_id"], "fix");
+}
+
+#[test]
+fn another_step_of_the_loop_writing_an_input_starts_no_epoch() {
+    let app = App::temporary().unwrap();
+    let source = r#"
+name: Bumping
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: fix
+    kind: "bpmn:task"
+    name: Fix
+    run: { command: ./fix }
+    data: { progress: { measure: fix.remaining, state: [fix.remaining], inputs: [rev], ceiling: 100 } }
+  - { id: bump, kind: "bpmn:task", name: Bump, data: { task_type: script, set: { rev: "rev + 1" } } }
+  - { id: more, kind: "bpmn:exclusiveGateway" }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: fix }
+  - { from: fix, to: bump }
+  - { from: bump, to: more }
+  - { id: again, from: more, to: fix, condition: "fix.more" }
+  - { id: done, from: more, to: end }
+"#;
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "b", "variables": { "rev": 1 } }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(fix(&app, json!({ "remaining": 4, "more": true })));
+    assert!(fix(&app, json!({ "remaining": 4, "more": true })));
+    assert!(!fix(&app, json!({})), "the step that bumps rev each round does not renew the check");
+    assert_eq!(paused_code(&app, &id), "repeated");
+    assert!(!progress(&app, &id)["marks"].as_array().unwrap().iter().any(|m| m["kind"] == "epoch"));
 }
