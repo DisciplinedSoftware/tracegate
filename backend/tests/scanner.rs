@@ -51,7 +51,9 @@ fn shapes_words_and_random_strings_are_found_each_by_its_own_rule() {
     // The usual shape of a credential.
     assert_eq!(kinds(&scan("x", "key AKIAIOSFODNN7EXAMPLE here")), ["AWS access key"]);
     // A value announced by a word.
-    for text in [r#"{"password":"hunter2hunter"}"#, "token: abcdefgh123", "auth_token=zzzzzzzz9", "Authorization: abcdefghijklmnop"] {
+    for text in
+        [r#"{"password":"hunter2hunter"}"#, "token: abcdefgh123", "auth_token=zzzzzzzz9", "Authorization: abcdefghijklmnop"]
+    {
         let found = scan("x", text);
         assert!(!found.is_empty(), "{text}");
         assert!(kinds(&found).iter().all(|k| k.contains("value")), "{text}: {found:?}");

@@ -138,7 +138,10 @@ impl Known {
             let mut h = roll(&bytes[..len]);
             for start in 0..=bytes.len() - len {
                 if start > 0 {
-                    h = h.wrapping_sub((bytes[start - 1] as u64 + 1).wrapping_mul(top)).wrapping_mul(BASE).wrapping_add(bytes[start + len - 1] as u64 + 1);
+                    h = h
+                        .wrapping_sub((bytes[start - 1] as u64 + 1).wrapping_mul(top))
+                        .wrapping_mul(BASE)
+                        .wrapping_add(bytes[start + len - 1] as u64 + 1);
                 }
                 if secrets.iter().any(|(r, sha)| *r == h && sha256_bytes(&bytes[start..start + len]) == *sha) {
                     out.push((start, start + len));
@@ -187,10 +190,13 @@ fn entropy(s: &str) -> f64 {
         *counts.entry(c).or_insert(0usize) += 1;
     }
     let n = s.chars().count() as f64;
-    counts.values().map(|&c| {
-        let p = c as f64 / n;
-        -p * p.log2()
-    }).sum()
+    counts
+        .values()
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
 }
 
 /// A string that looks generated: long, of letters of both cases and digits, spread out as random

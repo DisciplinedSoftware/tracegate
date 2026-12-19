@@ -308,7 +308,13 @@ impl Board {
         let mut stmt = ctx.tx.prepare("SELECT name, slots FROM capacity_pools")?;
         let limits = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         drop(stmt);
-        Ok(Board { holds: holds_in_force(ctx)?, limits, reserved_keys: HashMap::new(), reserved_pools: HashMap::new(), for_project: None })
+        Ok(Board {
+            holds: holds_in_force(ctx)?,
+            limits,
+            reserved_keys: HashMap::new(),
+            reserved_pools: HashMap::new(),
+            for_project: None,
+        })
     }
 
     /// Who holds or wants something, as the reasons say it: by name, unless the reasons are for
@@ -348,7 +354,10 @@ impl Board {
             for (reserved, (mode, by, project)) in self.reserved_keys.iter().filter(|(k, _)| overlaps(k, key)) {
                 if wants_write || mode == "write" {
                     out.push((
-                        format!("{reserved} is wanted first ({mode}) by {}, which has waited longer", self.who(project, format!("'{by}'"))),
+                        format!(
+                            "{reserved} is wanted first ({mode}) by {}, which has waited longer",
+                            self.who(project, format!("'{by}'"))
+                        ),
                         key.to_string(),
                     ));
                 }
@@ -369,7 +378,10 @@ impl Board {
             if own < amount
                 && let Some((by, project)) = self.reserved_pools.get(pool.as_str())
             {
-                out.push((format!("'{pool}' is wanted first by {}, which has waited longer", self.who(project, format!("'{by}'"))), key.clone()));
+                out.push((
+                    format!("'{pool}' is wanted first by {}, which has waited longer", self.who(project, format!("'{by}'"))),
+                    key.clone(),
+                ));
             }
         }
         out
@@ -669,10 +681,13 @@ pub fn published(ctx: &Ctx, project_id: &str) -> Result<std::collections::BTreeM
             board.reserve(&c, &blockers);
         }
         if c.project_id == project_id {
-            waiting.push((c.item_id.clone(), json!({
-                "kind": c.kind, "node_id": c.node_id, "node_name": c.node_name, "position": position, "since": c.created_at,
-                "waits_for": blockers.iter().map(|(why, _)| why.clone()).collect::<Vec<_>>(),
-            })));
+            waiting.push((
+                c.item_id.clone(),
+                json!({
+                    "kind": c.kind, "node_id": c.node_id, "node_name": c.node_name, "position": position, "since": c.created_at,
+                    "waits_for": blockers.iter().map(|(why, _)| why.clone()).collect::<Vec<_>>(),
+                }),
+            ));
         }
     }
     for (item, w) in waiting {
