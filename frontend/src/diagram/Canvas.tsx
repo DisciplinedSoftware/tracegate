@@ -1,3 +1,4 @@
+import type { StepMark } from "../execution/stepMarks";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   Background,
@@ -46,6 +47,8 @@ interface Props {
   focus?: string | null;
   /** View state only: steps chosen together (to group them). */
   chosen?: Set<string>;
+  /** Track mode: what each step says beyond where the item is (stepMarks), by node id. */
+  marks?: Record<string, StepMark[]>;
 }
 
 const nodeTypes = { tg: TgNodeView };
@@ -127,7 +130,7 @@ function Palette({ meta, onAdd }: { meta: Meta; onAdd: (kind: NodeKind) => void 
 }
 
 function Inner(props: Props) {
-  const { meta, resolved, mode, tracking, attachments, occupancy, selection, onSelect, onChange, collapsed, focus, chosen } = props;
+  const { meta, resolved, mode, tracking, attachments, occupancy, selection, onSelect, onChange, collapsed, focus, chosen, marks } = props;
   const flow = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
   const editable = mode === "edit" && !!onChange;
@@ -237,6 +240,7 @@ function Inner(props: Props) {
             width,
             height,
             track: tracking?.nodes[n.id],
+            marks: marks?.[n.id],
             notes: a ? a.process_notes + a.item_notes : 0,
             documents: a ? a.process_documents + a.item_documents : 0,
             occupants: occupancy?.[n.id] ?? [],
@@ -257,7 +261,7 @@ function Inner(props: Props) {
           },
         };
       });
-  }, [graph, kinds, attachments, selection, editable, resolved, mode, tracking, occupancy, who, drawing, collapsed, focus, chosen]);
+  }, [graph, kinds, attachments, selection, editable, resolved, mode, tracking, occupancy, who, drawing, collapsed, focus, chosen, marks]);
 
   const edges: TgEdge[] = useMemo(
     () =>

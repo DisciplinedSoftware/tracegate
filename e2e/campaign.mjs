@@ -134,6 +134,19 @@ await retried.getByText("Flaky check").waitFor();
 await retried.getByRole("link", { name: "ship 1" }).click();
 await page.waitForURL((u) => u.pathname === `/items/${run.id}` && u.searchParams.has("visit"));
 await page.getByRole("table", { name: "States" }).locator('[aria-selected="true"]').waitFor();
+// The diagram of the run says what the viewer says: the flow not taken is dashed, the mandatory
+// checks say where they stand (the same rule, stepMarks, on both sides).
+const flowNotTaken = page.locator('.react-flow__edge[data-id="to_audit"] path.tg-edge');
+// A straight horizontal line has no height: Playwright calls it hidden, so wait for it to be there.
+await flowNotTaken.waitFor({ state: "attached" });
+assert.match(await flowNotTaken.getAttribute("class"), /not-taken/, "the flow to the audit was not taken");
+assert.doesNotMatch(await page.locator('.react-flow__edge[data-id="to_units"] path.tg-edge').getAttribute("class"), /not-taken/);
+assert.equal(await page.locator('.react-flow__edge[data-id="to_audit"] title').textContent(), "Not taken");
+const says = (id) => page.locator(`.react-flow__node[data-id="${id}"] .tg-node`).getAttribute("aria-description");
+await page.waitForFunction(() => !!document.querySelector('.react-flow__node[data-id="flaky"] .tg-node[aria-description]'));
+const desktopMarks = { flaky: await says("flaky"), steady: await says("steady"), audit: await says("audit") };
+assert.equal(desktopMarks.flaky, "⚑ mandatory: accepted");
+assert.equal(await page.locator('.react-flow__node[data-id="flaky"] .badge.mark-mandatory').getAttribute("title"), "⚑ mandatory: accepted");
 await page.goto(`${base}/campaigns?campaign=${spring.id}`);
 await page.getByLabel("Coverage").filter({ hasText: "2 of 2 (100%)" }).waitFor();
 assert.equal(await ship1.getByLabel("Not applicable (alternative not taken): 1").count(), 1);
@@ -166,6 +179,12 @@ await published.getByLabel("Accepted: 2").last().click();
 await published.getByRole("list", { name: "What makes Accepted" }).getByRole("button", { name: "ship 1" }).first().click();
 await viewer.waitForFunction((want) => location.search.includes(want), `item=${run.id}`);
 await viewer.getByRole("table", { name: "History" }).waitFor();
+// The same marks on the same steps as on the desktop.
+for (const [id, text] of Object.entries(desktopMarks)) {
+  const name = { flaky: "Flaky check", steady: "Steady check", audit: "Audit" }[id];
+  assert.equal(await viewer.locator(`g[aria-label^="${name}"]`).getAttribute("aria-description"), text, `${name} says the same in the viewer`);
+}
+assert.ok((await viewer.locator("polyline title").filter({ hasText: "Not taken" }).count()) >= 1);
 // The whole project's runs are there too.
 await viewer.getByRole("button", { name: "All runs" }).click();
 await viewer.getByLabel("Coverage").filter({ hasText: "2 of 2 (100%)" }).waitFor();

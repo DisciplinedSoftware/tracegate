@@ -1,3 +1,4 @@
+import type { StepMark } from "../execution/stepMarks";
 import { memo, type CSSProperties, type ReactNode } from "react";
 import { Handle, NodeResizer, Position, type Node, type NodeProps } from "@xyflow/react";
 import type { GNode, Job, NodeKind, NodeTrack, Occupant, Performer, Place, Resolved } from "../api";
@@ -16,6 +17,8 @@ export type TgNodeData = {
   height: number;
   /** Track mode: how the item relates to this node. Undefined = never entered. */
   track?: NodeTrack;
+  /** Track mode: what the step says beyond where the item is (the same marks as the viewer's). */
+  marks?: StepMark[];
   notes: number;
   documents: number;
   occupants: Occupant[];
@@ -624,7 +627,12 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
     return { left: place.x, top: place.y, right: "auto", bottom: "auto", transform: `translate(${hang(place.anchor).shift})` };
   };
   return (
-    <div className={classes} style={{ width: w, height: h }} title={node.description || undefined}>
+    <div
+      className={classes}
+      style={{ width: w, height: h }}
+      title={node.description || undefined}
+      aria-description={mode === "track" && data.marks?.length ? data.marks.map((m) => m.text).join("; ") : undefined}
+    >
       {(isLane || expanded) && mode === "edit" && <NodeResizer isVisible={selected} minWidth={isLane ? 200 : 160} minHeight={100} />}
       {state === "active" && <span className="pulse" />}
       <svg width={w} height={h} className="outline">
@@ -709,6 +717,15 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
             <Icon name="stop" size={10} />
           </Badge>
         )}
+        {/* What the other badges do not say already: a mandatory check, a paused loop, a request outside. */}
+        {mode === "track" &&
+          (data.marks ?? [])
+            .filter((m) => m.kind === "mandatory" || m.kind === "paused" || m.kind === "request")
+            .map((m) => (
+              <Badge key={m.text} className={`mark mark-${m.kind}`} title={m.text}>
+                {m.kind === "mandatory" ? "⚑" : m.kind === "paused" ? "⏸" : "↗"} {m.short}
+              </Badge>
+            ))}
         {state === "armed" && (
           <Badge className="state-armed" title={data.armed ?? ""}>
             <Icon name={eventType(node) === "timer" ? "clock" : "mail"} size={10} />

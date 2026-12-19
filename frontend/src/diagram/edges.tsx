@@ -127,6 +127,8 @@ export const TgEdgeView = memo(function TgEdgeView(props: EdgeProps<TgEdge>) {
   };
   const width: Record<string, number> = { "vsm:push": 4, "vsm:shipment": 5, "vsm:pull": 2.4 };
   const strokeWidth = (width[edge.kind] ?? 1.6) + (traversed ? 1.6 : 0) + (selected ? 0.6 : 0);
+  // Following an item: a flow it never took is drawn faint and dashed (as the viewer draws it).
+  const notTaken = mode === "track" && !traversed && (edge.kind === "bpmn:sequenceFlow" || edge.kind.startsWith("vsm:"));
 
   const name = edge.name ?? "";
   const text = [name, traversed && count > 1 ? `×${count}` : ""].filter(Boolean).join(" ");
@@ -154,12 +156,13 @@ export const TgEdgeView = memo(function TgEdgeView(props: EdgeProps<TgEdge>) {
 
   return (
     <>
+      {mode === "track" && <title>{notTaken ? "Not taken" : `Taken ${count} time${count === 1 ? "" : "s"}`}</title>}
       <BaseEdge
         path={path}
         markerEnd={markerEnd}
         interactionWidth={18}
-        className={`tg-edge ${kindClass}`}
-        style={{ stroke: color, strokeWidth, strokeDasharray: dash[edge.kind] }}
+        className={`tg-edge ${kindClass}${notTaken ? " not-taken" : ""}`}
+        style={{ stroke: color, strokeWidth, strokeDasharray: notTaken ? "5 4" : dash[edge.kind] }}
       />
       {data.isDefault && <path className="tg-edge-default" d={defaultMark(sourcePosition, drawn ? drawn[0][0] : sourceX, drawn ? drawn[0][1] : sourceY)} style={{ stroke: color }} />}
       {(text || condition) && (

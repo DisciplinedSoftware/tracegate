@@ -756,3 +756,7 @@ ul.plain { padding-left: 18px; margin: 4px 0; }
 /* The audit log: details are data, kept on one line each and cut to the room they have. */
 .audit-log .audit-detail { max-width: 36rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono, monospace); font-size: 0.85em; }
 .audit-log > .btn { margin-top: 0.5rem; }
+/* A flow the item never took, in the legend: faint and dashed, as on the diagram. */
+.swatch.not-taken { border: none; border-top: 2px dashed #b6bcc8; border-radius: 0; height: 0; margin-top: 6px; }
+.badge.mark { background: var(--warn-soft, #fff4e5); color: var(--ink, #1d2939); }
+.badge.mark-mandatory { background: color-mix(in srgb, var(--accent) 12%, white); }

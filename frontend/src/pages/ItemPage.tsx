@@ -1,3 +1,4 @@
+import { stepMarks } from "../execution/stepMarks";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -34,6 +35,12 @@ export function ItemPage() {
     queryKey: ["process", processId],
     queryFn: () => api.process(processId!),
     enabled: !!processId,
+  });
+  // Paused loops, for the marks on the diagram (the same query as the progress panel's).
+  const progress = useQuery({
+    queryKey: ["progress", itemId, item.data?.updated_at],
+    queryFn: () => api.itemProgress(itemId),
+    enabled: !!item.data,
   });
   const [selection, setSelection] = useState<Selection | null>(null);
   // `?visit=` links to one state of the item: the path of states from the top level to it.
@@ -145,6 +152,7 @@ export function ItemPage() {
             attachments={it.attachments}
             selection={selection}
             onSelect={setSelection}
+            marks={stepMarks({ gates: it.gates?.gates, waiting: t.waiting, loops: progress.data?.loops, jobs: t.jobs, external: it.external_requests })}
           />
           <div className="legend" aria-label="Legend">
             <span><i className="swatch current" /> current state</span>
@@ -152,6 +160,8 @@ export function ItemPage() {
             <span><i className="swatch pending" /> awaiting manual start</span>
             <span><i className="swatch done" /> traversed path</span>
             <span><i className="swatch todo" /> not reached</span>
+            <span><i className="swatch not-taken" /> flow not taken</span>
+            <span>⚑ mandatory check · ⏸ loop paused · ↗ request outside</span>
             <span><Icon name="person" size={12} /> done by a person</span>
             <span><Icon name="gear" size={12} /> run by a worker</span>
             <span><Icon name="external" size={12} /> done outside</span>

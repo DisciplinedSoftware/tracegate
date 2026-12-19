@@ -7,6 +7,7 @@ import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "r
 import { createRoot } from "react-dom/client";
 import "../app.css";
 import "./viewer.css";
+import { markTexts, stepMarks } from "../execution/stepMarks";
 import { StepTree, type Cursor, type StepPage, type StepRow } from "../execution/StepTree";
 
 interface Entry {
@@ -704,18 +705,16 @@ function ItemView(props: {
   );
   const visited = new Set(Object.entries(state?.tracking.nodes ?? {}).filter(([, t]) => t.visits > 0).map(([n]) => n));
   const current = new Set((state?.tracking.current ?? []).map((v) => v.node_id));
-  // What each step says, in words: mandatory checks, waiting, paused loops, runs, outside requests.
-  const marks: Record<string, string[]> = {};
-  const mark = (node: string | undefined, text: string) => {
-    if (node) (marks[node] ??= []).push(text);
-  };
-  for (const g of gates?.gates ?? []) if (g.mandatory) mark(g.node_id, `⚑ mandatory: ${g.state}`);
-  for (const w of state?.tracking.waiting ?? []) mark(w.node_id, "⏳ waiting");
-  for (const l of progress?.loops ?? []) if (l.paused) mark(l.node_id, `⏸ paused: ${l.paused.detail}`);
-  // Runs and outside requests still under way, and runs that failed; finished ones say nothing.
-  for (const [node, j] of Object.entries(state?.tracking.jobs ?? {})) if (["queued", "running", "failed"].includes(j.status)) mark(node, `⚙ run ${j.status}`);
-  for (const r of (external ?? []) as { node_id?: string; status?: string }[])
-    if (r.status && ["pending", "claimed", "running"].includes(r.status)) mark(r.node_id, `↗ request ${r.status}`);
+  // What each step says, in words: the same rule as the desktop's (stepMarks).
+  const marks = markTexts(
+    stepMarks({
+      gates: gates?.gates,
+      waiting: state?.tracking.waiting,
+      loops: progress?.loops,
+      jobs: state?.tracking.jobs,
+      external: (external ?? []) as { node_id?: string; status?: string }[],
+    }),
+  );
   if (!state) return <p className="muted">Loading…</p>;
   return (
     <div>
