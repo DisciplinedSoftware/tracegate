@@ -698,8 +698,17 @@ pub fn revalidate(ctx: &Ctx, item: &mut Item, graph: &Graph, node_id: &str, acto
 
 /// Refuses to start or close a state that its obligations hold back.
 pub fn check_manual(ctx: &Ctx, item: &Item, graph: &Graph, visit: &Visit, closing: bool) -> Result<()> {
-    if !graph.is_strict() && !graph.has_termination() {
+    if !graph.is_strict() && !graph.has_progress() {
         return Ok(());
+    }
+    // The run a progress check stopped holds its result back: closed by hand, it would hand that
+    // result on to what follows the loop.
+    if closing && let Some(paused) = visit.meta.get("progress_paused") {
+        return Err(AppError::conflict(format!(
+            "'{}' cannot be closed by hand: its progress check stopped the loop ({}). Record a correction with a reason (progress_resume) to let it go on.",
+            visit.node_name,
+            paused["detail"].as_str().unwrap_or_default()
+        )));
     }
     if closing && let Some(blocked) = visit.meta.get("blocked") {
         let why: Vec<String> = blocked.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();

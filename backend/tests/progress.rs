@@ -170,14 +170,12 @@ fn a_stalled_loop_pauses_and_nothing_but_a_correction_lets_it_go_on() {
     assert!(now.to_string().contains("Stopped by its progress check"), "{}", now["tracking"]);
     let before = iterations(&app, &id);
 
-    // Checking again lifts nothing; closing the held run by hand only goes round to the paused action.
+    // Checking again lifts nothing, and the held run cannot be closed by hand.
     run(&app, "item_advance", json!({ "item_id": id }));
     assert!(!fix(&app, json!({})));
     assert_eq!(run(&app, "item_get", json!({ "item_id": id }))["tracking"]["current"][0]["node_id"], "fix");
-    run(&app, "state_close", json!({ "item_id": id, "node_id": "fix" }));
-    let back = run(&app, "item_get", json!({ "item_id": id }));
-    assert!(back.to_string().contains("Paused by its progress check"), "{}", back["tracking"]);
-    assert!(!fix(&app, json!({})), "back at the action: still paused");
+    assert!(fails(&app, "state_close", json!({ "item_id": id, "node_id": "fix" })).contains("progress_resume"));
+    assert!(!fix(&app, json!({})), "still paused");
     assert_eq!(iterations(&app, &id), before, "a run closed by hand is no measurement");
     assert_eq!(paused_code(&app, &id), "repeated");
 
@@ -246,12 +244,14 @@ fn an_outstanding_refusal_is_neither_eligible_work_nor_done() {
     assert_eq!(paused_code(&app, &id), "no_eligible_work");
     assert!(progress(&app, &id)["paused"]["detail"].as_str().unwrap().contains("u3"));
 
-    // Taken out of the loop by hand, it still does not end: the partial success is kept, not completed.
-    // The stopped run is held: what follows the loop does not run.
+    // The stopped run is held: what follows the loop does not run, and closing it by hand is refused.
     let held = run(&app, "item_get", json!({ "item_id": id }));
     assert_eq!(held["tracking"]["current"][0]["node_id"], "fix", "{}", held["tracking"]);
+    assert!(fails(&app, "state_close", json!({ "item_id": id, "node_id": "fix" })).contains("progress_resume"));
+    // A person lets it out of the loop, with a reason: it still does not end. The partial success
+    // is kept, not completed.
     run(&app, "item_update", json!({ "item_id": id, "variables": { "fix": { "more": false } } }));
-    run(&app, "state_close", json!({ "item_id": id, "node_id": "fix" }));
+    run(&app, "progress_resume", json!({ "item_id": id, "node_id": "fix", "reason": "u3 is refused upstream; stop here" }));
     let now = run(&app, "item_get", json!({ "item_id": id }));
     assert_ne!(now["status"], "completed");
     let gates = run(&app, "item_gates", json!({ "item_id": id }));
@@ -353,6 +353,8 @@ fn the_ceiling_holds_whatever_the_progress_and_only_a_higher_one_goes_past_it() 
     let (app, id) = setup("{ measure: fix.remaining, ceiling: 3 }", json!({}));
     assert!(fix(&app, json!({ "remaining": 10, "more": true })));
     assert!(fix(&app, json!({ "remaining": 9, "more": true })));
+    // The last run allowed is working: the loop is not paused yet.
+    assert!(progress(&app, &id)["paused"].is_null(), "{}", progress(&app, &id)["paused"]);
     assert!(fix(&app, json!({ "remaining": 8, "more": true })));
     assert!(!fix(&app, json!({})));
     assert_eq!(paused_code(&app, &id), "exhausted");
@@ -499,6 +501,16 @@ edges:
     }
     assert!(claim(&app).is_null());
     assert_eq!(paused_code(&app, &id), "repeated");
+    // Corrected, the held call goes on from where it stopped, and the next round finishes.
+    run(&app, "progress_resume", json!({ "item_id": id, "node_id": "each", "reason": "the unit was fixed by hand" }));
+    let job = claim(&app);
+    assert_eq!(job["node"]["id"], "work");
+    run(
+        &app,
+        "job_complete",
+        json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0, "output": { "remaining": 0 } }),
+    );
+    assert_eq!(run(&app, "item_get", json!({ "item_id": id }))["status"], "completed");
 }
 
 #[test]
@@ -542,6 +554,71 @@ edges:
     assert!(claim(&app).is_null(), "the second round changed nothing: paused");
     assert_eq!(paused_code(&app, &id), "repeated");
     assert_eq!(iterations(&app, &id), 2);
+    run(&app, "progress_resume", json!({ "item_id": id, "node_id": "round", "reason": "the worker was restarted" }));
+    let job = claim(&app);
+    assert_eq!(job["node"]["id"], "work", "{}", run(&app, "item_get", json!({ "item_id": id }))["tracking"]);
+    run(
+        &app,
+        "job_complete",
+        json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0, "output": { "remaining": 0 } }),
+    );
+    assert_eq!(run(&app, "item_get", json!({ "item_id": id }))["status"], "completed");
+    assert_eq!(iterations(&app, &id), 3);
+}
+
+#[test]
+fn a_held_mandatory_action_is_accepted_once_and_resumes_in_a_strict_process() {
+    let app = App::temporary().unwrap();
+    let source = r#"
+name: Strict fixing
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: fix
+    kind: "bpmn:task"
+    name: Fix
+    run: { command: ./fix, allow_failure: true, result: { version: 1, outcomes: { pass: { exit_codes: [0] } } } }
+    data: { mandatory: { accept: [pass] }, progress: { measure: fix.data.remaining, state: [fix.data.remaining], ceiling: 100 } }
+  - { id: more, kind: "bpmn:exclusiveGateway" }
+  - { id: end, kind: "bpmn:endEvent", data: { requires: [fix] } }
+edges:
+  - { from: start, to: fix }
+  - { from: fix, to: more }
+  - { id: again, from: more, to: fix, condition: "fix.data.remaining > 0" }
+  - { id: done, from: more, to: end }
+"#;
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "s", "variables": {} }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let complete = |app: &App, remaining: i64| {
+        let job = run(app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract"] }))["job"].clone();
+        assert_eq!(job["node"]["id"], "fix", "{job}");
+        run(
+            app,
+            "job_complete",
+            json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0,
+                    "result": { "tracegate_result": 1, "operation_id": job["operation_id"], "attempt_id": job["attempt_id"],
+                                "definition_digest": job["definition_digest"], "outcome": "pass", "data": { "remaining": remaining }, "evidence": [] } }),
+        );
+    };
+    let receipts = |app: &App| run(app, "item_gates", json!({ "item_id": id }))["receipts"].as_array().unwrap().len();
+    complete(&app, 2);
+    complete(&app, 2);
+    assert!(claim(&app).is_null());
+    assert_eq!(paused_code(&app, &id), "repeated");
+    let before = receipts(&app);
+    assert_eq!(before, 2, "one receipt per run");
+    run(&app, "progress_resume", json!({ "item_id": id, "node_id": "fix", "reason": "a stale cache was cleared" }));
+    assert_eq!(receipts(&app), before, "the held run is not accepted a second time");
+    complete(&app, 0);
+    assert_eq!(
+        run(&app, "item_get", json!({ "item_id": id }))["status"],
+        "completed",
+        "{}",
+        run(&app, "item_get", json!({ "item_id": id }))["tracking"]
+    );
+    assert_eq!(receipts(&app), before + 1);
 }
 
 #[test]
@@ -575,6 +652,9 @@ edges:
     assert!(claim(&app).is_null(), "publish is not handed out: the loop stopped with u2 unresolved");
     assert_eq!(paused_code(&app, &id), "no_eligible_work");
     assert_eq!(run(&app, "item_get", json!({ "item_id": id }))["tracking"]["current"][0]["node_id"], "fix");
+    // Not even by closing the held run by hand.
+    assert!(fails(&app, "state_close", json!({ "item_id": id, "node_id": "fix" })).contains("progress_resume"));
+    assert!(claim(&app).is_null(), "publish is still not handed out");
 }
 
 #[test]

@@ -179,6 +179,18 @@ fn measurements(ctx: &Ctx, scope: &str, epoch: &str, since: i64) -> Result<Vec<M
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Whether a run the scope let through is still working (entered, not yet measured nor ended):
+/// the ceiling it reached pauses the loop only once that run is over.
+fn running(ctx: &Ctx, scope: &str) -> Result<bool> {
+    Ok(ctx.tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM progress_marks e JOIN visits v ON v.id = e.visit_id
+                          WHERE e.scope = ?1 AND e.kind = 'entry' AND v.status != 'closed'
+                            AND NOT EXISTS (SELECT 1 FROM progress_marks i WHERE i.kind = 'iteration' AND i.visit_id = e.visit_id))",
+        [scope],
+        |r| r.get(0),
+    )?)
+}
+
 /// The runs the scope let through, measured or not.
 fn runs_in_scope(ctx: &Ctx, scope: &str) -> Result<i64> {
     Ok(ctx.tx.query_row("SELECT COUNT(*) FROM progress_marks WHERE scope = ?1 AND kind = 'entry'", [scope], |r| r.get(0))?)
@@ -678,7 +690,7 @@ pub fn resume(
     }
     let place = place(ctx, item, node, &policy, item.vars())?
         .map_err(|problem| AppError::invalid(format!("the scope cannot be told: {problem}")))?;
-    let Some((code, detail)) = paused(ctx, &place, &policy, true)? else {
+    let Some((code, detail)) = paused(ctx, &place, &policy, !running(ctx, &place.scope)?)? else {
         return Err(AppError::conflict(format!("the loop of '{}' is not paused: there is nothing to correct", node.label())));
     };
     let used = runs_in_scope(ctx, &place.scope)?;
@@ -718,7 +730,7 @@ pub fn report(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Value> {
                 continue;
             }
         };
-        let paused = paused(ctx, &place, &policy, true)?;
+        let paused = paused(ctx, &place, &policy, !running(ctx, &place.scope)?)?;
         let mut stmt = ctx.tx.prepare(
             "SELECT seq, epoch, kind, item_id, visit_id, measure, units, unresolved, eligible, verdict, code, detail, ceiling, actor, at
                FROM progress_marks WHERE scope = ?1 ORDER BY seq DESC LIMIT 200",
