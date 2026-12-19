@@ -1,10 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api";
+import { AsOfPicker, asOfNote, useAsOf } from "../execution/AsOf";
 import { CampaignReport } from "../execution/CampaignReport";
 import { useProject } from "../project";
 
-/** Campaign reports of the current project: live, counted as of now. */
+/** Campaign reports of the current project: live, or as they stood at an earlier moment. */
 export function Campaigns() {
   const { projectId } = useProject();
   const [params, setParams] = useSearchParams();
@@ -14,11 +15,13 @@ export function Campaigns() {
     queryFn: () => api.campaigns(projectId!),
     enabled: !!projectId,
   });
+  const [asOf, setAsOf] = useAsOf();
   const report = useQuery({
-    queryKey: ["report-campaign", projectId, campaign],
-    queryFn: () => api.campaignReport(campaign ? { campaign_id: campaign } : { project_id: projectId! }),
+    queryKey: ["report-campaign", projectId, campaign, asOf],
+    queryFn: () => api.campaignReport({ ...(campaign ? { campaign_id: campaign } : { project_id: projectId! }), as_of: asOf }),
     enabled: !!projectId,
-    refetchInterval: 10_000,
+    // A report of an earlier moment does not change.
+    refetchInterval: asOf ? false : 10_000,
   });
   return (
     <div className="page">
@@ -27,7 +30,17 @@ export function Campaigns() {
         Report on{" "}
         <select
           value={campaign}
-          onChange={(e) => setParams(e.target.value ? { campaign: e.target.value } : {}, { replace: true })}
+          onChange={(e) =>
+            setParams(
+              (p) => {
+                const next = new URLSearchParams(p);
+                if (e.target.value) next.set("campaign", e.target.value);
+                else next.delete("campaign");
+                return next;
+              },
+              { replace: true },
+            )
+          }
         >
           <option value="">All runs of the project</option>
           {campaigns.data?.map((c) => (
@@ -36,12 +49,13 @@ export function Campaigns() {
             </option>
           ))}
         </select>
-      </label>
+      </label>{" "}
+      <AsOfPicker asOf={asOf} onChange={setAsOf} />
       {report.error && <p role="alert">{String((report.error as Error).message)}</p>}
       {report.data ? (
         <CampaignReport
           report={report.data}
-          note="Live, on this computer."
+          note={asOfNote(asOf, "Live, on this computer.")}
           run={(item, label, visit) => <Link to={`/items/${item}${visit ? `?visit=${visit}` : ""}`}>{label}</Link>}
         />
       ) : (

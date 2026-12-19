@@ -87,6 +87,7 @@ echo "== CAMPAIGN"; check campaign.mjs
 echo "== MARKS"; check marks.mjs
 echo "== PROOF"; check proof.mjs
 echo "== TIMELINE"; check timeline.mjs
+echo "== AS OF"; check asof.mjs
 echo "== TRAY"
 # On a session bus of its own: nothing shows up on the panel of whoever runs this.
 if command -v dbus-run-session >/dev/null && python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2>/dev/null; then

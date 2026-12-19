@@ -26,9 +26,10 @@ pub fn ops() -> Vec<Op> {
             "report_process",
             "GET",
             "/reports/processes/{process_id}",
-            "Statistics for one process: per state the items currently there, entries, rework entries and average time spent; planned value-stream times; actual lead time.",
+            "Statistics for one process: per state the items currently there, entries, rework entries and average time spent; planned value-stream times; actual lead time. With `as_of`, as it was at that moment.",
             report_process,
-        ),
+        )
+        .dated(),
         op(
             "report_dependencies",
             "GET",
@@ -185,6 +186,10 @@ fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
 #[serde(deny_unknown_fields)]
 struct ProcessInput {
     process_id: String,
+    /// The report as it was at this moment (RFC 3339), on the definitions and runs of then; a
+    /// moment still to come is now. Default: now.
+    #[allow(dead_code)]
+    as_of: Option<String>,
 }
 
 fn report_process(ctx: &Ctx, input: ProcessInput) -> Result<Value> {

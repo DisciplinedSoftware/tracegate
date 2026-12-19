@@ -1,5 +1,6 @@
 //! Tracegate: map a process, track items through its gates, keep the trace.
 
+pub mod asof;
 pub mod blobstore;
 pub mod bpmn;
 pub mod calendar;

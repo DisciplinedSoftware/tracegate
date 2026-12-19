@@ -111,6 +111,16 @@ CREATE TRIGGER IF NOT EXISTS journal_fixed BEFORE UPDATE ON journal
 BEGIN SELECT RAISE(ABORT, 'the journal is never changed'); END;
 CREATE TRIGGER IF NOT EXISTS journal_kept BEFORE DELETE ON journal
 BEGIN SELECT RAISE(ABORT, 'the journal is never deleted'); END;
+-- The long texts the journal keeps by their digest, in full: what a report as of an earlier moment
+-- is rebuilt from (`asof`). Kept from `journal.texts_started` on; never changed.
+CREATE TABLE IF NOT EXISTS journal_texts (
+    sha256 TEXT PRIMARY KEY,
+    text   TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS journal_texts_fixed BEFORE UPDATE ON journal_texts
+BEGIN SELECT RAISE(ABORT, 'the journal is never changed'); END;
+CREATE TRIGGER IF NOT EXISTS journal_texts_kept BEFORE DELETE ON journal_texts
+BEGIN SELECT RAISE(ABORT, 'the journal is never deleted'); END;
 -- Rows changed in the transaction under way, noted by the triggers below, written to the journal
 -- (and removed from here) before it commits.
 CREATE TABLE IF NOT EXISTS journal_pending (
@@ -189,8 +199,47 @@ pub fn install(conn: &Connection) -> Result<()> {
         append(&tx, Entry::of("", "journal.started", &at))?;
     }
     drain(&tx)?;
+    // From here on every long text is kept in full too. A journal begun before that keeps them from
+    // now: the ones the rows hold now are kept, so that every moment from here on can be rebuilt.
+    let texts: bool = tx.query_row("SELECT COUNT(*) > 0 FROM journal WHERE kind = 'journal.texts_started'", [], |r| r.get(0))?;
+    if !texts {
+        for (table, ignored) in TABLES {
+            for column in kept_columns(&tx, table, ignored)? {
+                let long: Vec<String> = {
+                    let mut stmt = tx.prepare(&format!(
+                        "SELECT \"{column}\" FROM {table} WHERE typeof(\"{column}\") = 'text' AND length(CAST(\"{column}\" AS BLOB)) > {LONG}"
+                    ))?;
+                    stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+                };
+                for text in long {
+                    keep_texts(&tx, &json!({ "text": text }))?;
+                }
+            }
+        }
+        append(&tx, Entry::of("", "journal.texts_started", &now()))?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Keeps in full each long text of a row the journal keeps by its digest.
+fn keep_texts(conn: &Connection, row: &Value) -> Result<()> {
+    for v in row.as_object().into_iter().flat_map(|m| m.values()) {
+        if let Value::String(s) = v
+            && s.len() > LONG
+        {
+            conn.execute(
+                "INSERT OR IGNORE INTO journal_texts (sha256, text) VALUES (?1, ?2)",
+                params![sha256_hex(s.as_bytes()), s],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The full text of a long text the journal keeps by its digest, when it was kept.
+pub fn kept_text(conn: &Connection, sha256: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT text FROM journal_texts WHERE sha256 = ?1", [sha256], |r| r.get(0)).optional()?)
 }
 
 fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
@@ -411,7 +460,7 @@ fn kept_row(row: Value) -> Value {
 }
 
 /// The key that names a row in its table.
-fn key_of(table: &str, row: &Map<String, Value>) -> String {
+pub(crate) fn key_of(table: &str, row: &Map<String, Value>) -> String {
     let text = |k: &str| match row.get(k) {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
@@ -440,7 +489,9 @@ pub fn drain(conn: &Connection) -> Result<usize> {
     let mut order: Vec<(String, String)> = Vec::new();
     let mut last: HashMap<(String, String), (BTreeSet<String>, String, Value)> = HashMap::new();
     for (tbl, action, row) in pending {
-        let row = kept_row(serde_json::from_str(&row).unwrap_or(Value::Null));
+        let row: Value = serde_json::from_str(&row).unwrap_or(Value::Null);
+        keep_texts(conn, &row)?;
+        let row = kept_row(row);
         let key = (tbl.clone(), key_of(&tbl, row.as_object().unwrap_or(&Map::new())));
         let e = last.entry(key.clone()).or_insert_with(|| {
             order.push(key.clone());

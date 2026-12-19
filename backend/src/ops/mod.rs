@@ -83,6 +83,9 @@ pub struct Op {
     /// making a private project visible to others: such an operation is a REST route of the
     /// desktop's own interface only.
     pub agents: bool,
+    /// A report that can be made as of an earlier moment (`as_of`): on the store rebuilt as it
+    /// stood then (see [`crate::asof`]).
+    pub dated: bool,
     run: Handler,
     /// Work done before the transaction, without holding the store: streaming and hashing files
     /// the input names (see `storage::resolve_locators`). It may complete the input.
@@ -107,6 +110,11 @@ impl Op {
     /// Only a person, through the desktop's interface: not an MCP or chat tool.
     pub fn person_only(mut self) -> Op {
         self.agents = false;
+        self
+    }
+    /// Makes this report one that can be made as of an earlier moment (see [`Op::dated`]).
+    pub fn dated(mut self) -> Op {
+        self.dated = true;
         self
     }
     pub fn internal(mut self) -> Op {
@@ -177,6 +185,7 @@ where
         audit: true,
         internal: false,
         agents: true,
+        dated: false,
         prepare: None,
         direct: None,
         run: Box::new(move |ctx, input| {
@@ -300,6 +309,16 @@ impl App {
             }
             return Ok(output);
         }
+        if op.dated
+            && let Some(given) = input.get("as_of").and_then(Value::as_str).map(str::to_string)
+        {
+            let moment = crate::asof::parse(&given)?;
+            if moment < crate::db::clock() {
+                return self.run_at(op, input, moment, &given, source);
+            }
+            // A moment still to come is now.
+            input["as_of"] = json!(crate::db::now());
+        }
         if let Some(prepare) = op.prepare {
             prepare(self, &mut input)?;
         }
@@ -364,6 +383,54 @@ impl App {
 }
 
 impl App {
+    /// Brings the waits kept up to date with what waits now: when a workspace is opened, so that a
+    /// wait from before (or from a version that kept none) starts its history then.
+    pub(crate) fn sync_waits(&self) -> Result<()> {
+        let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ctx = Ctx {
+            tx: &tx,
+            app: self,
+            source: "engine",
+            refs: RefCell::default(),
+            created: RefCell::default(),
+            removed: RefCell::default(),
+        };
+        crate::waits::sync(&ctx)?;
+        drop(ctx);
+        crate::journal::drain(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Makes a report as of an earlier moment, on the store rebuilt as it stood then, with the clock
+    /// stopped at that moment.
+    fn run_at(
+        &self,
+        op: &Op,
+        input: Value,
+        moment: chrono::DateTime<chrono::Utc>,
+        given: &str,
+        source: &'static str,
+    ) -> Result<Value> {
+        let mut store = {
+            let conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+            let read = conn.unchecked_transaction()?;
+            crate::asof::check(&read, moment, given)?;
+            crate::asof::rebuild(&read, moment)?
+        };
+        let tx = store.transaction()?;
+        let ctx = Ctx {
+            tx: &tx,
+            app: self,
+            source,
+            refs: RefCell::default(),
+            created: RefCell::default(),
+            removed: RefCell::default(),
+        };
+        crate::db::at_moment(moment, || (op.run)(&ctx, input))
+    }
+
     /// The engine's clock: fires the timers that are due and takes back the jobs of workers that
     /// stopped reporting. Called twice a second by the desktop that owns the store. Returns how much it did.
     pub fn tick(&self) -> Result<usize> {

@@ -1496,8 +1496,8 @@ export const api = {
       description,
       project_id: projectId ?? undefined,
     }),
-  processReport: (id: string) =>
-    call<ProcessReport>("GET", `/reports/processes/${id}`),
+  processReport: (id: string, asOf?: string) =>
+    call<ProcessReport>("GET", `/reports/processes/${id}`, undefined, { as_of: asOf }),
 
   items: (processId?: string) =>
     call<{ items: ItemRow[] }>("GET", "/items", undefined, {

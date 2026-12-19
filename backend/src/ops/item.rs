@@ -84,9 +84,10 @@ pub fn ops() -> Vec<Op> {
             "item_gates",
             "GET",
             "/items/{item_id}/gates",
-            "In a strict process (one with mandatory actions): where each obligation of the item stands (accepted, rejected, stale, blocked, running, cancelled, closed without result), why, and every receipt with the manifest it was worked out from. Receipts are never deleted.",
+            "In a strict process (one with mandatory actions): where each obligation of the item stands (accepted, rejected, stale, blocked, running, cancelled, closed without result), why, and every receipt with the manifest it was worked out from. Receipts are never deleted. With `as_of`, where they stood at that moment.",
             item_gates,
-        ),
+        )
+        .dated(),
         op(
             "item_progress",
             "GET",
@@ -619,10 +620,22 @@ struct ItemRef {
     item_id: String,
 }
 
-fn item_gates(ctx: &Ctx, input: ItemRef) -> Result<Value> {
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GatesInput {
+    item_id: String,
+    /// Where each obligation stood at this moment (RFC 3339), on the definitions of then; a moment
+    /// still to come is now. Default: now.
+    #[allow(dead_code)]
+    as_of: Option<String>,
+}
+
+fn item_gates(ctx: &Ctx, input: GatesInput) -> Result<Value> {
     let item = db::load_item(ctx.tx, &input.item_id)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
-    engine::gate_report(ctx, &item, &p.graph)
+    let mut report = engine::gate_report(ctx, &item, &p.graph)?;
+    report["as_of"] = json!(crate::db::now());
+    Ok(report)
 }
 
 fn item_progress(ctx: &Ctx, input: ItemRef) -> Result<Value> {

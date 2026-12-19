@@ -767,6 +767,7 @@ impl App {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let app = Self::init(conn, data_dir.to_path_buf(), &marker.workspace_id, false, Some(lock))?;
         app.recover_after_restart()?;
+        app.sync_waits()?;
         crate::ops::storage::migrate_flat_blobs(&app)?;
         Ok(app)
     }
@@ -788,27 +789,7 @@ impl App {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", STORE_VERSION)?;
-        conn.execute_batch(SCHEMA)?;
-        // Stores made before a column was added get it.
-        for (table, column, kind) in [
-            ("items", "archived_at", "TEXT"),
-            ("processes", "archived_at", "TEXT"),
-            ("external_requests", "claims", "TEXT NOT NULL DEFAULT '{}'"),
-            ("sharing", "max_file_bytes", "INTEGER NOT NULL DEFAULT 10485760"),
-        ] {
-            let has: bool = conn.query_row(
-                &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
-                [column],
-                |r| r.get(0),
-            )?;
-            if !has {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-            }
-        }
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS visits_scope ON visits(scope_id); CREATE INDEX IF NOT EXISTS items_parent ON items(parent_item_id);
-             CREATE INDEX IF NOT EXISTS items_snapshot ON items(snapshot_id);",
-        )?;
+        create_schema(&conn)?;
         let stored: Option<String> = conn.query_row("SELECT id FROM workspace", [], |r| r.get(0)).optional()?;
         match stored {
             Some(id) if id != workspace_id => {
@@ -887,11 +868,58 @@ impl App {
     }
 }
 
+/// The tables of a store, with the columns added since stores were first made: run on every store
+/// opened, and on the stores a report as of an earlier moment is rebuilt in.
+pub(crate) fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    // Stores made before a column was added get it.
+    for (table, column, kind) in [
+        ("items", "archived_at", "TEXT"),
+        ("processes", "archived_at", "TEXT"),
+        ("external_requests", "claims", "TEXT NOT NULL DEFAULT '{}'"),
+        ("sharing", "max_file_bytes", "INTEGER NOT NULL DEFAULT 10485760"),
+    ] {
+        let has: bool =
+            conn.query_row(&format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| {
+                r.get(0)
+            })?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS visits_scope ON visits(scope_id); CREATE INDEX IF NOT EXISTS items_parent ON items(parent_item_id);
+         CREATE INDEX IF NOT EXISTS items_snapshot ON items(snapshot_id);",
+    )?;
+    Ok(())
+}
+
 static CLOCK_OFFSET_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-/// The time Tracegate goes by: the system clock, unless a test has moved it on.
+thread_local! {
+    /// The moment a report as of an earlier time is made at, on the thread that makes it.
+    static MOMENT: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The time Tracegate goes by: the system clock, unless a test has moved it on, or a report as of
+/// an earlier moment is being made on this thread (then that moment).
 pub fn clock() -> chrono::DateTime<chrono::Utc> {
+    if let Some(moment) = MOMENT.with(std::cell::Cell::get) {
+        return moment;
+    }
     chrono::Utc::now() + chrono::Duration::milliseconds(CLOCK_OFFSET_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Runs `f` with the clock of this thread stopped at `moment`.
+pub fn at_moment<T>(moment: chrono::DateTime<chrono::Utc>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<chrono::DateTime<chrono::Utc>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOMENT.with(|m| m.set(self.0));
+        }
+    }
+    let _restore = Restore(MOMENT.with(|m| m.replace(Some(moment))));
+    f()
 }
 
 /// Moves the clock of this process on by `seconds`, for tests of what happens after a long wait.

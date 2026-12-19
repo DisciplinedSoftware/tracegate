@@ -1,3 +1,4 @@
+import { AsOfPicker, asOfNote, useAsOf } from "../execution/AsOf";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -1568,12 +1569,31 @@ function ItemsTab({ process }: { process: Process }) {
 // ----------------------------------------------------------------- report
 
 function ReportTab({ process }: { process: Process }) {
-  const report = useQuery({ queryKey: ["report", process.id], queryFn: () => api.processReport(process.id), refetchInterval: 10_000 });
+  const [asOf, setAsOf] = useAsOf();
+  const report = useQuery({
+    queryKey: ["report", process.id, asOf],
+    queryFn: () => api.processReport(process.id, asOf),
+    refetchInterval: asOf ? false : 10_000,
+  });
   const r = report.data;
-  if (!r) return <div className="page tab-page"><ErrorBox error={report.error} /><p className="muted">Loading…</p></div>;
+  const picker = (
+    <p>
+      <AsOfPicker asOf={asOf} onChange={setAsOf} />
+      {asOf && <span className="muted small"> {asOfNote(asOf, "")}</span>}
+    </p>
+  );
+  if (!r)
+    return (
+      <div className="page tab-page">
+        {picker}
+        <ErrorBox error={report.error} />
+        {!report.error && <p className="muted">Loading…</p>}
+      </div>
+    );
   const vs = r.value_stream;
   return (
     <div className="page tab-page">
+      {picker}
       <div className="tiles">
         <div className="tile">
           <span className="tile-value">{r.items.total}</span>
@@ -1612,7 +1632,7 @@ function ReportTab({ process }: { process: Process }) {
             <tr>
               <th>State</th>
               <th>Type</th>
-              <th>Items here now</th>
+              <th>{asOf ? "Items here then" : "Items here now"}</th>
               <th title="How many times any item entered this state">Entries</th>
               <th title="Entries beyond the first one per item">Rework entries</th>
               <th>Average time</th>

@@ -29,9 +29,10 @@ pub fn ops() -> Vec<Op> {
         "report_campaign",
         "GET",
         "/reports/campaign",
-        "Campaign report: the runs of a campaign (or of a project, or of the whole workspace when neither is given), grouped by process, definition revision and input epoch. Execution (not started, in progress, completed) is kept apart from acceptance (accepted, partial, refused, blocked, stale, pending, no obligations). Obligation coverage, remaining units, evidence, attempts and retries, rework, progress iterations, current waits, current and historical outcomes, elapsed and summed task time. Every count lists what it is made of (`contributors`), and `definitions` says for each its unit, denominator, exclusions and time basis. `as_of` is the moment open intervals are counted to (default: now). Archived runs are left out.",
+        "Campaign report: the runs of a campaign (or of a project, or of the whole workspace when neither is given), grouped by process, definition revision and input epoch. Execution (not started, in progress, completed) is kept apart from acceptance (accepted, partial, refused, blocked, stale, pending, no obligations). Obligation coverage, remaining units, evidence, attempts and retries, rework, progress iterations, current waits, current and historical outcomes, elapsed and summed task time. Every count lists what it is made of (`contributors`), and `definitions` says for each its unit, denominator, exclusions and time basis. `as_of` is the moment the report is of (default: now): the runs, definitions, results and waits as they stood then, rebuilt from the journal, and open intervals counted to it; a moment still to come is now. Archived runs are left out.",
         report_campaign,
-    )]
+    )
+    .dated()]
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -43,7 +44,8 @@ pub struct CampaignInput {
     pub project_id: Option<String>,
     /// Only the runs of one process.
     pub process_id: Option<String>,
-    /// The moment open intervals are counted to (RFC 3339). Default: now.
+    /// The moment the report is of (RFC 3339): as things stood then, open intervals counted to it.
+    /// A moment still to come is now. Default: now.
     pub as_of: Option<String>,
 }
 
@@ -238,7 +240,6 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
           ORDER BY i.created_at, i.id",
         &[&input.campaign_id, &project, &input.process_id],
     )?;
-    let lock_waits = crate::locks::waiting_now(ctx)?;
     let mut processes: HashMap<String, db::Process> = HashMap::new();
     let mut campaigns: HashMap<String, String> = HashMap::new();
     let mut projects: HashMap<String, String> = HashMap::new();
@@ -265,7 +266,7 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
         }
         let tally = groups.entry((campaign, item.process_id.clone(), revision, epoch)).or_default();
         let before: BTreeMap<String, usize> = tally.contributors.iter().map(|(k, v)| (k.clone(), v.len())).collect();
-        count_run(ctx, tally, &item, &graph, &as_of, &lock_waits)?;
+        count_run(ctx, tally, &item, &graph, &as_of)?;
         // Each contributor says which run it is of and, for a step, which step, by name.
         for (key, list) in tally.contributors.iter_mut() {
             for c in list.iter_mut().skip(before.get(key).copied().unwrap_or(0)) {
@@ -321,14 +322,7 @@ fn epoch_of(ctx: &Ctx, item: &Item) -> Result<String> {
     Ok(versions.iter().map(|r| format!("{} v{}", text(&r[0]), r[1])).collect::<Vec<_>>().join(", "))
 }
 
-fn count_run(
-    ctx: &Ctx,
-    t: &mut Tally,
-    item: &Item,
-    graph: &Graph,
-    as_of: &str,
-    lock_waits: &[(String, String, Vec<String>)],
-) -> Result<()> {
+fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str) -> Result<()> {
     let run = json!({ "item_id": item.id, "name": item.name });
     let finished = item.status == "completed";
     t.add("runs.total", run.clone());
@@ -528,18 +522,24 @@ fn count_run(
         }
     }
 
-    // What it waits for when the report is made (the history of each wait is in its run's timeline).
-    for (holder, node, why) in lock_waits.iter().filter(|(i, _, _)| *i == item.id) {
-        t.add("waits.locks", json!({ "item_id": holder, "node_name": node, "waits_for": why }));
-    }
-    for r in rows(
+    // What it waits for at the moment of the report: the waits kept for it that were open then.
+    for w in rows(
         ctx,
-        "SELECT id, node_id, status, created_at FROM external_requests WHERE item_id = ?1 AND status IN ('pending', 'claimed', 'running')",
+        "SELECT id, kind, node_id, reason, started_at FROM waits WHERE item_id = ?1 AND ended_at IS NULL ORDER BY started_at, id",
         &[&item.id],
     )? {
+        let key = match w[1].as_str() {
+            Some("lock") => "waits.locks",
+            Some("external") => "waits.external",
+            Some("gate") => "waits.gates",
+            _ => "waits.timers",
+        };
+        let node = text(&w[2]);
+        let node_name = graph.node(&node).map(|n| n.label()).unwrap_or_else(|| node.clone());
         t.add(
-            "waits.external",
-            json!({ "item_id": item.id, "request_id": r[0], "node_id": r[1], "status": r[2], "since": r[3] }),
+            key,
+            json!({ "item_id": item.id, "wait_id": w[0], "node_id": node, "node_name": node_name, "reason": w[3], "since": w[4],
+                    "visit_path": latest_visit(&node) }),
         );
     }
     Ok(())
@@ -555,7 +555,7 @@ fn definitions() -> Value {
         "evidence": { "unit": "accepted obligations", "rule": "bytes: Tracegate holds the result's evidence and checked its digest; citation: only a locator and a digest someone gave; none: the result cites nothing" },
         "iterations": { "attempts": "attempts of commands, each counted once", "successful_attempts": "attempts that completed (whatever outcome their result gave)", "retries": "attempts after the first of the same run of a command", "failed_attempts": "attempts that failed, were lost or are in doubt", "rework_entries": "entries into a state beyond the first of the same run (a parallel join entered once per branch and the runs of a repeated action are not rework)", "progress": "rounds of a loop with a progress check, judged progress (or finished: nothing left unresolved) or not" },
         "remaining": { "unit": "as the loop's measure says (counts with different units are kept apart)", "rule": "the latest measure of each progress scope that has a run still open, whichever run took it: a scope measured by several runs (such as a campaign) is counted once" },
-        "waits": { "unit": "work waiting now", "basis": "what waits when the report is made; the history of each wait, with its start and end, is in its run's timeline (`item_timeline`)" },
+        "waits": { "unit": "work waiting", "basis": "what waited at `as_of`: a lock or a slot, an outside answer, a mandatory check, a timer; the history of each wait, with its start and end, is in its run's timeline (`item_timeline`)" },
         "time": { "elapsed": "wall-clock from the first start to the last completion, or to `as_of` while a run is open", "task": "the sum of the stays in actions (parallel ones add up), from their start (or entry) to their close, or to `as_of` while open; stays in a sub-process, a call or a repeated action are not added, their insides are" },
     })
 }

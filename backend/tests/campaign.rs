@@ -476,7 +476,7 @@ edges:
     assert_eq!(count(w, "waits.locks"), 1, "{}", w["counts"]);
     assert_eq!(w["contributors"]["waits.locks"][0]["item_id"], w2.as_str());
     assert!(
-        w["contributors"]["waits.locks"][0]["waits_for"].to_string().contains("path:/data"),
+        w["contributors"]["waits.locks"][0]["reason"].to_string().contains("path:/data"),
         "{}",
         w["contributors"]["waits.locks"]
     );

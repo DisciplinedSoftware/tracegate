@@ -167,6 +167,8 @@ function Group(props: {
                   {c.attempt ? <span className="muted small"> · attempt {String(c.attempt)} ({String(c.status)})</span> : null}
                   {c.entries ? <span className="muted small"> · entered {String(c.entries)} times</span> : null}
                   {Array.isArray(c.waits_for) ? <span className="muted small"> · {(c.waits_for as string[]).join("; ")}</span> : null}
+                  {typeof c.reason === "string" && c.reason ? <span className="muted small"> · {c.reason}</span> : null}
+                  {typeof c.since === "string" ? <span className="muted small"> · since {new Date(c.since).toLocaleString()}</span> : null}
                 </li>
               ))}
             </ul>
@@ -212,8 +214,10 @@ function Group(props: {
             {figure("iterations.rework_entries", "Rework", d.iterations?.rework_entries ?? "")}
             {figure("iterations.progress", "Rounds with progress", d.iterations?.progress ?? "")}
             {figure("iterations.no_progress", "Rounds without progress", d.iterations?.progress ?? "")}
-            {figure("waits.locks", "Waiting for a lock or slot now", d.waits?.basis ?? "")}
-            {figure("waits.external", "Waiting outside now", d.waits?.basis ?? "")}
+            {figure("waits.locks", "Waiting for a lock or slot", d.waits?.basis ?? "")}
+            {figure("waits.external", "Waiting outside", d.waits?.basis ?? "")}
+            {figure("waits.gates", "Held back by a mandatory check", d.waits?.basis ?? "")}
+            {figure("waits.timers", "Waiting for a timer", d.waits?.basis ?? "")}
           </tbody>
         </table>
       </div>
