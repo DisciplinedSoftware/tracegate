@@ -874,7 +874,11 @@ function ItemView(props: {
     },
     [fetchRecord, id],
   );
-  const gates = record<{ gates?: { node_id: string; node_name: string; state: string; mandatory: boolean }[]; unfinished?: string[] }>(`item:${id}/gates`);
+  const gates = record<{
+    gates?: { node_id: string; node_name: string; state: string; mandatory: boolean }[];
+    unfinished?: string[];
+    bypasses?: { id: string; node_id: string; node_name: string; state: string; holds?: boolean; reason: string; requested_by: string; requested_via: string; confirmed_by: string | null; decided_by: string | null; decided_at: string | null; note: string }[];
+  }>(`item:${id}/gates`);
   const progress = record<{ loops?: { node_id: string; node_name: string; runs?: number; ceiling?: number; paused?: { detail: string } | null }[] }>(`item:${id}/progress`);
   const documents = record<{ documents?: { id: string; name: string; sha256: string | null; size: number | null; kind: string; url: string | null }[] }>(`item:${id}/documents`);
   const notes = record<{ notes?: Record<string, unknown>[] }>(`item:${id}/notes`)?.notes;
@@ -892,6 +896,7 @@ function ItemView(props: {
   const marks = markTexts(
     stepMarks({
       gates: gates?.gates,
+      bypasses: gates?.bypasses,
       waiting: state?.tracking.waiting,
       loops: progress?.loops,
       jobs: state?.tracking.jobs,
@@ -944,6 +949,24 @@ function ItemView(props: {
         </>
       )}
       {(gates?.unfinished?.length ?? 0) > 0 && <p>Not complete yet: {gates!.unfinished!.join("; ")}</p>}
+      {(gates?.bypasses?.length ?? 0) > 0 && (
+        <>
+          <h3>Bypasses</h3>
+          <p className="muted small">A step a person let the run past without its proof: asked for with a reason, confirmed, approved. Never counted as accepted.</p>
+          <ul aria-label="Bypasses">
+            {gates!.bypasses!.map((b) => (
+              <li key={b.id}>
+                {b.node_name}: <strong>{b.state}</strong>
+                {b.state === "approved" && !b.holds ? " (no longer holds: what it waived has changed)" : ""} · asked by {b.requested_by || "someone"}
+                {b.requested_via === "mcp" || b.requested_via === "chat" ? " (an agent)" : ""}
+                {b.confirmed_by ? `, confirmed by ${b.confirmed_by}` : ""}
+                {b.decided_by ? `, ${b.state} by ${b.decided_by}` : ""}: {b.reason}
+                {b.note ? ` · ${b.note}` : ""}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       {(progress?.loops?.length ?? 0) > 0 && (
         <>
           <h3>Progress checks</h3>

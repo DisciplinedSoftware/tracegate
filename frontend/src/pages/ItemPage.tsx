@@ -7,6 +7,7 @@ import { eventType, listensFor, scriptOf, timerDuration, timerText } from "../di
 import { Attachments } from "../components/Attachments";
 import { JobRecovery, RequestPanel } from "../components/Recovery";
 import { MandatoryChecks } from "../components/MandatoryChecks";
+import { BypassPanel } from "../components/Bypass";
 import { ProgressChecks } from "../components/ProgressChecks";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { StepTree, type Cursor } from "../execution/StepTree";
@@ -185,6 +186,7 @@ export function ItemPage() {
             onSelect={setSelection}
             marks={stepMarks({
               gates: it.gates?.gates,
+              bypasses: it.gates?.bypasses,
               waiting: t.waiting,
               loops: progress.data?.loops,
               jobs: t.jobs,
@@ -199,7 +201,7 @@ export function ItemPage() {
             <span><i className="swatch done" /> traversed path</span>
             <span><i className="swatch todo" /> not reached</span>
             <span><i className="swatch not-taken" /> flow not taken</span>
-            <span>⚑ mandatory check · ↻ stale result · 🔒 lock held or waited for · ⏸ loop paused · ↗ request outside</span>
+            <span>⚑ mandatory check · ↻ stale result · ⤼ bypassed (not accepted) · 🔒 lock held or waited for · ⏸ loop paused · ↗ request outside</span>
             <span><Icon name="person" size={12} /> done by a person</span>
             <span><Icon name="gear" size={12} /> run by a worker</span>
             <span><Icon name="external" size={12} /> done outside</span>
@@ -315,6 +317,7 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
   const checks = (
     <>
       {item.gates?.strict && <MandatoryChecks item={item} gates={item.gates} actor={actor} onDone={done} />}
+      <BypassPanel item={item} actor={actor} onDone={jobChanged} />
       {props.process.graph.nodes.some((n) => n.data?.progress) && <ProgressChecks item={item} actor={actor} onDone={jobChanged} />}
     </>
   );

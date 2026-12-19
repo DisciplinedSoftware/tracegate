@@ -5,7 +5,7 @@
  * same thing about the same step. Props in, words out: no requests.
  */
 
-export type StepMarkKind = "mandatory" | "stale" | "waiting" | "lock" | "paused" | "run" | "request";
+export type StepMarkKind = "mandatory" | "stale" | "waiting" | "lock" | "paused" | "run" | "request" | "bypass";
 
 export interface StepMark {
   kind: StepMarkKind;
@@ -21,6 +21,8 @@ export interface StepMarkInputs {
   loops?: { node_id: string; paused?: { detail: string } | null }[];
   jobs?: Record<string, { status: string }>;
   external?: { node_id?: string | null; status?: string }[];
+  /** The bypasses asked for the item (`bypasses` of its gate report). */
+  bypasses?: { node_id: string; state: string; holds?: boolean }[];
   /** What the item's work holds and waits for (resource_status, or the published `item:<id>/locks`). */
   locks?: {
     holds?: { node_id?: string | null; key: string; mode: string }[];
@@ -39,6 +41,13 @@ export function stepMarks(i: StepMarkInputs): Record<string, StepMark[]> {
   // A result worked out from inputs that have changed since: it no longer counts.
   for (const g of i.gates ?? []) {
     if (g.state === "stale") mark(g.node_id, { kind: "stale", text: `↻ stale: ${g.cause || "an input changed"}`, short: "stale" });
+  }
+  // Let past by a person: said apart from any result, never as a pass.
+  for (const b of i.bypasses ?? []) {
+    if (b.holds) mark(b.node_id, { kind: "bypass", text: "⤼ bypassed: let past by a person, not accepted", short: "bypassed" });
+    else if (b.state === "requested" || b.state === "confirmed") {
+      mark(b.node_id, { kind: "bypass", text: `⤼ bypass ${b.state === "requested" ? "asked for" : "confirmed, to be approved"}`, short: "bypass asked" });
+    }
   }
   for (const w of i.waiting ?? []) mark(w.node_id, { kind: "waiting", text: "⏳ waiting", short: "waiting" });
   for (const h of i.locks?.holds ?? []) mark(h.node_id, { kind: "lock", text: `🔒 holds ${h.key} (${h.mode})`, short: "holds" });

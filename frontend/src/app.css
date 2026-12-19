@@ -669,6 +669,20 @@ ol.visits li { display: flex; gap: 8px; }
 .gate-stale, .gate-blocked, .gate-rejected, .gate-closed_without_result { background: #fde8e8; border-color: #c94a4a; color: #7a1f1f; }
 .gate-superseded, .gate-cancelled, .gate-not_reached { color: var(--text-muted, #666); }
 .gate-running, .gate-waiting { background: #e8f0fd; border-color: #4a73c9; color: #1f3d7a; }
+/* Bypassed: let past by a person, never accepted. Dashed, so it never reads as a pass. */
+.gate-bypassed, .bypass-approved { background: #fff4e5; border-color: #c27b00; border-style: dashed; color: #7a4300; }
+.bypass-requested, .bypass-confirmed { background: #e8f0fd; border-color: #4a73c9; color: #1f3d7a; }
+.bypass-refused, .bypass-withdrawn { color: var(--text-muted, #666); }
+.bypass { margin-top: 12px; padding: 10px 12px; border: 1px dashed #c27b00; border-radius: 8px; background: var(--surface); }
+.bypass h4 { margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
+.bypass p { margin: 4px 0; font-size: 13px; }
+.bypass form, .bypass .bypass-approve { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px; margin: 6px 0; }
+.bypass label { display: flex; flex-direction: column; gap: 2px; flex: 1 1 260px; font-size: 12.5px; }
+.bypass .typed-name { font-family: var(--mono, monospace); user-select: all; }
+.bypass-step, .bypass-pending { padding: 6px 0; border-top: 1px solid var(--border); }
+.bypass-history { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; }
+.bypass-settings table { border-collapse: collapse; }
+.bypass-settings td, .bypass-settings th { padding: 4px 8px; border-top: 1px solid var(--border); text-align: left; vertical-align: top; }
 
 /* Resources: locks and capacity */
 .resources-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 18px 0 0; }

@@ -7,7 +7,7 @@ import { Icon, Spinner } from "../util";
 import { eventType, isMultiple, listensFor, scriptOf, severalText, subFlavour, throws, timerText } from "./performer";
 
 /** The sign each kind of step mark wears as a badge. */
-const BADGE_SIGN: Record<string, string> = { mandatory: "⚑", stale: "↻", lock: "🔒", paused: "⏸", request: "↗", waiting: "⏳", run: "⚙" };
+const BADGE_SIGN: Record<string, string> = { mandatory: "⚑", stale: "↻", lock: "🔒", paused: "⏸", request: "↗", waiting: "⏳", run: "⚙", bypass: "⤼" };
 
 export type Mode = "edit" | "track";
 

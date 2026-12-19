@@ -131,7 +131,7 @@ fn encode(text: &str) -> String {
 
 impl Runner for OwnerClient {
     /// Calls one operation by name; the route comes from the same registry the owner uses.
-    fn call(&self, name: &str, input: Value, _source: &'static str) -> Result<Value> {
+    fn call(&self, name: &str, input: Value, source: &'static str) -> Result<Value> {
         let op = ops::find_public(name).ok_or_else(|| AppError::NotFound(format!("unknown operation '{name}'")))?;
         let mut fields: Map<String, Value> = input.as_object().cloned().unwrap_or_default();
         let mut path = String::new();
@@ -155,12 +155,15 @@ impl Runner for OwnerClient {
         let url = self.url(&path);
         let unreachable = |e: ureq::Error| AppError::Internal(format!("the desktop at {} did not answer: {e}", self.base));
         let bearer = format!("Bearer {}", self.token);
+        // An agent's call says so: the desktop refuses it what is a person's to do.
+        let via = if matches!(source, "mcp" | "chat") { source } else { "" };
+        let h = crate::http::VIA_HEADER;
         let mut response = match op.method {
-            "GET" => self.agent.get(&url).header("authorization", &bearer).call(),
-            "DELETE" => self.agent.delete(&url).header("authorization", &bearer).call(),
-            "POST" => self.agent.post(&url).header("authorization", &bearer).send_json(Value::Object(fields)),
-            "PUT" => self.agent.put(&url).header("authorization", &bearer).send_json(Value::Object(fields)),
-            "PATCH" => self.agent.patch(&url).header("authorization", &bearer).send_json(Value::Object(fields)),
+            "GET" => self.agent.get(&url).header("authorization", &bearer).header(h, via).call(),
+            "DELETE" => self.agent.delete(&url).header("authorization", &bearer).header(h, via).call(),
+            "POST" => self.agent.post(&url).header("authorization", &bearer).header(h, via).send_json(Value::Object(fields)),
+            "PUT" => self.agent.put(&url).header("authorization", &bearer).header(h, via).send_json(Value::Object(fields)),
+            "PATCH" => self.agent.patch(&url).header("authorization", &bearer).header(h, via).send_json(Value::Object(fields)),
             other => return Err(AppError::Internal(format!("unsupported method {other}"))),
         }
         .map_err(unreachable)?;

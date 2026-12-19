@@ -50,6 +50,7 @@ export interface CampaignReportData {
 const ACCEPTANCE: [string, string][] = [
   ["accepted", "Runs accepted"],
   ["partial", "Runs partly accepted"],
+  ["bypassed", "Runs let past a step (bypassed)"],
   ["refused", "Runs refused"],
   ["blocked", "Runs blocked"],
   ["stale", "Runs stale"],
@@ -58,6 +59,8 @@ const ACCEPTANCE: [string, string][] = [
 ];
 const OBLIGATIONS: [string, string][] = [
   ["accepted", "Accepted"],
+  ["bypassed", "Bypassed (not accepted)"],
+  ["bypassed_inside", "Bypassed in runs it called"],
   ["refused", "Refused"],
   ["stale", "Stale"],
   ["blocked", "Blocked"],
@@ -217,7 +220,7 @@ function Group(props: {
         <table className="table" aria-label={`Obligations of ${name}`}>
           <caption>Obligations (mandatory actions)</caption>
           <tbody>
-            {OBLIGATIONS.map(([k, label]) => figure(`obligations.${k}`, label, `${d.obligations?.unit}. ${k === "excluded" ? d.obligations?.excluded : k === "undecided" ? d.obligations?.undecided : ""}`))}
+            {OBLIGATIONS.map(([k, label]) => figure(`obligations.${k}`, label, `${d.obligations?.unit}. ${d.obligations?.[k] ?? ""}`))}
             {figure("receipts.historical", "Earlier results (superseded or stale)", d.obligations?.historical ?? "")}
             {figure("evidence.bytes", "Accepted, evidence held", d.evidence?.rule ?? "")}
             {figure("evidence.citation", "Accepted, evidence cited only", d.evidence?.rule ?? "")}

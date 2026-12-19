@@ -213,6 +213,7 @@ pub fn registry() -> &'static [Op] {
         ops.extend(storage::ops());
         ops.extend(resources::ops());
         ops.extend(crate::publish::ops());
+        ops.extend(crate::bypass::ops());
         // Results and reconciliations may cite file:// evidence: read it before the transaction.
         for o in &mut ops {
             if matches!(o.name, "job_complete" | "job_reconcile" | "external_submit" | "external_reconcile") {
@@ -293,6 +294,12 @@ impl App {
     /// Runs one operation in a transaction. Mutating operations leave an audit record.
     pub fn run(&self, name: &str, input: Value, source: &'static str) -> Result<Value> {
         let op = find(name).ok_or_else(|| AppError::NotFound(format!("unknown operation '{name}'")))?;
+        // What is a person's to do is refused to an agent, not only kept out of its list of tools.
+        if !op.agents && matches!(source, "mcp" | "chat") {
+            return Err(AppError::Forbidden(format!(
+                "'{name}' is a person's to do, through the desktop: an agent cannot call it"
+            )));
+        }
         let mut input = if input.is_null() { json!({}) } else { input };
         if let Some(direct) = &op.direct {
             let output = direct(self, input.clone())?;

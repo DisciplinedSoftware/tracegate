@@ -465,6 +465,37 @@ impl Service {
 }
 
 #[test]
+fn a_bypass_reason_is_published_with_its_run_and_a_secret_in_it_is_found_first() {
+    let (_svc, desk, credential, _) = setup("bypass");
+    run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": _svc.base, "credential": credential }));
+    let source = r#"
+name: Signed
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: sign, kind: "bpmn:task", name: Sign off, data: { mandatory: { accept: [done] }, external: { type: sign, result: { version: 1, outcomes: { done: {} } } } } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: sign }
+  - { from: sign, to: end }
+"#;
+    let p = run(desk.app(), "process_create", json!({ "project_id": desk.project, "source": source }));
+    let item =
+        run(desk.app(), "item_create", json!({ "process_id": p["id"], "name": "signed" }))["id"].as_str().unwrap().to_string();
+    run(desk.app(), "state_close", json!({ "item_id": item, "node_id": "sign" }));
+    run(desk.app(), "bypass_configure", json!({ "project_id": desk.project, "bypass": "allowed", "actor": "ann" }));
+    run(
+        desk.app(),
+        "bypass_request",
+        json!({ "item_id": item, "node_id": "sign", "reason": "signed on paper, see AKIAABCDEFGHIJKLMNOP", "actor": "ann" }),
+    );
+    let preview = run(desk.app(), "share_preview", json!({ "project_id": desk.project }));
+    assert_eq!(preview["blocked"], true, "{preview}");
+    let findings = preview["findings"].to_string();
+    assert!(findings.contains("AWS access key") && findings.contains(&format!("item:{item}/gates")), "{findings}");
+    assert!(!findings.contains("AKIAABCDEFGHIJKLMNOP"), "a finding never repeats the secret");
+}
+
+#[test]
 fn an_unsafe_or_incomplete_revision_is_never_shown() {
     let (mut svc, desk, credential, _) = setup("unsafe");
     run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));

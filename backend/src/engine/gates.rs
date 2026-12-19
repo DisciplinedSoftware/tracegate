@@ -201,9 +201,13 @@ fn mark_stale(ctx: &Ctx, seeds: Vec<(String, String)>) -> Result<()> {
             continue;
         }
         let node: String = ctx.tx.query_row("SELECT node_id FROM receipts WHERE id = ?1", [&id], |r| r.get(0))?;
+        // What rested on it, and what was let past it by a bypass that waived it.
         let mut stmt = ctx.tx.prepare(
             "SELECT DISTINCT r.id FROM receipts r, json_each(r.manifest, '$.upstream') u
-             WHERE r.status = 'current' AND u.value = ?1",
+             WHERE r.status = 'current' AND u.value = ?1
+             UNION
+             SELECT DISTINCT r.id FROM receipts r, json_each(r.manifest, '$.bypassed') b
+             WHERE r.status = 'current' AND json_extract(b.value, '$.receipt_id') = ?1",
         )?;
         let dependents: Vec<String> = stmt.query_map([&id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         drop(stmt);
@@ -227,7 +231,16 @@ pub(super) fn manifest(ctx: &Ctx, item: &Item, node: &Node) -> Result<Value> {
     // this one stale from the start, rather than quietly depend on nothing.
     let mut upstream = Vec::new();
     let mut missing = Vec::new();
+    // A required action a person let the run past is named as such: this result rests on no proof
+    // of it.
+    let mut bypassed = Vec::new();
     for wanted in node.requires() {
+        if let Some(b) = crate::bypass::holds_for_item(ctx, item, &wanted, "action")? {
+            // The result it waived, if there was one: when that goes stale, so does this.
+            let waived = latest_receipt(ctx, &item.id, &wanted)?.map(|r| r.id);
+            bypassed.push(json!({ "node_id": wanted, "bypass_id": b, "receipt_id": waived }));
+            continue;
+        }
         match latest_receipt(ctx, &item.id, &wanted)? {
             Some(r) => upstream.push(json!(r.id)),
             None => missing.push(json!(wanted)),
@@ -244,11 +257,12 @@ pub(super) fn manifest(ctx: &Ctx, item: &Item, node: &Node) -> Result<Value> {
             && let Some(call) = graph.node(&visit.node_id)
         {
             let called_with = manifest(ctx, &parent, call)?;
-            for key in ["inputs", "upstream", "missing"] {
+            for key in ["inputs", "upstream", "missing", "bypassed"] {
                 let list = called_with[key].as_array().cloned().unwrap_or_default();
                 match key {
                     "inputs" => inputs.extend(list),
                     "upstream" => upstream.extend(list),
+                    "bypassed" => bypassed.extend(list),
                     _ => missing.extend(list),
                 }
             }
@@ -258,7 +272,11 @@ pub(super) fn manifest(ctx: &Ctx, item: &Item, node: &Node) -> Result<Value> {
         Some(id) => Some(crate::snapshot::manifest(ctx.tx, id)?.0),
         None => None,
     };
-    Ok(json!({ "inputs": inputs, "upstream": upstream, "missing": missing, "snapshot": snapshot }))
+    let mut out = json!({ "inputs": inputs, "upstream": upstream, "missing": missing, "snapshot": snapshot });
+    if !bypassed.is_empty() {
+        out["bypassed"] = json!(bypassed);
+    }
+    Ok(out)
 }
 
 /// The fingerprint of a manifest, from content only: the digest of each input's value, the
@@ -285,9 +303,14 @@ fn fingerprint(ctx: &Ctx, manifest: &Value) -> Result<String> {
         upstream.push(json!(f));
     }
     upstream.sort_by_key(|u| u.to_string());
-    Ok(digest(
-        &json!({ "inputs": inputs, "upstream": upstream, "missing": manifest["missing"], "snapshot": manifest["snapshot"] }),
-    ))
+    let mut content =
+        json!({ "inputs": inputs, "upstream": upstream, "missing": manifest["missing"], "snapshot": manifest["snapshot"] });
+    // A result resting on a bypass is not the result resting on proof (and without one, the
+    // fingerprint is what it always was).
+    if let Some(b) = manifest.get("bypassed") {
+        content["bypassed"] = b.clone();
+    }
+    Ok(digest(&content))
 }
 
 /// Why a manifest no longer holds, if it does not.
@@ -306,6 +329,23 @@ fn outdated(ctx: &Ctx, manifest: &Value) -> Result<Option<String>> {
     }
     if let Some(node) = manifest["missing"].as_array().and_then(|m| m.first()).and_then(Value::as_str) {
         return Ok(Some(format!("'{node}', which it requires, has no result")));
+    }
+    // A requirement a person let it past holds only as long as the bypass does.
+    for b in manifest["bypassed"].as_array().into_iter().flatten() {
+        let (id, node) = (b["bypass_id"].as_str().unwrap_or_default(), b["node_id"].as_str().unwrap_or_default());
+        let item: Option<(String, String)> = ctx
+            .tx
+            .query_row("SELECT item_id, kind FROM bypasses WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let still = match item {
+            Some((item, kind)) => {
+                crate::bypass::holds_for_item(ctx, &db::load_item(ctx.tx, &item)?, node, &kind)?.as_deref() == Some(id)
+            }
+            None => false,
+        };
+        if !still {
+            return Ok(Some(format!("the bypass {id} of '{node}' it was let past on no longer holds")));
+        }
     }
     for id in manifest["upstream"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         let row: Option<(String, String, String)> = ctx
@@ -402,8 +442,85 @@ pub(super) fn record_receipt(ctx: &Ctx, item: &Item, visit_id: &str, node: &Node
     }))
 }
 
+/// One thing that holds a run back: the step it is about (what a bypass names), the kind of proof
+/// that step lacks (`action`: a result; `progress`: units its loop left unresolved), and why.
+#[derive(Debug, Clone)]
+pub struct Unmet {
+    pub step: String,
+    pub kind: &'static str,
+    pub why: String,
+}
+
+impl Unmet {
+    pub(super) fn action(step: &str, why: String) -> Unmet {
+        Unmet { step: step.to_string(), kind: "action", why }
+    }
+    pub(super) fn progress(step: &str, why: String) -> Unmet {
+        Unmet { step: step.to_string(), kind: "progress", why }
+    }
+}
+
+fn texts(unmet: Vec<Unmet>) -> Vec<String> {
+    unmet.into_iter().map(|u| u.why).collect()
+}
+
 /// Why a node may not be entered (or a state of it started or closed) now; empty when it may.
 pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<String>> {
+    Ok(texts(unmet_steps(ctx, item, graph, node)?))
+}
+
+/// What a step stands on now: its latest run and latest result. An approved bypass waives exactly
+/// this, and no longer holds once it changes (the step ran again, or its result moved on).
+pub(crate) fn standing(ctx: &Ctx, item_id: &str, node_id: &str) -> Result<Value> {
+    let visit = latest_visit(ctx, item_id, node_id)?.map(|v| v.id);
+    let receipt = latest_receipt(ctx, item_id, node_id)?;
+    Ok(json!({
+        "visit_id": visit,
+        "receipt_id": receipt.as_ref().map(|r| r.id.clone()),
+        "receipt_status": receipt.as_ref().map(|r| r.status.clone()),
+    }))
+}
+
+/// Everything that holds a run back now, each with the step it is about: states waiting on what
+/// they require, results held back, loops their progress check stopped, an end its obligations
+/// keep from being reached, and a run whose last state closed without the proof it owes.
+pub fn holding(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Vec<Unmet>> {
+    let mut out: Vec<Unmet> = Vec::new();
+    if item.status != "in_progress" {
+        return Ok(out);
+    }
+    let add = |u: Unmet, out: &mut Vec<Unmet>| {
+        if !out.iter().any(|o| o.step == u.step && o.kind == u.kind) {
+            out.push(u);
+        }
+    };
+    for v in db::open_visits(ctx.tx, &item.id)? {
+        let Some(node) = graph.node(&v.node_id) else { continue };
+        if v.meta.get("progress_paused").is_some() {
+            let detail = v.meta["progress_paused"]["detail"].as_str().unwrap_or("its progress check stopped it");
+            add(Unmet::progress(&node.id, format!("the loop of '{}' is paused: {detail}", node.label())), &mut out);
+        }
+        let Some(blocked) = v.meta.get("blocked") else { continue };
+        if v.meta.get("work_done").is_some() {
+            let why: Vec<&str> = blocked.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            add(Unmet::action(&node.id, format!("the result of '{}' is held back: {}", node.label(), why.join("; "))), &mut out);
+        } else {
+            for u in unmet_steps(ctx, item, graph, node)? {
+                add(u, &mut out);
+            }
+        }
+    }
+    if item.metadata.get("unfinished").is_some() {
+        for u in completion_steps(ctx, item, graph)? {
+            add(u, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+/// [`unmet`], each reason with the step it is about. A step an approved bypass lets the run past
+/// holds nothing back.
+pub fn unmet_steps(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<Unmet>> {
     let mut reasons = Vec::new();
     // A loop that still counts unresolved units does not end, strict process or not.
     if node.role() == Role::End && graph.has_termination() {
@@ -417,22 +534,25 @@ pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<S
         reasons.extend(route_unproven(ctx, item, graph, node.event_type() == "terminate", &wanted)?);
     }
     for id in wanted {
+        if crate::bypass::holds(ctx, item, graph, &id, "action")?.is_some() {
+            continue;
+        }
         let label = graph.node(&id).map(Node::label).unwrap_or_else(|| id.clone());
         let last_run = latest_visit(ctx, &item.id, &id)?;
         let Some(last_run) = last_run else {
-            reasons.push(format!("'{label}' has not run"));
+            reasons.push(Unmet::action(&id, format!("'{label}' has not run")));
             continue;
         };
-        match latest_receipt(ctx, &item.id, &id)? {
-            None => reasons.push(format!("'{label}' has no accepted result (closed by hand, cancelled or still running)")),
-            Some(r) if r.visit_id != last_run.id => reasons
-                .push(format!("the last run of '{label}' left no accepted result (closed by hand, cancelled or still running)")),
-            Some(r) if r.status != "current" => reasons.push(format!("the result of '{label}' is {}: {}", r.status, r.cause)),
-            Some(r) if !r.accepted => {
-                reasons.push(format!("'{label}' ended '{}', which is not one of its accepted outcomes", r.outcome))
+        let why = match latest_receipt(ctx, &item.id, &id)? {
+            None => Some(format!("'{label}' has no accepted result (closed by hand, cancelled or still running)")),
+            Some(r) if r.visit_id != last_run.id => {
+                Some(format!("the last run of '{label}' left no accepted result (closed by hand, cancelled or still running)"))
             }
-            Some(_) => {}
-        }
+            Some(r) if r.status != "current" => Some(format!("the result of '{label}' is {}: {}", r.status, r.cause)),
+            Some(r) if !r.accepted => Some(format!("'{label}' ended '{}', which is not one of its accepted outcomes", r.outcome)),
+            Some(_) => None,
+        };
+        reasons.extend(why.map(|w| Unmet::action(&id, w)));
     }
     Ok(reasons)
 }
@@ -445,6 +565,11 @@ pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<S
 /// What keeps an item that has nothing left open from completing: the same as an end event, for
 /// a path that ended where no end event looks (a condition that held for no flow, for instance).
 pub(super) fn completion_unproven(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Vec<String>> {
+    Ok(texts(completion_steps(ctx, item, graph)?))
+}
+
+/// [`completion_unproven`], each reason with the step it is about.
+pub fn completion_steps(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Vec<Unmet>> {
     let mut reasons = Vec::new();
     if graph.has_termination() {
         reasons.extend(super::progress::unfinished(ctx, item, graph, None)?);
@@ -455,36 +580,49 @@ pub(super) fn completion_unproven(ctx: &Ctx, item: &Item, graph: &Graph) -> Resu
     Ok(reasons)
 }
 
-fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, terminates: bool, skip: &[String]) -> Result<Vec<String>> {
+fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, terminates: bool, skip: &[String]) -> Result<Vec<Unmet>> {
     let mut reasons = Vec::new();
     for m in graph.nodes.iter().filter(|n| n.mandatory().is_some() && !skip.contains(&n.id)) {
         let Some(last) = latest_visit(ctx, &item.id, &m.id)? else { continue };
+        if crate::bypass::holds(ctx, item, graph, &m.id, "action")?.is_some() {
+            continue;
+        }
         if last.status != "closed" {
             if last.meta.get("revalidation").is_some() {
                 // Its last real run is being proven again: nothing to go on until that result is in.
-                reasons.push(format!("'{}' is being run again; its result is not in yet", m.label()));
+                reasons.push(Unmet::action(&m.id, format!("'{}' is being run again; its result is not in yet", m.label())));
             } else if terminates {
-                reasons.push(format!("'{}' is still open, and the end would cut it off", m.label()));
+                reasons.push(Unmet::action(&m.id, format!("'{}' is still open, and the end would cut it off", m.label())));
             }
             continue;
         }
-        match latest_receipt(ctx, &item.id, &m.id)?.filter(|r| r.visit_id == last.id) {
-            Some(r) if r.status == "stale" => reasons.push(format!("the result of '{}' is stale: {}", m.label(), r.cause)),
-            Some(_) => {}
+        let why = match latest_receipt(ctx, &item.id, &m.id)?.filter(|r| r.visit_id == last.id) {
+            Some(r) if r.status == "stale" => Some(format!("the result of '{}' is stale: {}", m.label(), r.cause)),
+            Some(_) => None,
             None if last.meta.get("by_hand").is_some() => {
-                reasons.push(format!("'{}' was closed by hand, which proves nothing", m.label()))
+                Some(format!("'{}' was closed by hand, which proves nothing", m.label()))
             }
-            None => reasons.push(format!("the last run of '{}' ended without a result (it was interrupted)", m.label())),
-        }
+            None => Some(format!("the last run of '{}' ended without a result (it was interrupted)", m.label())),
+        };
+        reasons.extend(why.map(|w| Unmet::action(&m.id, w)));
     }
     for call in graph.nodes.iter().filter(|n| n.called_process().is_some()) {
         let Some(last) = latest_visit(ctx, &item.id, &call.id)? else { continue };
+        if crate::bypass::holds(ctx, item, graph, &call.id, "action")?.is_some() {
+            continue;
+        }
         if last.status != "closed" {
             continue;
         }
+        // The run it called: still linked to it, or cut off from it when the call was closed by
+        // hand or interrupted (the call keeps its id).
         let mut stmt = ctx.tx.prepare("SELECT id FROM items WHERE parent_visit_id = ?1")?;
-        let children: Vec<String> = stmt.query_map([&last.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut children: Vec<String> = stmt.query_map([&last.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         drop(stmt);
+        let called = last.meta_str("child_item");
+        if !called.is_empty() && !children.iter().any(|c| c == called) {
+            children.push(called.to_string());
+        }
         for child_id in children {
             let child = db::load_item(ctx.tx, &child_id)?;
             let child_graph = crate::snapshot::graph_of_item(ctx.tx, &child)?;
@@ -492,10 +630,9 @@ fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, terminates: bool, skip:
                 continue;
             }
             if child.status != "completed" || !child.outcome.is_empty() {
-                reasons.push(format!(
-                    "'{}', called by '{}', did not reach its end with its mandatory checks",
-                    child.name,
-                    call.label()
+                reasons.push(Unmet::action(
+                    &call.id,
+                    format!("'{}', called by '{}', did not reach its end with its mandatory checks", child.name, call.label()),
                 ));
                 continue;
             }
@@ -511,7 +648,10 @@ fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, terminates: bool, skip:
                 )
                 .optional()?;
             if let Some(node) = stale {
-                reasons.push(format!("the result of '{node}' in '{}', called by '{}', is stale", child.name, call.label()));
+                reasons.push(Unmet::action(
+                    &call.id,
+                    format!("the result of '{node}' in '{}', called by '{}', is stale", child.name, call.label()),
+                ));
             }
         }
     }
@@ -578,6 +718,17 @@ impl Run<'_> {
         if visit.meta.get("revalidation").is_some() {
             self.close(&visit.id, &[], ENGINE)?;
             return Ok(true);
+        }
+        // A result held back (worked out from what changed meanwhile) that a person let past.
+        if visit.meta.get("blocked").is_some()
+            && visit.meta.get("work_done").is_some()
+            && let Some(bypass) = crate::bypass::holds(self.ctx, self.item, self.graph, &visit.node_id, "action")?
+        {
+            set_meta(self.ctx, &visit.id, |m| {
+                m.remove("blocked");
+                m.insert("bypassed".into(), json!(bypass));
+            })?;
+            return Ok(false);
         }
         Ok(visit.meta.get("blocked").is_some())
     }
@@ -744,7 +895,10 @@ pub fn report(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Value> {
     for node in graph.nodes.iter().filter(|n| keeps_receipts(graph, n)) {
         let last = latest_visit(ctx, &item.id, &node.id)?;
         let receipt = latest_receipt(ctx, &item.id, &node.id)?;
+        // Let past by a person: never accepted, whatever its result says.
+        let bypass = crate::bypass::holds(ctx, item, graph, &node.id, "action")?;
         let state = match (&last, &receipt) {
+            _ if bypass.is_some() => "bypassed",
             (None, _) => "not_reached",
             (Some(v), _) if v.meta.get("blocked").is_some() => "blocked",
             (Some(v), _) if v.status == "pending" => "waiting",
@@ -758,14 +912,19 @@ pub fn report(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Value> {
             (Some(v), _) if v.meta.get("ended").is_some() => "cancelled",
             (Some(_), _) => "closed_without_result",
         };
-        gates.push(json!({
+        let mut gate = json!({
             "node_id": node.id, "node_name": node.label(), "mandatory": node.mandatory().is_some(),
             "requires": node.requires(), "state": state,
             "receipt_id": receipt.as_ref().map(|r| r.id.clone()),
             "outcome": receipt.as_ref().map(|r| r.outcome.clone()),
             "cause": receipt.as_ref().filter(|r| r.status != "current").map(|r| r.cause.clone()),
             "blocked": last.as_ref().and_then(|v| v.meta.get("blocked").cloned()),
-        }));
+        });
+        // Only when there is one: a record without a bypass is what it always was.
+        if let Some(b) = bypass {
+            gate["bypass_id"] = json!(b);
+        }
+        gates.push(gate);
     }
     let mut stmt = ctx.tx.prepare(
         "SELECT id, node_id, visit_id, job_id, operation_id, outcome, accepted, manifest, fingerprint, status, cause,
@@ -793,5 +952,19 @@ pub fn report(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Value> {
         })
         .collect();
     let unfinished = item.metadata.get("unfinished").cloned().unwrap_or(json!([]));
-    Ok(json!({ "strict": graph.is_strict(), "gates": gates, "held": held, "receipts": receipts, "unfinished": unfinished }))
+    let mut out =
+        json!({ "strict": graph.is_strict(), "gates": gates, "held": held, "receipts": receipts, "unfinished": unfinished });
+    let mut bypasses = crate::bypass::of_item(ctx, &item.id)?;
+    for b in &mut bypasses {
+        // Whether it still lets the run past its step (an approved one lapses when what it waived changes).
+        let node = b["node_id"].as_str().unwrap_or_default().to_string();
+        let kind = b["kind"].as_str().unwrap_or("action").to_string();
+        let holds =
+            b["state"] == "approved" && crate::bypass::holds(ctx, item, graph, &node, &kind)?.as_deref() == b["id"].as_str();
+        b["holds"] = json!(holds);
+    }
+    if !bypasses.is_empty() {
+        out["bypasses"] = json!(bypasses);
+    }
+    Ok(out)
 }

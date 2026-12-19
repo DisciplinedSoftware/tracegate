@@ -303,7 +303,11 @@ fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
         None => None,
     };
     Ok(ItemView {
-        gates: if p.graph.is_strict() { Some(engine::gate_report(ctx, &item, &p.graph)?) } else { None },
+        gates: if p.graph.is_strict() || has_bypasses(ctx, &item.id)? {
+            Some(engine::gate_report(ctx, &item, &p.graph)?)
+        } else {
+            None
+        },
         parent,
         snapshot,
         external_requests: super::external::requests_of_item(ctx.tx, &item_id_for_requests)?,
@@ -1082,4 +1086,9 @@ fn item_history(ctx: &Ctx, input: IdInput) -> Result<Value> {
         "item": item, "visits": visits, "notes": notes, "documents": documents, "jobs": jobs,
         "subscriptions": subscriptions, "children": children, "events": events
     }))
+}
+
+/// Whether anyone asked to let the item past a step: its gates are then shown, strict or not.
+fn has_bypasses(ctx: &Ctx, item_id: &str) -> Result<bool> {
+    Ok(ctx.tx.query_row("SELECT COUNT(*) > 0 FROM bypasses WHERE item_id = ?1", [item_id], |r| r.get(0))?)
 }

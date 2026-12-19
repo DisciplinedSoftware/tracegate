@@ -3,6 +3,7 @@
 pub mod asof;
 pub mod blobstore;
 pub mod bpmn;
+pub mod bypass;
 pub mod calendar;
 pub mod contract;
 pub mod db;

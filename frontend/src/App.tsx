@@ -8,6 +8,7 @@ import { Overview } from "./pages/Overview";
 import { ProcessPage } from "./pages/ProcessPage";
 import { Processes } from "./pages/Processes";
 import { Sharing } from "./pages/Sharing";
+import { BypassSettings } from "./pages/BypassSettings";
 import { Campaigns } from "./pages/Campaigns";
 import { ProjectProvider, ProjectSwitcher } from "./project";
 import { ChatPanel } from "./chat";
@@ -117,6 +118,7 @@ export function App() {
             <NavLink to="/decisions">Decisions</NavLink>
             <NavLink to="/campaigns">Campaigns</NavLink>
             <NavLink to="/sharing">Sharing</NavLink>
+            <NavLink to="/bypass">Bypass</NavLink>
           </nav>
           <button
             className={chatShown ? "chat-toggle active" : "chat-toggle"}
@@ -151,6 +153,7 @@ export function App() {
               <Route path="/decisions" element={<Decisions />} />
               <Route path="/campaigns" element={<Campaigns />} />
               <Route path="/sharing" element={<Sharing />} />
+              <Route path="/bypass" element={<BypassSettings />} />
               <Route path="/items/:itemId" element={<ItemPage />} />
               <Route
                 path="*"

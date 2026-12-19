@@ -1,6 +1,7 @@
 //! A report as of an earlier moment is the report that was made then: during a campaign with a
-//! retry, a stale result, a replaced baseline, called runs, a changed definition and an archived
-//! run, the campaign, process and gate reports are taken at six moments; made again at the end with
+//! retry, a stale result, a replaced baseline, called runs, a changed definition, an archived run,
+//! waits, and a bypass pending then approved, the campaign, process and gate reports are taken at
+//! ten moments; made again at the end with
 //! `as_of`, each is equal to the one taken then, field for field. Alone in its file: it moves the
 //! clock, which is the same for every test of a test program.
 
@@ -105,6 +106,7 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     let train_id = id(run(&app, "process_create", json!({ "project_id": project, "source": train("Check A") })));
     let bench = id(run(&app, "process_create", json!({ "project_id": project, "source": BENCH })));
     let batch = id(run(&app, "process_create", json!({ "project_id": project, "source": BATCH })));
+    let gated = id(run(&app, "process_create", json!({ "project_id": project, "source": GATED.replace("CONTRACT", CONTRACT) })));
     let mut items: Vec<String> = Vec::new();
     let mut taken: Vec<Taken> = Vec::new();
     // Every report, now; then the clock moves on before the next change (less than a lease).
@@ -233,6 +235,31 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     items.retain(|i| *i != r2);
     take(&app, &items);
 
+    // 9. g1's check failed: its verification waits, blocked; a bypass of the check is asked for
+    // and confirmed, not yet approved.
+    run(&app, "bypass_configure", json!({ "project_id": project, "bypass": "allowed", "actor": "ann" }));
+    let g1 = id(run(&app, "item_create", json!({ "process_id": gated, "name": "g1" })));
+    items.push(g1.clone());
+    let c = claim(&app);
+    run(
+        &app,
+        "job_complete",
+        json!({ "job_id": c["id"], "token": c["token"], "exit_code": 1,
+                "result": { "tracegate_result": 1, "operation_id": c["operation_id"], "attempt_id": c["attempt_id"],
+                            "definition_digest": c["definition_digest"], "outcome": "fail", "data": {}, "evidence": [] } }),
+    );
+    let asked =
+        run(&app, "bypass_request", json!({ "item_id": g1, "node_id": "check", "reason": "checked by hand", "actor": "ann" }));
+    run(&app, "bypass_confirm", json!({ "bypass_id": asked["id"], "typed": "Check", "actor": "ann" }));
+    take(&app, &items);
+
+    // 10. Approved: g1 went past the check, bypassed, and completed.
+    run(&app, "bypass_approve", json!({ "bypass_id": asked["id"], "actor": "ann" }));
+    let v = claim(&app);
+    pass(&app, &v);
+    assert_eq!(run(&app, "item_get", json!({ "item_id": g1 }))["status"], "completed");
+    take(&app, &items);
+
     // Made again now, each as of its moment: the same report.
     assert!(taken.iter().map(|t| t.moment.clone()).collect::<std::collections::BTreeSet<_>>().len() >= 8);
     for t in &taken {
@@ -272,6 +299,24 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     assert!(over["totals"]["counts"].get("waits.locks").is_none_or(|n| n == 0), "{}", over["totals"]["counts"]);
     assert!(!over.to_string().contains(&format!("\"{r2}\"")), "r2 is gone from the report of now");
     let _ = a1;
+    // Blocked with a bypass pending at 9; bypassed at 10, counted apart, never accepted.
+    let gate_at = |k: usize| {
+        let gates = run(&app, "item_gates", json!({ "item_id": g1, "as_of": at(k) }));
+        let check = gates["gates"].as_array().unwrap().iter().find(|g| g["node_id"] == "check").unwrap().clone();
+        (gates, check)
+    };
+    let (pending, check) = gate_at(8);
+    assert_eq!(check["state"], "rejected", "{check}");
+    assert_eq!(pending["bypasses"][0]["state"], "confirmed", "{pending}");
+    assert_eq!(pending["gates"].as_array().unwrap().iter().find(|g| g["node_id"] == "verify").unwrap()["state"], "blocked");
+    let (done, check) = gate_at(9);
+    assert_eq!(check["state"], "bypassed", "{check}");
+    assert_eq!(done["bypasses"][0]["state"], "approved");
+    let counts =
+        |k: usize| run(&app, "report_campaign", json!({ "project_id": project, "as_of": at(k) }))["totals"]["counts"].clone();
+    assert!(counts(8).get("obligations.bypassed").is_none(), "{}", counts(8));
+    assert_eq!(counts(9)["obligations.bypassed"], 1, "{}", counts(9));
+    assert!(counts(7).get("obligations.bypassed").is_none());
 
     // A moment before the workspace was made is refused; one still to come is now; a wrong one says so.
     let refused = app.run("report_campaign", json!({ "campaign_id": campaign, "as_of": "2001-01-01T00:00:00Z" }), "cli");
@@ -305,6 +350,20 @@ nodes:
 edges:
   - { from: start, to: batch }
   - { from: batch, to: end }
+"#;
+
+/// A check, and a verification that requires it.
+const GATED: &str = r#"
+name: Gated
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: check, kind: "bpmn:task", name: Check, run: { command: ./check, allow_failure: true, result: CONTRACT }, data: { mandatory: { accept: [pass] } } }
+  - { id: verify, kind: "bpmn:task", run: { command: ./verify, allow_failure: true, result: CONTRACT }, data: { mandatory: { accept: [pass] }, requires: [check] } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: verify }
+  - { from: verify, to: end }
 "#;
 
 fn numbers(report: &Value) -> Value {

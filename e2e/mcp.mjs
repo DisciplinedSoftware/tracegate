@@ -17,11 +17,14 @@ const { tools } = await client.listTools();
 const openapi = await (await fetch(base + "/api/openapi.json")).json();
 const restOps = Object.values(openapi.paths).flatMap((p) => Object.values(p).map((o) => o.operationId));
 const transportOnly = ["document_upload", "document_download"]; // browser forms of document_add / document_read
-const personOnly = restOps.filter((o) => o.startsWith("share_") && o !== "share_status");
+// Confirming, approving and settling a bypass are a person's too; an agent may ask for one, and read.
+const bypassByPerson = ["bypass_confirm", "bypass_approve", "bypass_refuse", "bypass_withdraw", "bypass_configure", "bypass_rule", "bypass_people"];
+const personOnly = restOps.filter((o) => (o.startsWith("share_") && o !== "share_status") || bypassByPerson.includes(o));
 assert.ok(personOnly.includes("share_publish_now") && personOnly.includes("share_link_create"), personOnly.join());
+assert.ok(bypassByPerson.every((o) => restOps.includes(o)), "every bypass step a person takes is a REST route");
 const names = tools.map((t) => t.name).sort();
 assert.deepEqual(names, restOps.filter((o) => !transportOnly.includes(o) && !personOnly.includes(o)).sort());
-console.log(`tools: ${tools.length}, the REST operations but ${personOnly.length} for sharing, which a person decides`);
+console.log(`tools: ${tools.length}, the REST operations but ${personOnly.length} for sharing and bypass, which a person decides`);
 
 const call = async (name, args = {}) => {
   const r = await client.callTool({ name, arguments: args });
@@ -142,4 +145,10 @@ const all = await (await fetch(`${base}/api/notes?item_id=${item.id}&node_id=`))
 assert.equal(all.notes.filter((n) => /^(stdio|rest) \d+$/.test(n.body)).length, 80);
 const seen = await (await fetch(`${base}/api/notes?item_id=${item.id}&node_id=`)).json();
 assert.ok(seen.notes.some((n) => n.body === "Added over stdio."), "the desktop holds what was written over stdio");
+// A call over stdio reaches the desktop as an agent's, though it goes there over REST: what is a
+// person's to do is refused to it, and its writes are recorded as an agent's.
+const stdioAudit = await (await fetch(`${base}/api/audit?item_id=${item.id}&limit=1000`)).json();
+const stdioNote = stdioAudit.entries.find((e) => e.op === "note_add" && e.detail?.body === "Added over stdio.");
+assert.equal(stdioNote?.source, "mcp", JSON.stringify(stdioNote));
+assert.ok(stdioAudit.entries.some((e) => e.op === "note_add" && e.source === "rest"), "the REST writes stay a person's");
 console.log("stdio: ok");

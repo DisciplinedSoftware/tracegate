@@ -17,7 +17,7 @@ pub fn seconds_between(from: &str, to: &str) -> Option<f64> {
 pub fn coverage(counts: &BTreeMap<String, i64>) -> Value {
     let count = |k: &str| counts.get(k).copied().unwrap_or(0);
     let accepted = count("obligations.accepted");
-    let known = ["accepted", "refused", "stale", "blocked", "cancelled", "unproven", "pending"]
+    let known = ["accepted", "bypassed", "refused", "stale", "blocked", "cancelled", "unproven", "pending"]
         .iter()
         .map(|s| count(&format!("obligations.{s}")))
         .sum::<i64>();

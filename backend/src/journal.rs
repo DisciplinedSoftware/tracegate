@@ -71,6 +71,9 @@ pub const TABLES: &[(&str, &[&str])] = &[
     ("progress_marks", &[]),
     ("capacity_pools", &["updated_at"]),
     ("waits", &[]),
+    ("bypass_rules", &[]),
+    ("bypasses", &[]),
+    ("people", &[]),
 ];
 
 /// Columns never written to the journal: the keys workers and outside requests report with.
@@ -712,6 +715,11 @@ pub fn bundle(conn: &Connection, item_id: &str) -> Result<Value> {
     let receipts = rows(
         "SELECT id, item_id, node_id, outcome, accepted, status, fingerprint, created_at FROM receipts WHERE item_id IN ({items}) ORDER BY rowid",
     )?;
+    // Each step a person let the run past without its proof, and who asked, confirmed and decided.
+    let bypasses = rows(
+        "SELECT id, item_id, node_id, kind, state, reason, requested_by, confirmed_by, decided_by, decided_at
+           FROM bypasses WHERE item_id IN ({items}) ORDER BY requested_at, id",
+    )?;
     let definitions = rows(
         "SELECT i.id AS item_id, i.snapshot_id, s.digest, p.id AS process_id, p.version FROM items i
            LEFT JOIN snapshots s ON s.id = i.snapshot_id LEFT JOIN processes p ON p.id = i.process_id WHERE i.id IN ({items})",
@@ -720,7 +728,7 @@ pub fn bundle(conn: &Connection, item_id: &str) -> Result<Value> {
     Ok(json!({
         "format": "tracegate-proof", "version": 1, "exported_at": now(),
         "project_id": project, "item": { "id": item_id, "name": name, "process_id": process }, "items": list,
-        "definitions": definitions, "evidence": evidence, "receipts": receipts, "withheld": withheld,
+        "definitions": definitions, "evidence": evidence, "receipts": receipts, "bypasses": bypasses, "withheld": withheld,
         "head": head, "chain": chain,
     }))
 }
@@ -1084,7 +1092,21 @@ pub fn verify_bundle(bundle: &Value, heads: &[Head]) -> Report {
     for (list, table, fields) in [
         ("evidence", "evidence", &["sha256", "size", "role", "item_id"][..]),
         ("receipts", "receipts", &["outcome", "accepted", "fingerprint", "item_id"][..]),
+        ("bypasses", "bypasses", &["state", "node_id", "reason", "item_id", "decided_by"][..]),
     ] {
+        // Nothing its journal recorded about these runs is left out of the list.
+        let listed: BTreeSet<&str> = bundle[list].as_array().into_iter().flatten().filter_map(|e| e["id"].as_str()).collect();
+        let prefix = format!("{table}:");
+        let mut left_out: Vec<&str> = rows
+            .iter()
+            .filter(|(subject, row)| row["item_id"].as_str().is_some_and(|i| items.contains(i)) && subject.starts_with(&prefix))
+            .map(|(subject, _)| &subject[prefix.len()..])
+            .filter(|id| !listed.contains(id))
+            .collect();
+        left_out.sort();
+        for id in left_out {
+            report.problems.push(format!("{table}:{id}: its journal recorded it for this run, but the bundle does not list it"));
+        }
         for e in bundle[list].as_array().into_iter().flatten() {
             let id = e["id"].as_str().unwrap_or("");
             match rows.get(&format!("{table}:{id}")) {

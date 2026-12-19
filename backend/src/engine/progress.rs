@@ -428,6 +428,8 @@ impl Run<'_> {
             return Ok(true);
         }
         let vars = self.vars_at(visit)?;
+        // A person let the loop past its stop (an approved bypass of what it stood on): it runs.
+        let let_through = crate::bypass::holds(self.ctx, self.item, self.graph, &node.id, "progress")?;
         let place = match place(self.ctx, self.item, node, &policy, &vars)? {
             Ok(p) => p,
             Err(problem) => {
@@ -454,7 +456,7 @@ impl Run<'_> {
         // The run before this one ended without being measured (it failed, was interrupted or closed
         // by hand): that is a run without progress too.
         self.unmeasured(&place, &policy, node, &visit.id)?;
-        if let Some((code, detail)) = paused(self.ctx, &place, &policy, true)? {
+        if let Some((code, detail)) = paused(self.ctx, &place, &policy, true)?.filter(|_| let_through.is_none()) {
             let text = format!(
                 "Paused by its progress check: {detail}. It goes on once a person records a correction with a reason{}.",
                 if policy.inputs.is_empty() {
@@ -486,6 +488,9 @@ impl Run<'_> {
         set_meta(self.ctx, &visit.id, |m| {
             m.remove("progress_paused");
             m.insert("progress".into(), json!({ "scope": place.scope, "epoch": place.epoch }));
+            if let Some(b) = &let_through {
+                m.insert("bypassed".into(), json!(b));
+            }
         })?;
         Ok(true)
     }
@@ -538,9 +543,13 @@ impl Run<'_> {
                 ENGINE_ACTOR,
             )?;
         }
-        let Some((code, detail)) = paused(self.ctx, &now_at, &policy, false)? else {
+        let let_through = crate::bypass::holds(self.ctx, self.item, self.graph, &node.id, "progress")?;
+        let Some((code, detail)) = paused(self.ctx, &now_at, &policy, false)?.filter(|_| let_through.is_none()) else {
             set_meta(self.ctx, &visit.id, |m| {
                 m.remove("progress_paused");
+                if let Some(b) = &let_through {
+                    m.insert("bypassed".into(), json!(b));
+                }
             })?;
             return Ok(false);
         };
@@ -619,11 +628,15 @@ const ENGINE_ACTOR: &str = "";
 /// What keeps the item from ending: a loop whose last measurement still counts unresolved units.
 /// `end`: the end event that would be reached (only loops of its sub-process or above count), or
 /// none when the item would complete with nothing left open.
-pub(super) fn unfinished(ctx: &Ctx, item: &Item, graph: &Graph, end: Option<&Node>) -> Result<Vec<String>> {
+pub(super) fn unfinished(ctx: &Ctx, item: &Item, graph: &Graph, end: Option<&Node>) -> Result<Vec<super::gates::Unmet>> {
+    use super::gates::Unmet;
     let mut reasons = Vec::new();
     for p in graph.nodes.iter() {
         let Some(policy) = p.progress() else { continue };
         if policy.unresolved_var().is_none() {
+            continue;
+        }
+        if crate::bypass::holds(ctx, item, graph, &p.id, "progress")?.is_some() {
             continue;
         }
         if let Some(end) = end
@@ -643,7 +656,10 @@ pub(super) fn unfinished(ctx: &Ctx, item: &Item, graph: &Graph, end: Option<&Nod
         let place = match place(ctx, item, p, &policy, item.vars())? {
             Ok(place) => place,
             Err(problem) => {
-                reasons.push(format!("the progress check of '{}' cannot tell its scope: {problem}", p.label()));
+                reasons.push(Unmet::progress(
+                    &p.id,
+                    format!("the progress check of '{}' cannot tell its scope: {problem}", p.label()),
+                ));
                 continue;
             }
         };
@@ -656,20 +672,36 @@ pub(super) fn unfinished(ctx: &Ctx, item: &Item, graph: &Graph, end: Option<&Nod
             )
             .optional()?;
         match last {
-            None => reasons.push(format!("'{}' has not measured what remains of its work", p.label())),
+            None => reasons.push(Unmet::progress(&p.id, format!("'{}' has not measured what remains of its work", p.label()))),
             Some((Some(0), _)) => {}
             Some((left, units)) => {
                 let units: Option<BTreeSet<String>> = units.and_then(|u| serde_json::from_str(&u).ok());
-                reasons.push(format!(
-                    "'{}' leaves {} unresolved{}: the loop is not finished, whatever was accepted on the way",
-                    p.label(),
-                    left.map(|n| n.to_string()).unwrap_or_else(|| "some".into()),
-                    listed(units.as_ref())
+                reasons.push(Unmet::progress(
+                    &p.id,
+                    format!(
+                        "'{}' leaves {} unresolved{}: the loop is not finished, whatever was accepted on the way",
+                        p.label(),
+                        left.map(|n| n.to_string()).unwrap_or_else(|| "some".into()),
+                        listed(units.as_ref())
+                    ),
                 ));
             }
         }
     }
     Ok(reasons)
+}
+
+/// What a loop's step stands on now: the latest mark of its scope. An approved bypass of its
+/// unresolved units waives exactly this, and no longer holds once the loop goes round again.
+pub(crate) fn standing(ctx: &Ctx, item: &Item, node: &Node) -> Result<Value> {
+    let Some(policy) = node.progress() else { return Ok(json!({ "mark": null })) };
+    let Ok(place) = place(ctx, item, node, &policy, item.vars())? else { return Ok(json!({ "mark": null })) };
+    let mark: Option<i64> = ctx
+        .tx
+        .query_row("SELECT MAX(seq) FROM progress_marks WHERE scope = ?1", [&place.scope], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(json!({ "scope": place.scope, "mark": mark }))
 }
 
 /// A person corrects a paused loop, with a reason: the loop goes on, compared afresh from here.

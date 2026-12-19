@@ -23,6 +23,7 @@
 //! appended to the visit log.
 
 mod gates;
+pub use gates::{Unmet, holding};
 mod progress;
 mod track;
 pub use gates::{Receipt, check_manual, inputs_changed, report as gate_report, revalidate, unmet};
@@ -4433,4 +4434,13 @@ pub fn retry_job(ctx: &Ctx, job: &Job) -> Result<()> {
         params![job.id, rendered.to_string(), spec.pool(), spec.retries as i64 + 1],
     )?;
     Ok(())
+}
+
+/// What a step of an item stands on now, for a bypass of the given kind to name (see
+/// [`crate::bypass`]): its latest run and result, or the latest mark of its loop.
+pub fn standing(ctx: &Ctx, item: &Item, graph: &Graph, node_id: &str, kind: &str) -> Result<Value> {
+    match (kind, graph.node(node_id)) {
+        ("progress", Some(node)) => progress::standing(ctx, item, node),
+        _ => gates::standing(ctx, &item.id, node_id),
+    }
 }

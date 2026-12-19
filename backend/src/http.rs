@@ -184,13 +184,30 @@ fn coerce(op: &Op, key: &str, raw: &str) -> Value {
 }
 
 pub(crate) async fn run(app: Arc<App>, name: &'static str, input: Value) -> Result<Value, AppError> {
-    tokio::task::spawn_blocking(move || app.run(name, input, "rest"))
+    run_as(app, name, input, "rest").await
+}
+
+/// The header an agent's client (`tracegate mcp`, over stdio) sends with each call, so that the
+/// desktop treats the call as an agent's. It can only mark a call as an agent's, never lift that.
+pub const VIA_HEADER: &str = "x-tracegate-via";
+
+fn source_of(headers: &axum::http::HeaderMap) -> &'static str {
+    match headers.get(VIA_HEADER).and_then(|v| v.to_str().ok()) {
+        Some(via) if via.eq_ignore_ascii_case("mcp") => "mcp",
+        Some(via) if via.eq_ignore_ascii_case("chat") => "chat",
+        _ => "rest",
+    }
+}
+
+async fn run_as(app: Arc<App>, name: &'static str, input: Value, source: &'static str) -> Result<Value, AppError> {
+    tokio::task::spawn_blocking(move || app.run(name, input, source))
         .await
         .map_err(|e| AppError::Internal(format!("operation panicked: {e}")))?
 }
 
 async fn dispatch(
     app: Arc<App>,
+    source: &'static str,
     op: &'static Op,
     path: HashMap<String, String>,
     query: HashMap<String, String>,
@@ -210,7 +227,7 @@ async fn dispatch(
     for (k, v) in path {
         input.insert(k, json!(v));
     }
-    run(app, op.name, Value::Object(input)).await.map(Json)
+    run_as(app, op.name, Value::Object(input), source).await.map(Json)
 }
 
 /// What the owner says about itself at `/api/health`.
@@ -235,11 +252,13 @@ pub fn router(app: Arc<App>, options: HttpOptions) -> Router {
         .route("/openapi.json", get(|| async { Json(ops::openapi()) }))
         .merge(crate::transfer::routes());
     for op in ops::surface() {
-        let handler =
-            move |State(app): State<Arc<App>>,
-                  path: Option<Path<HashMap<String, String>>>,
-                  Query(query): Query<HashMap<String, String>>,
-                  body: Bytes| async move { dispatch(app, op, path.map(|p| p.0).unwrap_or_default(), query, body).await };
+        let handler = move |State(app): State<Arc<App>>,
+                            headers: axum::http::HeaderMap,
+                            path: Option<Path<HashMap<String, String>>>,
+                            Query(query): Query<HashMap<String, String>>,
+                            body: Bytes| async move {
+            dispatch(app, source_of(&headers), op, path.map(|p| p.0).unwrap_or_default(), query, body).await
+        };
         let method_router = match op.method {
             "GET" => get(handler),
             "POST" => post(handler),

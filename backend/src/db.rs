@@ -606,6 +606,48 @@ CREATE TABLE IF NOT EXISTS share_reviews (
     at          TEXT NOT NULL,
     PRIMARY KEY (project_id, subject)
 );
+-- Whether the mandatory steps of a process, or one step of it, may be bypassed: `allowed` 1 or 0.
+-- The nearest set wins (step, then process, then the project's `bypass`); unset, it is not allowed.
+CREATE TABLE IF NOT EXISTS bypass_rules (
+    id          TEXT PRIMARY KEY,
+    process_id  TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+    node_id     TEXT,
+    allowed     INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    actor       TEXT NOT NULL DEFAULT '',
+    at          TEXT NOT NULL
+);
+-- A request to let a run past one mandatory step it does not meet, and what became of it. What it
+-- waives is named (`waives`): the run, result or progress mark the step stood on when it was asked
+-- for. A bypass never makes a result accepted: the step stays unmet, and is marked bypassed.
+CREATE TABLE IF NOT EXISTS bypasses (
+    id            TEXT PRIMARY KEY,
+    item_id       TEXT NOT NULL REFERENCES items(id),
+    node_id       TEXT NOT NULL,
+    node_name     TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK (kind IN ('action', 'progress')),
+    waives        TEXT NOT NULL,
+    unmet         TEXT NOT NULL,
+    reason        TEXT NOT NULL,
+    approval      TEXT NOT NULL CHECK (approval IN ('same_person', 'another_person')),
+    state         TEXT NOT NULL CHECK (state IN ('requested', 'confirmed', 'approved', 'refused', 'withdrawn')),
+    requested_by  TEXT NOT NULL,
+    requested_via TEXT NOT NULL,
+    requested_at  TEXT NOT NULL,
+    confirmed_by  TEXT,
+    confirmed_at  TEXT,
+    decided_by    TEXT,
+    decided_at    TEXT,
+    note          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS bypasses_item ON bypasses(item_id, node_id);
+-- The people of this desktop who may approve what another person asked for. Names are what each
+-- says they are (`actor`): this names roles, it does not authenticate anyone.
+CREATE TABLE IF NOT EXISTS people (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    role        TEXT NOT NULL CHECK (role IN ('owner', 'approver', 'member')),
+    created_at  TEXT NOT NULL
+);
 "#;
 
 /// What `workspace.json` says a store is. A data directory without it, or with another format or
@@ -882,6 +924,10 @@ pub(crate) fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
         ("processes", "archived_at", "TEXT"),
         ("external_requests", "claims", "TEXT NOT NULL DEFAULT '{}'"),
         ("sharing", "max_file_bytes", "INTEGER NOT NULL DEFAULT 10485760"),
+        // Whether the project's mandatory steps may be bypassed: unset, `allowed`, `not_allowed`
+        // (both overridden by a process or step), or `forbidden` (whatever they say).
+        ("projects", "bypass", "TEXT"),
+        ("projects", "bypass_approval", "TEXT NOT NULL DEFAULT 'same_person'"),
     ] {
         let has: bool =
             conn.query_row(&format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| {

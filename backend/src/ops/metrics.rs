@@ -405,6 +405,8 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, 
         let node = text(&g["node_id"]);
         let bucket = match g["state"].as_str().unwrap_or_default() {
             "accepted" => "accepted",
+            // Let past by a person: counted apart, never as accepted.
+            "bypassed" => "bypassed",
             "rejected" => "refused",
             "stale" => "stale",
             "blocked" => "blocked",
@@ -444,6 +446,35 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, 
             );
         }
     }
+    // A step let past that has no mandatory gate of its own (a loop's progress stop, a call, a
+    // process that is not strict) is a bypassed obligation all the same.
+    let gated: BTreeSet<String> = report["gates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["mandatory"] == json!(true))
+        .map(|g| text(&g["node_id"]))
+        .collect();
+    let approved = rows(
+        ctx,
+        "SELECT DISTINCT node_id, node_name, kind FROM bypasses WHERE item_id = ?1 AND state = 'approved' ORDER BY node_id, kind",
+        &[&item.id],
+    )?;
+    let mut counted = std::collections::HashSet::new();
+    for b in approved {
+        let node = text(&b[0]);
+        if gated.contains(&node) || counted.contains(&node) {
+            continue;
+        }
+        if let Some(id) = crate::bypass::holds(ctx, item, graph, &node, b[2].as_str().unwrap_or("action"))? {
+            counted.insert(node.clone());
+            *seen.entry("bypassed").or_default() += 1;
+            t.add(
+                "obligations.bypassed",
+                json!({ "item_id": item.id, "node_id": node, "node_name": b[1], "bypass_id": id, "visit_path": latest_visit(&node) }),
+            );
+        }
+    }
     for r in report["receipts"].as_array().into_iter().flatten() {
         let outcome = text(&r["outcome"]);
         if r["status"] != json!("current") {
@@ -455,7 +486,14 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, 
         }
     }
     let obligations: i64 = seen.iter().filter(|(k, _)| **k != "excluded").map(|(_, v)| v).sum();
-    let acceptance = if obligations == 0 {
+    // A run it called that a person let past a step is not proven either: it shows here too, so a
+    // bypass is not laundered through a call.
+    let inside = bypassed_inside(ctx, &item.id)?;
+    for b in &inside {
+        t.add("obligations.bypassed_inside", b.clone());
+    }
+    let accepted_or_bypassed = seen.get("accepted").copied().unwrap_or(0) + seen.get("bypassed").copied().unwrap_or(0);
+    let acceptance = if obligations == 0 && inside.is_empty() {
         "no_obligations"
     } else if seen.contains_key("refused") {
         "refused"
@@ -463,8 +501,10 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, 
         "stale"
     } else if seen.contains_key("blocked") {
         "blocked"
-    } else if finished && seen.get("accepted") == Some(&obligations) {
+    } else if finished && seen.get("accepted") == Some(&obligations) && inside.is_empty() {
         "accepted"
+    } else if finished && accepted_or_bypassed == obligations {
+        "bypassed"
     } else if seen.contains_key("accepted") {
         "partial"
     } else {
@@ -579,8 +619,8 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, 
 fn definitions() -> Value {
     json!({
         "runs": { "unit": "runs (items)", "basis": "the items of the scope, archived ones (put away instead of deleted, because evidence refers to them, with the runs they called) included and also counted apart, unless the report leaves them out; a child run (an item a call activity sent out) is counted apart, in the group of its own process", "execution": "not started, in progress, completed: where the engine is, not whether the result is accepted" },
-        "runs.acceptance": { "unit": "runs", "rule": "refused: an obligation has a current result that is not accepted; stale: one rests on a replaced input; blocked: one cannot go on; accepted: finished and every applicable obligation accepted; partial: some accepted, not all; pending: none accepted yet; no obligations: nothing mandatory on its route, so acceptance is not known (not counted as accepted)" },
-        "obligations": { "unit": "obligations: one mandatory action of one run, judged by its latest visit and receipt, on the definition the run is pinned to", "excluded": "actions a finished run did not reach (unselected alternatives), and actions an open run can no longer reach", "undecided": "actions an open run has not reached and still can: not counted in the denominator, which is then unknown", "unproven": "no current result: closed without one, or its latest replaced by a later run", "historical": "superseded and stale receipts are history, not current results" },
+        "runs.acceptance": { "unit": "runs", "rule": "refused: an obligation has a current result that is not accepted; stale: one rests on a replaced input; blocked: one cannot go on; accepted: finished and every applicable obligation accepted, with nothing bypassed in the runs it called; bypassed: finished, and a person let it (or a run it called) past an obligation, the rest accepted; partial: some accepted, not all; pending: none accepted yet; no obligations: nothing mandatory on its route, so acceptance is not known (not counted as accepted)" },
+        "obligations": { "unit": "obligations: one mandatory action of one run, judged by its latest visit and receipt, on the definition the run is pinned to", "excluded": "actions a finished run did not reach (unselected alternatives), and actions an open run can no longer reach", "undecided": "actions an open run has not reached and still can: not counted in the denominator, which is then unknown", "unproven": "no current result: closed without one, or its latest replaced by a later run", "bypassed": "a person let the run past it (asked with a reason, confirmed, approved): in the denominator, never accepted", "bypassed_inside": "steps of runs it called that a person let past (not counted in its own obligations)", "historical": "superseded and stale receipts are history, not current results" },
         "coverage": { "unit": "obligations", "numerator": "obligations with a current accepted receipt", "denominator": "applicable obligations: reached by their runs, unselected alternatives excluded; unknown (at least n) while open runs may still reach more; empty when there are none", "basis": "as of `as_of`" },
         "evidence": { "unit": "accepted obligations", "rule": "bytes: Tracegate holds the result's evidence and checked its digest; citation: only a locator and a digest someone gave; none: the result cites nothing" },
         "iterations": { "attempts": "attempts of commands, each counted once", "successful_attempts": "attempts that completed (whatever outcome their result gave)", "retries": "attempts after the first of the same run of a command", "failed_attempts": "attempts that failed, were lost or are in doubt", "rework_entries": "entries into a state beyond the first of the same run (a parallel join entered once per branch and the runs of a repeated action are not rework)", "progress": "rounds of a loop with a progress check, judged progress (or finished: nothing left unresolved) or not" },
@@ -588,4 +628,24 @@ fn definitions() -> Value {
         "waits": { "unit": "work waiting", "basis": "what waited at `as_of`: a lock or a slot, an outside answer, a mandatory check, a timer; the history of each wait, with its start and end, is in its run's timeline (`item_timeline`)" },
         "time": { "elapsed": "wall-clock from the first start to the last completion, or to `as_of` while a run is open", "task": "the sum of the stays in actions (parallel ones add up), from their start (or entry) to their close, or to `as_of` while open; stays in a sub-process, a call or a repeated action are not added, their insides are" },
     })
+}
+
+/// The bypasses in effect in the runs an item called, and theirs in turn.
+fn bypassed_inside(ctx: &Ctx, item_id: &str) -> Result<Vec<Value>> {
+    let mut stmt = ctx.tx.prepare(
+        "WITH RECURSIVE called(id) AS (
+             SELECT i.id FROM items i JOIN visits v ON v.id = i.parent_visit_id WHERE v.item_id = ?1
+             UNION SELECT i.id FROM items i JOIN visits v ON v.id = i.parent_visit_id JOIN called c ON v.item_id = c.id)
+         SELECT DISTINCT b.item_id, b.node_id, b.kind FROM bypasses b JOIN called c ON c.id = b.item_id WHERE b.state = 'approved'",
+    )?;
+    let found: Vec<(String, String, String)> =
+        stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (child, node, kind) in found {
+        let item = db::load_item(ctx.tx, &child)?;
+        if let Some(b) = crate::bypass::holds_for_item(ctx, &item, &node, &kind)? {
+            out.push(json!({ "item_id": item_id, "called_item_id": child, "node_id": node, "bypass_id": b }));
+        }
+    }
+    Ok(out)
 }

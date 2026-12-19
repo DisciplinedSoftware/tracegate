@@ -14,10 +14,11 @@ const LABEL: Record<GateState, string> = {
   superseded: "superseded",
   cancelled: "cancelled",
   closed_without_result: "closed by hand",
+  bypassed: "bypassed, not accepted",
 };
 
 /** States from which a person may ask for the action to run again on the current inputs. */
-const REVALIDATE: GateState[] = ["stale", "rejected", "blocked", "closed_without_result"];
+const REVALIDATE: GateState[] = ["stale", "rejected", "blocked", "closed_without_result", "bypassed"];
 
 /** The obligations of an item in a strict process: where each stands, why it holds the item, and
  *  the explicit way to run a mandatory action again. Receipts are listed, the old ones included. */

@@ -860,7 +860,9 @@ export type GateState =
   | "stale"
   | "superseded"
   | "cancelled"
-  | "closed_without_result";
+  | "closed_without_result"
+  /** A person let the run past it: never accepted. */
+  | "bypassed";
 
 /** The progress check of a loop's action (`data.progress`). */
 export interface ProgressPolicy {
@@ -1035,6 +1037,53 @@ export interface ProgressLoop {
   marks?: ProgressMark[];
 }
 
+/** A request to let a run past one mandatory step, and what became of it. */
+export interface Bypass {
+  id: string;
+  item_id: string;
+  node_id: string;
+  node_name: string;
+  kind: "action" | "progress";
+  waives: unknown;
+  /** Why the step held the run back when it was asked for. */
+  unmet: string;
+  reason: string;
+  approval: "same_person" | "another_person";
+  state: "requested" | "confirmed" | "approved" | "refused" | "withdrawn";
+  requested_by: string;
+  requested_via: string;
+  requested_at: string;
+  confirmed_by: string | null;
+  confirmed_at: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  note: string;
+  /** In a gate report: whether it still lets the run past its step. */
+  holds?: boolean;
+}
+
+export interface BypassOptions {
+  item_id: string;
+  status: string;
+  /** What holds the run back now, step by step, and whether each may be bypassed. */
+  holding: { node_id: string; node_name: string; kind: "action" | "progress"; why: string; allowed: boolean; setting: string; open_request: string | null }[];
+  approval: { rule: "same_person" | "another_person"; approvers?: string[] };
+  requests: Bypass[];
+}
+
+export interface Person {
+  name: string;
+  role: "owner" | "approver" | "member";
+}
+
+export interface BypassSettings {
+  project_id: string;
+  bypass: "allowed" | "not_allowed" | "forbidden" | null;
+  approval: "same_person" | "another_person";
+  rules: { process_id: string; process_name: string; node_id: string | null; allowed: boolean; actor: string; at: string }[];
+  people: Person[];
+}
+
 export interface GateReport {
   strict: boolean;
   /** Why an item with nothing left open has not completed: the proof its route owes is missing. */
@@ -1049,7 +1098,11 @@ export interface GateReport {
     outcome: string | null;
     cause: string | null;
     blocked: string[] | null;
+    /** The approved bypass that lets the run past this step, when one does. */
+    bypass_id?: string;
   }[];
+  /** Every bypass asked for this run, oldest first. */
+  bypasses?: Bypass[];
   /** States held back now, with why. */
   held: { visit_id: string; node_id: string; node_name: string; status: string; why: string[] }[];
   /** Every result kept, oldest first; never deleted. */
@@ -1576,6 +1629,20 @@ export const api = {
   itemProgress: (id: string) => call<{ loops: ProgressLoop[] }>("GET", `/items/${id}/progress`),
   progressResume: (id: string, nodeId: string, reason: string, actor?: string, ceiling?: number) =>
     call<{ resumed: string }>("POST", `/items/${id}/progress/resume`, { node_id: nodeId, reason, actor, ceiling }),
+  bypassOptions: (id: string) => call<BypassOptions>("GET", `/items/${id}/bypass`),
+  bypassRequest: (id: string, nodeId: string, kind: "action" | "progress", reason: string, actor?: string) =>
+    call<Bypass>("POST", `/items/${id}/bypass`, { node_id: nodeId, kind, reason, actor }),
+  bypassConfirm: (id: string, typed: string, actor: string) => call<Bypass>("POST", `/bypasses/${id}/confirm`, { typed, actor }),
+  bypassApprove: (id: string, actor: string, note?: string) => call<Bypass>("POST", `/bypasses/${id}/approve`, { actor, note }),
+  bypassRefuse: (id: string, actor: string, note?: string) => call<Bypass>("POST", `/bypasses/${id}/refuse`, { actor, note }),
+  bypassWithdraw: (id: string, actor: string) => call<Bypass>("POST", `/bypasses/${id}/withdraw`, { actor }),
+  bypassSettings: (projectId: string) => call<BypassSettings>("GET", `/projects/${projectId}/bypass`),
+  bypassConfigure: (projectId: string, change: { bypass?: string; approval?: string }, actor: string) =>
+    call<BypassSettings>("PUT", `/projects/${projectId}/bypass`, { ...change, actor }),
+  bypassRule: (processId: string, nodeId: string | null, allowed: boolean | null, actor: string) =>
+    call<BypassSettings>("PUT", `/processes/${processId}/bypass`, { node_id: nodeId ?? undefined, allowed, actor }),
+  bypassPeople: (name: string, role: Person["role"] | null, actor: string) =>
+    call<{ people: Person[] }>("PUT", "/people", { name, role, actor }),
   itemRevalidate: (id: string, nodeId: string, reason: string, actor?: string) =>
     call<ItemView>("POST", `/items/${id}/revalidate`, { node_id: nodeId, reason, actor }),
   itemStart: (id: string) => call<ItemView>("POST", `/items/${id}/start`, {}),
