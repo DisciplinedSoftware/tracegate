@@ -816,6 +816,21 @@ pub fn insert_process(tx: &Transaction, p: &Process) -> Result<()> {
 
 /// Stores name, description and graph, and bumps the version.
 pub fn update_process(tx: &Transaction, p: &mut Process) -> Result<()> {
+    if p.graph.is_strict() {
+        // Open items that follow the process as it is edited would come under rules they were not
+        // started with, with no pinned definitions for their receipts to name.
+        let loose: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM items WHERE process_id = ?1 AND status != 'completed' AND snapshot_id IS NULL AND archived_at IS NULL",
+            [&p.id],
+            |r| r.get(0),
+        )?;
+        if loose > 0 {
+            return Err(AppError::conflict(format!(
+                "'{}' would become strict (it has mandatory actions), but {loose} open item(s) follow it unpinned; finish or delete them first, or make the mandatory actions part of a new process",
+                p.name
+            )));
+        }
+    }
     p.version += 1;
     p.updated_at = now();
     tx.execute(

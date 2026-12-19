@@ -3263,6 +3263,11 @@ pub fn close_state(
         }
         _ => return Err(AppError::conflict(format!("'{}' is already closed", visit.node_name))),
     }
+    if visit.meta.get("revalidation").is_some() {
+        // A run asked for beside the flow: closing it ends the run, and takes no way out.
+        gates::closing_by_hand(ctx, graph, visit)?;
+        return on_item(ctx, item, graph, |run| run.close(&visit.id, &[], actor));
+    }
     gates::check_manual(ctx, item, graph, visit, true)?;
     gates::closing_by_hand(ctx, graph, visit)?;
     let outs = graph.flow_out(&visit.node_id);
@@ -4130,6 +4135,10 @@ pub fn attempt_failed(
         let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
         let caught = savepoint(ctx, "catch", || {
             on_item(ctx, &mut item, &graph, |run| {
+                // A revalidation run stands beside the flow: its failure is a person's to look at.
+                if run.visit(&job.visit_id)?.meta.get("revalidation").is_some() {
+                    return Ok(false);
+                }
                 let Some(catch) = run.find_catcher(Some(job.visit_id.clone()), "error", &code)? else {
                     return Ok(false);
                 };

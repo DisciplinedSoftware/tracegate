@@ -148,6 +148,41 @@ pub fn inputs_changed(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<()> {
         drop(stmt);
         let cause = format!("the input '{name}' of '{}' was replaced (now version {version})", item.name);
         mark_stale(ctx, hit.into_iter().map(|id| (id, cause.clone())).collect())?;
+        hold_outdated(ctx)?;
+    }
+    Ok(())
+}
+
+/// Work not yet started on what is no longer current is not handed out: queued commands are
+/// cancelled and pending external requests withdrawn, and their state is held until a person
+/// revalidates it. Work already running goes on; its result is held when it comes.
+fn hold_outdated(ctx: &Ctx) -> Result<()> {
+    let mut stmt = ctx.tx.prepare(
+        "SELECT v.id, json_extract(v.meta, '$.manifest') FROM visits v JOIN items i ON i.id = v.item_id
+          WHERE v.status = 'active' AND i.status != 'completed' AND i.archived_at IS NULL
+            AND json_extract(v.meta, '$.manifest') IS NOT NULL AND json_extract(v.meta, '$.blocked') IS NULL",
+    )?;
+    let open: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for (visit_id, manifest) in open {
+        let Some(why) = outdated(ctx, &serde_json::from_str(&manifest).unwrap_or(Value::Null))? else { continue };
+        let at = now();
+        let why = format!("Not started: {why}. Revalidate the action (item_revalidate) to run it on the current inputs.");
+        let jobs = ctx.tx.execute(
+            "UPDATE jobs SET status = 'cancelled', finished_at = ?2, error = ?3 WHERE visit_id = ?1 AND status = 'queued'",
+            params![visit_id, at, why],
+        )?;
+        let requests = ctx.tx.execute(
+            "UPDATE external_requests SET status = 'withdrawn', finished_at = ?2, cancel_reason = ?3, cancel_requested_at = ?2,
+                    updated_at = ?2
+              WHERE visit_id = ?1 AND status = 'pending'",
+            params![visit_id, at, why],
+        )?;
+        if jobs + requests > 0 {
+            set_meta(ctx, &visit_id, |m| {
+                m.insert("blocked".into(), json!([why]));
+            })?;
+        }
     }
     Ok(())
 }
@@ -187,25 +222,71 @@ pub(super) fn manifest(ctx: &Ctx, item: &Item, node: &Node) -> Result<Value> {
             inputs.push(json!({ "item_id": item.id, "name": name, "version": version }));
         }
     }
+    // The latest result of each required action, current or not: one that is not current makes
+    // this one stale from the start, rather than quietly depend on nothing.
     let mut upstream = Vec::new();
+    let mut missing = Vec::new();
     for wanted in node.requires() {
-        if let Some(r) = latest_receipt(ctx, &item.id, &wanted)?.filter(|r| r.status == "current") {
-            upstream.push(json!(r.id));
+        match latest_receipt(ctx, &item.id, &wanted)? {
+            Some(r) => upstream.push(json!(r.id)),
+            None => missing.push(json!(wanted)),
         }
     }
-    // Called by another item: what the calling state was worked out from counts too.
-    if let Some(parent) = &item.parent_visit_id
-        && let Ok(visit) = db::load_visit(ctx.tx, parent)
-        && let Some(called_with) = visit.meta.get("manifest")
+    // Called by another item: what the calling state rests on counts too, as it stands now (a
+    // revalidated caller gives a revalidated callee something current to rest on).
+    if let Some(parent_visit) = &item.parent_visit_id
+        && let Ok(visit) = db::load_visit(ctx.tx, parent_visit)
+        && let Ok(parent) = db::load_item(ctx.tx, &visit.item_id)
     {
-        inputs.extend(called_with["inputs"].as_array().cloned().unwrap_or_default());
-        upstream.extend(called_with["upstream"].as_array().cloned().unwrap_or_default());
+        let graph = crate::snapshot::graph_of_item(ctx.tx, &parent)?;
+        if graph.is_strict()
+            && let Some(call) = graph.node(&visit.node_id)
+        {
+            let called_with = manifest(ctx, &parent, call)?;
+            for key in ["inputs", "upstream", "missing"] {
+                let list = called_with[key].as_array().cloned().unwrap_or_default();
+                match key {
+                    "inputs" => inputs.extend(list),
+                    "upstream" => upstream.extend(list),
+                    _ => missing.extend(list),
+                }
+            }
+        }
     }
     let snapshot = match &item.snapshot_id {
         Some(id) => Some(crate::snapshot::manifest(ctx.tx, id)?.0),
         None => None,
     };
-    Ok(json!({ "inputs": inputs, "upstream": upstream, "snapshot": snapshot }))
+    Ok(json!({ "inputs": inputs, "upstream": upstream, "missing": missing, "snapshot": snapshot }))
+}
+
+/// The fingerprint of a manifest, from content only: the digest of each input's value, the
+/// fingerprints of the results it rests on, the digest of the definitions. The same inputs give
+/// the same fingerprint, whatever item or run they belong to.
+fn fingerprint(ctx: &Ctx, manifest: &Value) -> Result<String> {
+    let mut inputs = Vec::new();
+    for input in manifest["inputs"].as_array().into_iter().flatten() {
+        let value: Option<String> = ctx
+            .tx
+            .query_row(
+                "SELECT digest FROM input_versions WHERE item_id = ?1 AND name = ?2 AND version = ?3",
+                params![input["item_id"].as_str(), input["name"].as_str(), input["version"].as_i64()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        inputs.push(json!([input["name"], value]));
+    }
+    inputs.sort_by_key(|i| i.to_string());
+    let mut upstream = Vec::new();
+    for id in manifest["upstream"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let f: Option<String> =
+            ctx.tx.query_row("SELECT fingerprint FROM receipts WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        upstream.push(json!(f));
+    }
+    upstream.sort_by_key(|u| u.to_string());
+    Ok(digest(
+        &json!({ "inputs": inputs, "upstream": upstream, "missing": manifest["missing"], "snapshot": manifest["snapshot"] }),
+    ))
 }
 
 /// Why a manifest no longer holds, if it does not.
@@ -221,6 +302,9 @@ fn outdated(ctx: &Ctx, manifest: &Value) -> Result<Option<String>> {
         if latest > used {
             return Ok(Some(format!("the input '{name}' was replaced while it ran (version {used} → {latest})")));
         }
+    }
+    if let Some(node) = manifest["missing"].as_array().and_then(|m| m.first()).and_then(Value::as_str) {
+        return Ok(Some(format!("'{node}', which it requires, has no result")));
     }
     for id in manifest["upstream"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         let row: Option<(String, String, String)> = ctx
@@ -247,9 +331,11 @@ fn outdated(ctx: &Ctx, manifest: &Value) -> Result<Option<String>> {
 /// what it was worked out from changed while it ran.
 pub(super) fn record_receipt(ctx: &Ctx, item: &Item, visit_id: &str, node: &Node, result: &Value) -> Result<Option<String>> {
     let visit = db::load_visit(ctx.tx, visit_id)?;
+    // A call's work is the called item's, proven there on its own; what the call itself rests on
+    // is judged as it stands when the called item returns.
     let manifest = match visit.meta.get("manifest") {
-        Some(m) => m.clone(),
-        None => manifest(ctx, item, node)?,
+        Some(m) if node.called_process().is_none() => m.clone(),
+        _ => manifest(ctx, item, node)?,
     };
     // Receipts depend only on receipts that exist already: there is no cycle between them.
     for id in manifest["upstream"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -265,11 +351,19 @@ pub(super) fn record_receipt(ctx: &Ctx, item: &Item, visit_id: &str, node: &Node
         .unwrap_or_else(|| if result.get("ok") == Some(&json!(true)) { "ok".into() } else { String::new() });
     let accepted = node.mandatory().is_none_or(|m| m.accept.contains(&outcome));
     let stale = outdated(ctx, &manifest)?;
-    // The fingerprint covers what the result was worked out from; the result itself is kept by digest.
-    let fingerprint = digest(&manifest);
+    // The fingerprint covers what the result was worked out from; the result itself, and the
+    // evidence it cites, are kept by digest.
+    let fingerprint = fingerprint(ctx, &manifest)?;
+    let evidence: Vec<Value> = result["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| json!({ "role": e["role"], "sha256": e["sha256"], "locator": e.get("locator").or(e.get("document_id")) }))
+        .collect();
     let mut manifest = manifest;
     if let Some(m) = manifest.as_object_mut() {
         m.insert("result".into(), json!(digest(result)));
+        m.insert("evidence".into(), json!(evidence));
     }
     if stale.is_none() {
         ctx.tx.execute(
@@ -315,22 +409,7 @@ pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<S
     let wanted = node.requires();
     let mut reasons = Vec::new();
     if node.role() == Role::End {
-        // The route taken: a mandatory action the item went through may have ended on an outcome
-        // the process routes elsewhere, or been interrupted by one of its events; it may not have
-        // been closed by hand, nor have a result that is no longer current.
-        for m in graph.nodes.iter().filter(|n| n.mandatory().is_some() && !wanted.contains(&n.id)) {
-            let Some(last) = latest_visit(ctx, &item.id, &m.id)? else { continue };
-            if last.status != "closed" {
-                continue;
-            }
-            match latest_receipt(ctx, &item.id, &m.id)?.filter(|r| r.visit_id == last.id) {
-                Some(r) if r.status == "stale" => reasons.push(format!("the result of '{}' is stale: {}", m.label(), r.cause)),
-                None if last.meta.get("by_hand").is_some() => {
-                    reasons.push(format!("'{}' was closed by hand, which proves nothing", m.label()))
-                }
-                _ => {}
-            }
-        }
+        reasons.extend(route_unproven(ctx, item, graph, node, &wanted)?);
     }
     for id in wanted {
         let label = graph.node(&id).map(Node::label).unwrap_or_else(|| id.clone());
@@ -348,6 +427,75 @@ pub fn unmet(ctx: &Ctx, item: &Item, graph: &Graph, node: &Node) -> Result<Vec<S
                 reasons.push(format!("'{label}' ended '{}', which is not one of its accepted outcomes", r.outcome))
             }
             Some(_) => {}
+        }
+    }
+    Ok(reasons)
+}
+
+/// What an end event finds unproven on the route the item took. Each mandatory action it went
+/// through ended with a result of its own, current (an outcome its contract routes elsewhere is a
+/// result too); not closed by hand, cut off by an event, a sub-process or a person, nor stale. Each
+/// strict process it called completed by its own end, with nothing stale. A terminate end, which
+/// cuts off what is still open, also finds open mandatory actions.
+fn route_unproven(ctx: &Ctx, item: &Item, graph: &Graph, end: &Node, skip: &[String]) -> Result<Vec<String>> {
+    let terminates = end.event_type() == "terminate";
+    let mut reasons = Vec::new();
+    for m in graph.nodes.iter().filter(|n| n.mandatory().is_some() && !skip.contains(&n.id)) {
+        let Some(last) = latest_visit(ctx, &item.id, &m.id)? else { continue };
+        if last.status != "closed" {
+            if last.meta.get("revalidation").is_some() {
+                // Its last real run is being proven again: nothing to go on until that result is in.
+                reasons.push(format!("'{}' is being run again; its result is not in yet", m.label()));
+            } else if terminates {
+                reasons.push(format!("'{}' is still open, and the end would cut it off", m.label()));
+            }
+            continue;
+        }
+        match latest_receipt(ctx, &item.id, &m.id)?.filter(|r| r.visit_id == last.id) {
+            Some(r) if r.status == "stale" => reasons.push(format!("the result of '{}' is stale: {}", m.label(), r.cause)),
+            Some(_) => {}
+            None if last.meta.get("by_hand").is_some() => {
+                reasons.push(format!("'{}' was closed by hand, which proves nothing", m.label()))
+            }
+            None => reasons.push(format!("the last run of '{}' ended without a result (it was interrupted)", m.label())),
+        }
+    }
+    for call in graph.nodes.iter().filter(|n| n.called_process().is_some()) {
+        let Some(last) = latest_visit(ctx, &item.id, &call.id)? else { continue };
+        if last.status != "closed" {
+            continue;
+        }
+        let mut stmt = ctx.tx.prepare("SELECT id FROM items WHERE parent_visit_id = ?1")?;
+        let children: Vec<String> = stmt.query_map([&last.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        for child_id in children {
+            let child = db::load_item(ctx.tx, &child_id)?;
+            let child_graph = crate::snapshot::graph_of_item(ctx.tx, &child)?;
+            if !child_graph.is_strict() {
+                continue;
+            }
+            if child.status != "completed" || !child.outcome.is_empty() {
+                reasons.push(format!(
+                    "'{}', called by '{}', did not reach its end with its mandatory checks",
+                    child.name,
+                    call.label()
+                ));
+                continue;
+            }
+            let stale: Option<String> = ctx
+                .tx
+                .query_row(
+                    "SELECT node_id FROM receipts r WHERE item_id = ?1 AND status = 'stale'
+                       AND NOT EXISTS (SELECT 1 FROM receipts l WHERE l.item_id = r.item_id AND l.node_id = r.node_id
+                                         AND (l.created_at > r.created_at OR (l.created_at = r.created_at AND l.rowid > r.rowid)))
+                     LIMIT 1",
+                    [&child.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(node) = stale {
+                reasons.push(format!("the result of '{node}' in '{}', called by '{}', is stale", child.name, call.label()));
+            }
         }
     }
     Ok(reasons)
@@ -375,7 +523,7 @@ impl Run<'_> {
 
     /// When a state starts its work: what its result will be worked out from.
     pub(super) fn gate_manifest(&mut self, visit_id: &str, node: &Node) -> Result<()> {
-        if !(keeps_receipts(self.graph, node) || (self.graph.is_strict() && node.called_process().is_some())) {
+        if !keeps_receipts(self.graph, node) {
             return Ok(());
         }
         let manifest = manifest(self.ctx, self.item, node)?;
@@ -454,8 +602,25 @@ impl Run<'_> {
         let last = latest_visit(self.ctx, &self.item.id, &node.id)?.ok_or_else(|| {
             AppError::conflict(format!("'{}' has not run for this item: there is nothing to revalidate", node.label()))
         })?;
+        let first = unmet(self.ctx, self.item, self.graph, node)?;
+        if !first.is_empty() {
+            return Err(AppError::conflict(format!(
+                "'{}' rests on what is not proven: {}. Revalidate that first.",
+                node.label(),
+                first.join("; ")
+            )));
+        }
         let request = json!({ "actor": actor, "reason": reason, "at": now() });
+        let busy: i64 = self.ctx.tx.query_row(
+            "SELECT (SELECT COUNT(*) FROM jobs WHERE visit_id = ?1 AND status IN ('queued', 'running'))
+                  + (SELECT COUNT(*) FROM external_requests WHERE visit_id = ?1 AND status IN ('pending', 'claimed', 'running', 'cancel_requested'))",
+            [&last.id],
+            |r| r.get(0),
+        )?;
         match last.status.as_str() {
+            "active" if busy > 0 => {
+                Err(AppError::conflict(format!("'{}' is still running; its result is checked when it comes", node.label())))
+            }
             "active" if last.meta.get("blocked").is_some() => {
                 // Its result came from what changed meanwhile: the same state runs again.
                 set_meta(self.ctx, &last.id, |m| {

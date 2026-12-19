@@ -143,6 +143,12 @@ fn a_replaced_baseline_makes_only_its_descendants_stale_and_nothing_but_fresh_pr
     assert_eq!(manifest["inputs"][0]["version"], 1);
     assert!(manifest["snapshot"].is_string(), "the definitions it ran under: {manifest}");
 
+    // Neither looking again nor an unrelated edit moves the held state.
+    run(&app, "item_advance", json!({ "item_id": id }));
+    run(&app, "item_update", json!({ "item_id": id, "variables": { "note": "unrelated" } }));
+    assert!(!states(&app, &id).iter().any(|(n, _)| n == "release"), "{:?}", states(&app, &id));
+    assert_eq!(gate(&app, &id, "check_b")["state"], "blocked");
+
     // A person can neither close the held state nor pick its way out.
     let refused = fails(&app, "state_close", json!({ "item_id": id, "node_id": "check_b", "outcome": "join" }));
     assert!(refused.contains("Blocked by mandatory checks"), "{refused}");
@@ -170,6 +176,16 @@ fn a_replaced_baseline_makes_only_its_descendants_stale_and_nothing_but_fresh_pr
     let refused = fails(&app, "state_start", json!({ "item_id": id, "node_id": "release" }));
     assert!(refused.contains("check_a") && refused.contains("stale"), "{refused}");
 
+    // A revalidation run that a person closes ends there: it takes no way out of its own, and
+    // proves nothing.
+    run(&app, "item_revalidate", json!({ "item_id": id, "node_id": "check_a", "reason": "closed early" }));
+    let verify_runs =
+        |app: &App| run(app, "item_history", json!({ "item_id": id })).to_string().matches("\"node_id\":\"verify_a\"").count();
+    let before = verify_runs(&app);
+    run(&app, "state_close", json!({ "item_id": id, "node_id": "check_a", "outcome": "verify_a" }));
+    assert_eq!(verify_runs(&app), before, "no second token");
+    assert_eq!(gate(&app, &id, "check_a")["state"], "closed_without_result");
+
     // Revalidating only the check is not enough: the verification still rests on the old one.
     run(&app, "item_revalidate", json!({ "item_id": id, "node_id": "check_a", "reason": "baseline a2" }));
     complete(&app, &claim(&app, "check_a"), "pass");
@@ -196,7 +212,7 @@ fn a_replaced_baseline_makes_only_its_descendants_stale_and_nothing_but_fresh_pr
     run(&app, "state_close", json!({ "item_id": id, "node_id": "release" }));
     assert_eq!(item(&app, &id)["status"], "completed");
     let jobs = run(&app, "job_list", json!({ "item_id": id }));
-    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 7, "three first runs and four asked for");
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 8, "three first runs and five asked for");
 
     // Receipts are kept: deleting the item archives it, and the records cannot be changed underneath.
     let gone = run(&app, "item_delete", json!({ "item_id": id }));
@@ -209,7 +225,7 @@ fn a_replaced_baseline_makes_only_its_descendants_stale_and_nothing_but_fresh_pr
     let err = conn.execute("UPDATE receipts SET status = 'current' WHERE status = 'stale'", []).unwrap_err().to_string();
     assert!(err.contains("only moves on"), "{err}");
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM receipts WHERE item_id = ?1", [&id], |r| r.get(0)).unwrap();
-    assert_eq!(n, 7, "check_a 2, verify_a 3, check_b 2; the release, closed by a person, leaves none");
+    assert_eq!(n, 7, "check_a 2, verify_a 3, check_b 2; the release and the run closed by a person leave none");
 }
 
 /// A mandatory check, then a choice. A person closing the check, or picking the way out of the
@@ -297,6 +313,10 @@ fn the_end_of_the_route_will_not_take_a_hand_closed_or_stale_mandatory_action() 
     assert_eq!(states(&app, &id), [("noted".to_string(), "pending".to_string())]);
     let gates = run(&app, "item_gates", json!({ "item_id": id }));
     assert!(gates.to_string().contains("closed by hand"), "{gates}");
+    // Fresh proof releases the held end by itself.
+    run(&app, "item_revalidate", json!({ "item_id": id, "node_id": "check", "reason": "closed by hand" }));
+    complete(&app, &claim(&app, "check"), "pass");
+    assert_eq!(item(&app, &id)["status"], "completed");
 
     // A real result that took the other way (a rejected outcome) may end there.
     let p2 = run(&app, "process_create", json!({ "source": source(CHOICE).replace("name: Choice", "name: Choice two") }));
@@ -373,6 +393,175 @@ edges:
     run(&app, "state_close", json!({ "item_id": child_id, "node_id": "confirm" }));
     assert_ne!(item(&app, child_id)["status"], "completed");
     assert_eq!(item(&app, &id)["status"], "in_progress");
+    assert_eq!(states(&app, child_id), [("end".to_string(), "pending".to_string())], "its end is held");
+
+    // Revalidating the deploy before the build gives a deploy that is stale from the start.
+    run(&app, "item_revalidate", json!({ "item_id": child_id, "node_id": "deploy", "reason": "too early" }));
+    complete(&app, &claim(&app, "deploy"), "pass");
+    assert_eq!(statuses(&app, child_id, "deploy"), ["stale", "stale"]);
+    assert_ne!(item(&app, child_id)["status"], "completed");
+
+    // The build first, then the deploy: the deploy rests on the new build, and the held end of the
+    // child goes on by itself, then the parent's.
+    run(&app, "item_revalidate", json!({ "item_id": id, "node_id": "build", "reason": "revision r2" }));
+    complete(&app, &claim(&app, "build"), "pass");
+    run(&app, "item_revalidate", json!({ "item_id": child_id, "node_id": "deploy", "reason": "on build r2" }));
+    complete(&app, &claim(&app, "deploy"), "pass");
+    assert_eq!(statuses(&app, child_id, "deploy"), ["stale", "stale", "current"]);
+    let build = receipts(&app, &id, "build")[1]["id"].clone();
+    assert_eq!(receipts(&app, child_id, "deploy")[2]["manifest"]["upstream"], json!([build]));
+    assert_eq!(item(&app, child_id)["status"], "completed");
+    assert_eq!(item(&app, &id)["status"], "completed");
+}
+
+/// A check, then a deploy that rests on it.
+const DEPLOY: &str = r#"
+name: Deploy flow
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: check
+    kind: "bpmn:task"
+    run: { command: ./check, allow_failure: true, result: CONTRACT }
+    data: { mandatory: { accept: [pass], inputs: [baseline] } }
+  - id: deploy
+    kind: "bpmn:task"
+    run: { command: ./deploy, protected: true, result: CONTRACT }
+    data: { mandatory: { accept: [pass] }, requires: [check] }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: deploy }
+  - { from: deploy, to: end }
+"#;
+
+#[test]
+fn work_queued_on_proof_that_went_stale_is_not_handed_out() {
+    let app = App::temporary().unwrap();
+    let p = run(&app, "process_create", json!({ "source": source(DEPLOY) }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "d", "variables": { "baseline": 1 } }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    complete(&app, &claim(&app, "check"), "pass");
+    // The deploy is queued; then the baseline is replaced before any worker takes it.
+    run(&app, "item_update", json!({ "item_id": id, "variables": { "baseline": 2 } }));
+    let none = run(&app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract", "protected"] }));
+    assert!(none["job"].is_null(), "the deploy must not be handed out on a stale check: {none}");
+    let jobs = run(&app, "job_list", json!({ "item_id": id }));
+    let deploy = jobs["jobs"].as_array().unwrap().iter().find(|j| j["node_id"] == "deploy").unwrap().clone();
+    assert_eq!(deploy["status"], "cancelled", "{deploy}");
+    assert_eq!(gate(&app, &id, "deploy")["state"], "blocked");
+
+    // Neither a person closing it, nor revalidating it before what it rests on, gets it through.
+    let refused = fails(&app, "state_close", json!({ "item_id": id, "node_id": "deploy" }));
+    assert!(refused.contains("Blocked") || refused.contains("protected"), "{refused}");
+    let refused = fails(&app, "item_revalidate", json!({ "item_id": id, "node_id": "deploy", "reason": "now" }));
+    assert!(refused.contains("Revalidate that first"), "{refused}");
+
+    // The check, then the deploy: each explicitly. Nothing replays by itself.
+    run(&app, "item_revalidate", json!({ "item_id": id, "node_id": "check", "reason": "baseline 2" }));
+    complete(&app, &claim(&app, "check"), "pass");
+    let none = run(&app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract", "protected"] }));
+    assert!(none["job"].is_null(), "{none}");
+    run(&app, "item_revalidate", json!({ "item_id": id, "node_id": "deploy", "reason": "check passed on 2" }));
+    let refused = fails(&app, "item_revalidate", json!({ "item_id": id, "node_id": "deploy", "reason": "twice" }));
+    assert!(refused.contains("still running"), "{refused}");
+    let job = run(&app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract", "protected"] }))["job"].clone();
+    assert_eq!(job["node"]["id"], "deploy");
+    complete(&app, &job, "pass");
+    assert_eq!(item(&app, &id)["status"], "completed");
+}
+
+#[test]
+fn same_inputs_give_the_same_fingerprint() {
+    let app = App::temporary().unwrap();
+    let p = run(&app, "process_create", json!({ "source": source(CHOICE) }));
+    let mut ids = Vec::new();
+    for (name, baseline) in [("one", 1), ("two", 1), ("three", 2)] {
+        let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": name, "variables": { "baseline": baseline } }))
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        complete(&app, &claim(&app, "check"), "pass");
+        ids.push(id);
+    }
+    let print = |id: &str| receipts(&app, id, "check")[0]["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(print(&ids[0]), print(&ids[1]));
+    assert_ne!(print(&ids[0]), print(&ids[2]));
+}
+
+/// The ways a person, an event or a sub-process can end a mandatory action without its result.
+#[test]
+fn no_other_way_around_the_proof_reaches_the_end() {
+    let app = App::temporary().unwrap();
+    let strict = |name: &str, body: &str| {
+        let text = format!("name: {name}\nnodes:\n  - {{ id: start, kind: \"bpmn:startEvent\" }}\n{body}");
+        run(&app, "process_create", json!({ "source": source(&text) }))
+    };
+    let check = "run: { command: ./check, allow_failure: true, result: CONTRACT }, data: { mandatory: { accept: [pass] } }";
+    let start =
+        |p: &Value| run(&app, "item_create", json!({ "process_id": p["id"], "name": "x" }))["id"].as_str().unwrap().to_string();
+    let held = |id: &str| {
+        let view = item(&app, id);
+        assert_ne!(view["status"], "completed", "{}", view["tracking"]);
+        let gates = run(&app, "item_gates", json!({ "item_id": id }));
+        assert!(!gates["held"].as_array().unwrap().is_empty(), "{gates}");
+        gates["held"][0]["why"].to_string()
+    };
+
+    // A sub-process closed by hand around the running action.
+    let p = strict(
+        "Boxed",
+        &format!(
+            "  - {{ id: box, kind: \"bpmn:subProcess\", name: Box }}\n  - {{ id: s0, kind: \"bpmn:startEvent\", parent: box }}\n  - {{ id: inner, kind: \"bpmn:task\", parent: box, {check} }}\n  - {{ id: e0, kind: \"bpmn:endEvent\", parent: box }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: box }}\n  - {{ from: s0, to: inner }}\n  - {{ from: inner, to: e0 }}\n  - {{ from: box, to: end }}\n"
+        ),
+    );
+    let id = start(&p);
+    run(&app, "state_close", json!({ "item_id": id, "node_id": "box" }));
+    assert!(held(&id).contains("without a result"));
+    assert_eq!(gate(&app, &id, "inner")["state"], "cancelled");
+
+    // Its boundary event fired by hand.
+    let p = strict(
+        "Bounded",
+        &format!(
+            "  - {{ id: work, kind: \"bpmn:task\", {check} }}\n  - {{ id: late, kind: \"bpmn:boundaryEvent\", attached_to: work, data: {{ event_type: timer, duration: 1h }} }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\n  - {{ id: gave_up, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: work }}\n  - {{ from: work, to: end }}\n  - {{ from: late, to: gave_up }}\n"
+        ),
+    );
+    let id = start(&p);
+    run(&app, "state_close", json!({ "item_id": id, "node_id": "work", "outcome": "late" }));
+    assert!(held(&id).contains("'work'"));
+
+    // A call closed by hand while the called item has not proven its part.
+    run(
+        &app,
+        "process_create",
+        json!({ "source": source(&format!("name: Callee\nnodes:\n  - {{ id: start, kind: \"bpmn:startEvent\" }}\n  - {{ id: c, kind: \"bpmn:task\", {check} }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: c }}\n  - {{ from: c, to: end }}\n")) }),
+    );
+    let p = strict(
+        "Caller",
+        &format!(
+            "  - {{ id: own, kind: \"bpmn:task\", {check} }}\n  - {{ id: call, kind: \"bpmn:callActivity\", data: {{ called_process: Callee }} }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: own }}\n  - {{ from: own, to: call }}\n  - {{ from: call, to: end }}\n"
+        ),
+    );
+    let id = start(&p);
+    complete(&app, &claim(&app, "own"), "pass");
+    run(&app, "state_close", json!({ "item_id": id, "node_id": "call" }));
+    assert!(held(&id).contains("did not reach its end"));
+
+    // A terminate end that would cut off an open mandatory action.
+    let p = strict(
+        "Cut",
+        &format!(
+            "  - {{ id: fork, kind: \"bpmn:parallelGateway\" }}\n  - {{ id: work, kind: \"bpmn:task\", {check} }}\n  - {{ id: stop, kind: \"bpmn:endEvent\", data: {{ event_type: terminate }} }}\n  - {{ id: end, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: start, to: fork }}\n  - {{ from: fork, to: work }}\n  - {{ from: fork, to: stop }}\n  - {{ from: work, to: end }}\n"
+        ),
+    );
+    let id = start(&p);
+    assert!(held(&id).contains("cut it off"));
+    // When the action has proven itself, the terminate end goes on by itself.
+    complete(&app, &claim(&app, "work"), "pass");
+    assert_eq!(item(&app, &id)["status"], "completed");
 }
 
 #[test]
@@ -429,6 +618,20 @@ edges:
     let p = run(&app, "process_create", json!({ "source": source(RELEASE) }));
     let refused = fails(&app, "item_create", json!({ "process_id": p["id"], "name": "u", "pin": false }));
     assert!(refused.contains("pinned"), "{refused}");
+    // A process with open unpinned items cannot become strict under them.
+    let loose = run(
+        &app,
+        "process_create",
+        json!({ "source": "name: Loose\nnodes:\n  - { id: start, kind: \"bpmn:startEvent\" }\n  - { id: t, kind: \"bpmn:task\", trigger: manual }\n  - { id: end, kind: \"bpmn:endEvent\" }\nedges:\n  - { from: start, to: t }\n  - { from: t, to: end }\n" }),
+    );
+    run(&app, "item_create", json!({ "process_id": loose["id"], "name": "open" }));
+    let refused = fails(
+        &app,
+        "process_import",
+        json!({ "process_id": loose["id"], "source": source("name: Loose\nnodes:\n  - { id: start, kind: \"bpmn:startEvent\" }\n  - { id: t, kind: \"bpmn:task\", run: { command: ./t, result: CONTRACT }, data: { mandatory: { accept: [pass] } } }\n  - { id: end, kind: \"bpmn:endEvent\" }\nedges:\n  - { from: start, to: t }\n  - { from: t, to: end }\n") }),
+    );
+    assert!(refused.contains("unpinned"), "{refused}");
+
     // And an ordinary process is untouched by any of this.
     let plain = run(
         &app,
