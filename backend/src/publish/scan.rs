@@ -125,3 +125,20 @@ pub fn readable(bytes: &[u8]) -> Option<&str> {
     let control = text.chars().filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')).count();
     (control * 100 <= text.len().max(1)).then_some(text)
 }
+
+/// What the checks found in stored content, by its digest: `None` when it cannot be read as text
+/// (or is too large to check). Content never changes under its digest, so each is read and
+/// checked once per run of the desktop, not at every revision.
+pub fn scan_stored(sha256: &str, read: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<serde_json::Value>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<String, Option<Vec<serde_json::Value>>>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(known) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(sha256) {
+        return known.clone();
+    }
+    let bytes = read()?;
+    let verdict = readable(&bytes).map(|text| scan(&format!("blob:{sha256}"), text));
+    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(sha256.to_string(), verdict.clone());
+    verdict
+}

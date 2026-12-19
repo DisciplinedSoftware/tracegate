@@ -648,6 +648,11 @@ pub struct App {
     temporary: bool,
     /// Held for as long as the store is open: no other process can open it meanwhile.
     _lock: Option<std::fs::File>,
+    /// Rows changed in this store since it was opened, but for the bookkeeping of sharing and of
+    /// workers: automatic sharing builds a revision only when this moved (see `publish::send`).
+    pub changes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// By project, `changes` when automatic sharing last looked at it.
+    pub(crate) auto_seen: Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl Drop for App {
@@ -763,7 +768,7 @@ impl App {
     }
 
     fn init(
-        conn: Connection,
+        mut conn: Connection,
         data_dir: PathBuf,
         workspace_id: &str,
         temporary: bool,
@@ -816,6 +821,25 @@ impl App {
             }
         }
         let blobs = std::sync::Arc::new(crate::blobstore::LocalBlobStore::new(&data_dir.join("blobs"))?);
+        let changes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        {
+            let changes = changes.clone();
+            conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                if !matches!(
+                    table,
+                    "sharing"
+                        | "publications"
+                        | "publication_objects"
+                        | "share_requests"
+                        | "share_reviews"
+                        | "workers"
+                        | "workspace"
+                        | "blobs"
+                ) {
+                    changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }))?;
+        }
         Ok(App {
             db: Mutex::new(conn),
             data_dir,
@@ -826,6 +850,8 @@ impl App {
             message_ttl: 0.0,
             temporary,
             _lock: lock,
+            changes,
+            auto_seen: Mutex::new(Default::default()),
         })
     }
 

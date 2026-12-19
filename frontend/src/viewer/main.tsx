@@ -75,6 +75,8 @@ function Viewer() {
   const [revisions, setRevisions] = useState<RevisionRow[]>([]);
   const [servedAt, setServedAt] = useState("");
   const [chosen, setChosen] = useState<number | null>(null);
+  // What is open stays open when another revision is chosen.
+  const [selected, setSelected] = useState<Selection | null>(null);
   useEffect(() => {
     open()
       .then(async (p) => {
@@ -101,7 +103,35 @@ function Viewer() {
       </main>
     );
   }
-  return <Revision project={project} revision={chosen} revisions={revisions} servedAt={servedAt} onChoose={setChosen} onGone={setError} />;
+  return (
+    <Revision
+      key={chosen}
+      project={project}
+      revision={chosen}
+      revisions={revisions}
+      servedAt={servedAt}
+      onChoose={setChosen}
+      onGone={setError}
+      selected={selected}
+      onSelect={setSelected}
+    />
+  );
+}
+
+type Selection = { kind: "process" | "item" | "overview" | "all"; id: string };
+
+interface IndexRecord {
+  processes: { id: string; name: string; version: number; items: { id: string; name: string; status: string; outcome: string }[] }[];
+}
+
+/** The records a view of the selection needs. */
+function needs(selected: Selection | null, index: IndexRecord | undefined): string[] {
+  if (!selected || !index) return [];
+  if (selected.kind === "process") return [`process:${selected.id}`, `process:${selected.id}/drawing`];
+  if (selected.kind !== "item") return [];
+  const process = index.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id;
+  const item = ["state", "history", "gates", "progress", "documents", "notes", "jobs", "external", "attempts"].map((r) => `item:${selected.id}/${r}`);
+  return process ? [`process:${process}`, `process:${process}/drawing`, ...item] : item;
 }
 
 function Revision(props: {
@@ -111,12 +141,14 @@ function Revision(props: {
   servedAt: string;
   onChoose: (r: number) => void;
   onGone: (m: string) => void;
+  selected: Selection | null;
+  onSelect: (s: Selection) => void;
 }) {
   const { project, revision } = props;
   const base = `${encodeURIComponent(project)}/revisions/${revision}`;
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [records, setRecords] = useState<Record<string, unknown>>({});
-  const [selected, setSelected] = useState<{ kind: "process" | "item" | "overview"; id: string } | null>(null);
+  const { selected, onSelect: setSelected } = props;
   const byId = useMemo(() => {
     const m: Record<string, Entry> = {};
     for (const list of Object.values(manifest?.sections ?? {})) for (const e of list) m[e.id] = e;
@@ -146,7 +178,12 @@ function Revision(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manifest]);
   const note = record<{ taken_at: string; withheld: { name: string; sha256: string }[] }>("publication");
-  const index = record<{ processes: { id: string; name: string; version: number; items: { id: string; name: string; status: string; outcome: string }[] }[] }>("index");
+  const index = record<IndexRecord>("index");
+  // The selection, in this revision (it may not have it: then nothing is loaded for it).
+  useEffect(() => {
+    void load(needs(selected, index));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, index]);
   const projectRecord = record<{ name: string; description: string }>("project");
   const committed = props.revisions.find((r) => r.revision === revision);
   return (
@@ -177,14 +214,14 @@ function Revision(props: {
           <button className={selected?.kind === "overview" ? "nav-item active" : "nav-item"} onClick={() => setSelected({ kind: "overview", id: "" })}>
             Overview
           </button>
+          <button className={selected?.kind === "all" ? "nav-item active" : "nav-item"} onClick={() => setSelected({ kind: "all", id: "" })}>
+            Everything in this revision
+          </button>
           {index?.processes.map((p) => (
             <div key={p.id}>
               <button
                 className={selected?.id === p.id ? "nav-item active" : "nav-item"}
-                onClick={() => {
-                  setSelected({ kind: "process", id: p.id });
-                  void load([`process:${p.id}`, `process:${p.id}/drawing`]);
-                }}
+                onClick={() => setSelected({ kind: "process", id: p.id })}
               >
                 {p.name} <span className="muted">v{p.version}</span>
               </button>
@@ -193,18 +230,7 @@ function Revision(props: {
                   <li key={i.id}>
                     <button
                       className={selected?.id === i.id ? "nav-item sub active" : "nav-item sub"}
-                      onClick={() => {
-                        setSelected({ kind: "item", id: i.id });
-                        void load([
-                          `process:${p.id}`,
-                          `process:${p.id}/drawing`,
-                          `item:${i.id}/state`,
-                          `item:${i.id}/history`,
-                          `item:${i.id}/gates`,
-                          `item:${i.id}/progress`,
-                          `item:${i.id}/documents`,
-                        ]);
-                      }}
+                      onClick={() => setSelected({ kind: "item", id: i.id })}
                     >
                       {i.name} <span className="muted">({i.status}{i.outcome ? `: ${i.outcome}` : ""})</span>
                     </button>
@@ -215,8 +241,12 @@ function Revision(props: {
           ))}
         </nav>
         <section className="viewer-main">
-          {!selected || selected.kind === "overview" ? (
+          {selected?.kind === "all" ? (
+            <Everything manifest={manifest} base={base} record={record} load={load} />
+          ) : !selected || selected.kind === "overview" ? (
             <Overview report={record("report:overview")} withheld={note?.withheld ?? []} />
+          ) : index && !index.processes.some((p) => p.id === selected.id || p.items.some((i) => i.id === selected.id)) ? (
+            <p className="muted">This revision does not have it: it was published later.</p>
           ) : selected.kind === "process" ? (
             <ProcessView graph={record(`process:${selected.id}`)} drawing={record(`process:${selected.id}/drawing`)} kinds={record("meta:kinds")} />
           ) : (
@@ -231,6 +261,94 @@ function Revision(props: {
         </section>
       </div>
     </main>
+  );
+}
+
+/** A table of the given columns of published rows: text only, never markup. */
+function Rows({ label, rows, columns }: { label: string; rows: Record<string, unknown>[] | undefined; columns: [string, string][] }) {
+  if (!rows?.length) return null;
+  const cell = (v: unknown) => (v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+  return (
+    <>
+      <h3>{label}</h3>
+      <table className="table" aria-label={label}>
+        <thead>
+          <tr>
+            {columns.map(([, title]) => (
+              <th key={title}>{title}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={String(r.id ?? r.attempt_id ?? i)}>
+              {columns.map(([key]) => (
+                <td key={key}>{cell(r[key])}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+/** Every record and file of the revision, by section: records open as data, files download. */
+function Everything({
+  manifest,
+  base,
+  record,
+  load,
+}: {
+  manifest: Manifest | null;
+  base: string;
+  record: <T>(id: string) => T | undefined;
+  load: (ids: string[]) => Promise<void>;
+}) {
+  const [open, setOpen] = useState<string | null>(null);
+  if (!manifest) return <p className="muted">Loading…</p>;
+  return (
+    <div>
+      <h2>Everything in this revision</h2>
+      {Object.entries(manifest.sections).map(([section, entries]) => (
+        <section key={section} aria-label={`Section ${section}`}>
+          <h3>
+            {section} <span className="muted">({entries.length})</span>
+          </h3>
+          <ul className="everything">
+            {entries.map((e) => (
+              <li key={e.id}>
+                {e.kind === "blob" ? (
+                  <a href={`/api/view/projects/${base}/blobs/${e.sha256}`} download rel="noreferrer">
+                    {e.name || e.id}
+                  </a>
+                ) : (
+                  <button
+                    className="link-like"
+                    aria-expanded={open === e.id}
+                    onClick={() => {
+                      setOpen(open === e.id ? null : e.id);
+                      void load([e.id]);
+                    }}
+                  >
+                    {e.id}
+                  </button>
+                )}{" "}
+                <span className="muted">
+                  {e.kind === "record" && e.name ? `${e.name} · ` : ""}
+                  {size(e.size)}
+                </span>
+                {open === e.id && (
+                  <pre className="json" aria-label={`Record ${e.id}`}>
+                    {record(e.id) === undefined ? "Loading…" : JSON.stringify(record(e.id), null, 2)}
+                  </pre>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
   );
 }
 
@@ -366,6 +484,12 @@ function ItemView({ id, process, record, entries, base }: { id: string; process:
   const gates = record<{ gates?: { node_id: string; node_name: string; state: string; mandatory: boolean }[]; unfinished?: string[] }>(`item:${id}/gates`);
   const progress = record<{ loops?: { node_id: string; node_name: string; runs?: number; ceiling?: number; paused?: { detail: string } | null }[] }>(`item:${id}/progress`);
   const documents = record<{ documents?: { id: string; name: string; sha256: string | null; size: number | null; kind: string; url: string | null }[] }>(`item:${id}/documents`);
+  const notes = record<{ notes?: Record<string, unknown>[] }>(`item:${id}/notes`)?.notes;
+  const jobs = record<{ jobs?: Record<string, unknown>[] }>(`item:${id}/jobs`)?.jobs;
+  const external = record<{ requests?: Record<string, unknown>[] }>(`item:${id}/external`)?.requests;
+  const attempts = record<{ attempts?: Record<string, unknown>[]; evidence?: Record<string, unknown>[]; receipts?: Record<string, unknown>[] }>(
+    `item:${id}/attempts`,
+  );
   const visits = history?.visits ?? [];
   const visited = new Set(visits.map((v) => v.node_id));
   const current = new Set((state?.tracking.current ?? []).map((v) => v.node_id));
@@ -437,6 +561,51 @@ function ItemView({ id, process, record, entries, base }: { id: string; process:
           ))}
         </tbody>
       </table>
+      <Rows label="Notes" rows={notes} columns={[["created_at", "Written"], ["author", "By"], ["node_id", "On"], ["body", "Note"]]} />
+      <Rows
+        label="Runs"
+        rows={jobs}
+        columns={[["node_name", "Step"], ["status", "Status"], ["attempt", "Attempt"], ["exit_code", "Exit code"], ["finished_at", "Finished"], ["error", "Error"]]}
+      />
+      <Rows
+        label="Attempts"
+        rows={attempts?.attempts}
+        columns={[["job_id", "Run"], ["attempt", "Attempt"], ["status", "Status"], ["outcome", "Outcome"], ["exit_code", "Exit code"], ["started_at", "Started"], ["finished_at", "Finished"], ["diagnostic", "Diagnostic"]]}
+      />
+      <Rows
+        label="External requests"
+        rows={external}
+        columns={[["node_name", "Step"], ["type", "Type"], ["status", "Status"], ["outcome", "Outcome"], ["created_at", "Made"]]}
+      />
+      <Rows
+        label="Receipts"
+        rows={attempts?.receipts}
+        columns={[["node_id", "Step"], ["outcome", "Outcome"], ["status", "Status"], ["accepted", "Accepted"], ["cause", "Cause"], ["created_at", "Made"]]}
+      />
+      {(attempts?.evidence?.length ?? 0) > 0 && (
+        <>
+          <h3>Result evidence</h3>
+          <ul aria-label="Result evidence">
+            {attempts!.evidence!.map((e) => {
+              const sha = typeof e.sha256 === "string" ? e.sha256 : "";
+              const published = sha ? entries[`blob:${sha}`] : undefined;
+              return (
+                <li key={String(e.id)}>
+                  {String(e.role ?? "")}: {published ? (
+                    <a href={`/api/view/projects/${base}/blobs/${sha}`} download rel="noreferrer">
+                      {String(e.name || sha.slice(0, 12))}
+                    </a>
+                  ) : (
+                    <span>
+                      {String(e.name || e.locator || "")} ({String(e.verified ?? "")}, not published)
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
       <h3>Documents and evidence</h3>
       <ul>
         {(documents?.documents ?? []).map((d) => {

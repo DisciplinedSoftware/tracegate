@@ -11,7 +11,7 @@ use tracegate_types::publication::{Entry, FORMAT, MANIFEST_VERSION, Manifest, ca
 
 use super::scan;
 use crate::db;
-use crate::error::{AppError, Result};
+use crate::error::Result;
 use crate::ops::{Ctx, call_in};
 
 /// One object of a revision before it is stored.
@@ -263,13 +263,14 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         let id = format!("blob:{sha}");
         let mut checked = false;
         if size <= scan::MAX_SCANNED {
-            let mut bytes = Vec::new();
-            if let Ok(mut f) = ctx.app.blobs.open(&sha) {
-                f.read_to_end(&mut bytes).map_err(|e| AppError::Internal(e.to_string()))?;
-            }
-            if let Some(text) = scan::readable(&bytes) {
+            let read = || {
+                let mut bytes = Vec::new();
+                ctx.app.blobs.open(&sha).ok()?.read_to_end(&mut bytes).ok()?;
+                Some(bytes)
+            };
+            if let Some(found) = scan::scan_stored(&sha, read) {
                 checked = true;
-                for f in scan::scan(&id, text) {
+                for f in found {
                     let s = format!("finding:{}", f["fingerprint"].as_str().unwrap_or(""));
                     if !matches!(c.reviewed.get(&s), Some((d, _)) if d == "not_secret") {
                         c.findings.push(f);

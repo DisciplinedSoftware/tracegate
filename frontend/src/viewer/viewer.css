@@ -16,3 +16,6 @@
 .published-diagram .shape.current { stroke: var(--accent); stroke-width: 3; }
 .published-diagram text { font-size: 12px; fill: currentColor; }
 .viewer .problems { list-style: none; padding: 0; color: var(--danger); }
+.viewer .everything { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 4px; }
+.viewer .link-like { border: none; background: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
+.viewer .link-like:focus-visible { outline: 2px solid var(--accent); }

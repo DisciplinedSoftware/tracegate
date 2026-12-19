@@ -43,6 +43,26 @@ edges:
 `,
 });
 const item = await json("POST", "/items", { process_id: proc.id, name: "release 4.2" });
+// A command that fails: its failed attempt is part of what is published.
+const checks = await json("POST", "/processes", {
+  project_id: project.id,
+  source: `name: Nightly checks
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: run, kind: "bpmn:task", name: Run the checks, run: { command: "echo checking; exit 3", retries: 0 } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: run }
+  - { from: run, to: end }
+`,
+});
+const nightly = await json("POST", "/items", { process_id: checks.id, name: "nightly 17" });
+for (let i = 0; i < 100; i++) {
+  const { jobs } = await json("GET", `/jobs?item_id=${nightly.id}`);
+  if (jobs.some((j) => j.status === "failed")) break;
+  assert.ok(i < 99, `the failing command ran: ${JSON.stringify(jobs)}`);
+  await new Promise((r) => setTimeout(r, 200));
+}
 const form = new FormData();
 form.set("item_id", item.id);
 form.set("node_id", "review");
@@ -109,6 +129,19 @@ for (const label of ["Close", "Start", "Publish now", "Delete", "Resume"]) {
 }
 await viewer.screenshot({ path: `${shots}/sharing-viewer.png`, fullPage: true });
 
+// The failed attempt, and everything else of the revision.
+await viewer.getByRole("button", { name: /nightly 17/ }).click();
+const attempts = viewer.getByRole("table", { name: "Attempts" });
+await attempts.getByRole("cell", { name: "failed" }).first().waitFor();
+await attempts.getByRole("cell", { name: "3", exact: true }).first().waitFor();
+await viewer.getByRole("button", { name: "Everything in this revision" }).click();
+for (const section of ["project", "definitions", "states", "history", "reports", "evidence"]) {
+  await viewer.getByRole("region", { name: `Section ${section}` }).waitFor();
+}
+await viewer.getByRole("button", { name: `item:${nightly.id}/attempts` }).click();
+await viewer.getByLabel(`Record item:${nightly.id}/attempts`).getByText(/"exit_code": 3/).waitFor();
+await viewer.getByRole("region", { name: "Section evidence" }).getByRole("link", { name: "checks.csv" }).waitFor();
+
 // The item moves on and a credential lands in it: that revision is blocked and never reaches the viewer.
 await json("POST", `/items/${item.id}/states/close`, { note: "staging password: Tr0ub4dor&3xyz" });
 await page.getByRole("button", { name: "Publish now" }).click();
@@ -129,6 +162,13 @@ await viewer.getByRole("note").getByText(/revision 3,/).waitFor();
 await viewer.getByRole("button", { name: /release 4\.2/ }).click();
 await viewer.getByLabel("Sign off (here now)").waitFor();
 await viewer.getByLabel("Review the release (passed)").waitFor();
+// An older revision, with the item still open: it shows where the item was then.
+await viewer.getByRole("combobox").selectOption("1");
+await viewer.getByRole("note").getByText(/revision 1,/).waitFor();
+await viewer.getByLabel("Review the release (here now)").waitFor();
+await viewer.getByRole("combobox").selectOption("3");
+await viewer.getByRole("note").getByText(/revision 3,/).waitFor();
+await viewer.getByLabel("Sign off (here now)").waitFor();
 
 // Revoked from the desktop: the open viewer loses its session at its next request.
 await page.getByRole("button", { name: "Revoke" }).click();

@@ -656,3 +656,49 @@ fn a_viewer_reads_published_history_with_the_desktop_gone() {
     assert_eq!(status, 200);
     assert_eq!(bytes, content(3, 2_000));
 }
+
+#[test]
+fn automatic_sharing_builds_nothing_while_nothing_changes() {
+    let (svc, desk, credential, _) = setup("idle");
+    run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));
+    let item = desk.item("waiting");
+    desk.document(&item, "notes.txt", &content(5, 3_000));
+    run(desk.app(), "share_auto", json!({ "project_id": desk.project, "enabled": true }));
+    let first = desk.step(later(1));
+    assert_eq!(first.queued_by_auto, vec![desk.project.clone()]);
+    assert_eq!(first.committed.len() + desk.step(later(2)).committed.len(), 1);
+    let rows = |d: &Desk| d.status()["publications"].as_array().unwrap().len();
+    let checked = |d: &Desk| -> Option<String> {
+        d.app()
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT auto_checked_at FROM sharing WHERE project_id = ?1", [&d.project], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(rows(&desk), 1);
+
+    // The item sits in an open state while time passes (its time there grows): no new revision,
+    // and once the sender's own bookkeeping is seen, no revision is even built.
+    desk.step(later(3));
+    let built_at = checked(&desk);
+    for minute in 4..10 {
+        let r = desk.step(later(minute));
+        assert!(r.queued_by_auto.is_empty(), "minute {minute}: {:?}", r);
+    }
+    assert_eq!(rows(&desk), 1, "an idle project publishes nothing new");
+    assert_eq!(checked(&desk), built_at, "nothing changed, so nothing was built");
+
+    // A change in another project makes it look again, and find nothing new for this one.
+    run(desk.app(), "project_create", json!({ "name": "Elsewhere" }));
+    assert!(desk.step(later(11)).queued_by_auto.is_empty());
+    assert_ne!(checked(&desk), built_at, "a change in the store makes it look");
+    assert_eq!(rows(&desk), 1);
+
+    // A change in this project is published.
+    run(desk.app(), "item_update", json!({ "item_id": item, "variables": { "progress": 2 } }));
+    let changed = desk.step(later(12));
+    assert_eq!(changed.queued_by_auto, vec![desk.project.clone()]);
+    assert_eq!(changed.committed.len() + desk.step(later(13)).committed.len(), 1);
+    assert_eq!(rows(&desk), 2);
+}

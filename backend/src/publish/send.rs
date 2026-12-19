@@ -186,12 +186,24 @@ fn auto(app: &App, project: &str, now: DateTime<Utc>, report: &mut StepReport) {
     if !matches!(due, Ok(true)) {
         return;
     }
+    // Nothing changed in the store since the last look: no revision is built (building one reads
+    // the whole project under the store's lock). What changed is then compared with the last
+    // revision, so a change elsewhere, or one that publishes nothing new, queues nothing.
+    let changes = app.changes.load(std::sync::atomic::Ordering::Relaxed);
+    let mut seen = app.auto_seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get(project) == Some(&changes) {
+        return;
+    }
     if let Ok(c) = conn(app) {
         let _ = c.execute("UPDATE sharing SET auto_checked_at = ?2 WHERE project_id = ?1", params![project, stamp(now)]);
     }
     match app.run("share_auto_queue", json!({ "project_id": project }), "rest") {
-        Ok(v) if !v.is_null() => report.queued_by_auto.push(project.to_string()),
-        Ok(_) => {}
+        Ok(v) => {
+            seen.insert(project.to_string(), changes);
+            if !v.is_null() {
+                report.queued_by_auto.push(project.to_string());
+            }
+        }
         Err(e) => report.problems.push(format!("{project}: automatic sharing: {e}")),
     }
 }

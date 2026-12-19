@@ -442,3 +442,31 @@ fn a_revision_that_does_not_fit_is_refused_before_anything_is_sent() {
     assert_eq!(refused.status, 507, "{}", refused.body);
     assert_eq!(get(&agent(), &format!("{}/api/publish/projects/prj_a", s.base), Some(&token)).body["head"], 1);
 }
+
+#[test]
+fn every_viewer_request_checks_its_link_again_not_only_its_session() {
+    // Revoking through the API also ends the link's sessions. Here the link is marked revoked, and
+    // later the project withdrawn, underneath, with the sessions left as they are: each request
+    // must still look at the link and the project itself.
+    let s = service(None);
+    let (pub_id, token) = s.share.add_publisher("desk").unwrap();
+    let r = revision(&pub_id, "prj_a", 1, None, &[("item:1/state", json!({ "name": "A item" }))], &[]);
+    assert_eq!(publish(&s, &token, &r).status, 200);
+    let db = rusqlite::Connection::open(s.dir.join("share.db")).unwrap();
+    let url = format!("{}/api/view/projects/prj_a", s.base);
+
+    let (link_id, link_token) = link(&s, &token, "prj_a");
+    let viewer = browser();
+    assert_eq!(open(&s, &viewer, &link_token).status, 200);
+    assert_eq!(get(&viewer, &url, None).status, 200);
+    db.execute("UPDATE links SET revoked_at = '2026-12-19T00:00:00.000Z' WHERE id = ?1", [&link_id]).unwrap();
+    let sessions: i64 = db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+    assert!(sessions > 0, "the session is still there");
+    assert_eq!(get(&viewer, &url, None).status, 401, "a revoked link ends its open session");
+
+    let (_, other) = link(&s, &token, "prj_a");
+    let second = browser();
+    assert_eq!(open(&s, &second, &other).status, 200);
+    db.execute("UPDATE projects SET withdrawn_at = '2026-12-19T00:00:00.000Z' WHERE id = 'prj_a'", []).unwrap();
+    assert_eq!(get(&second, &url, None).status, 401, "a withdrawn project ends open sessions");
+}
