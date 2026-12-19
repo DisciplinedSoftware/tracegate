@@ -17,6 +17,7 @@ use tracegate::http::{self, HttpOptions};
 use tracegate::owner::{self, OwnerClient, OwnerInfo};
 use tracegate::worker::{self, Client, WorkerOptions};
 
+mod local_share;
 mod shell;
 mod tray;
 
@@ -74,6 +75,12 @@ struct DesktopArgs {
     /// keeps a copy and checks its SHA-256. Repeat for several. Nothing else is fetched.
     #[arg(long = "evidence-root")]
     evidence_roots: Vec<PathBuf>,
+    /// Run a publication service on this machine with Tracegate, at this loopback address (such as
+    /// 127.0.0.1:8790), its data in <data-dir>/share-<port>. One is also started for each project
+    /// whose sharing address is an http address on this machine. One that already runs there is
+    /// used as it is; one Tracegate started stops with it.
+    #[arg(long, env = "TRACEGATE_LOCAL_SHARE")]
+    local_share: Option<SocketAddr>,
 }
 
 #[derive(Subcommand)]
@@ -305,6 +312,28 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
     if static_dir.is_none() {
         tracing::warn!("no built UI beside the program and none named with --ui: only the API and MCP are served");
     }
+    // The publication services on this machine: started (or found running) before anything is
+    // published, stopped (if started here) after the last publication.
+    let local_shares = {
+        let mut wanted: Vec<(std::net::SocketAddr, bool)> = args.local_share.map(|a| (a, true)).into_iter().collect();
+        let urls = tracegate::publish::service_urls(&app).map_err(|e| anyhow::anyhow!("{e}"))?;
+        for addr in urls.iter().filter_map(|u| local_share::loopback_of(u)) {
+            if !wanted.iter().any(|(a, _)| *a == addr) {
+                wanted.push((addr, false));
+            }
+        }
+        // Started from this thread, which lasts as long as Tracegate: on Linux a service started
+        // here is stopped when the thread that started it ends (so also if Tracegate is killed).
+        let mut started = Vec::new();
+        for (addr, named) in wanted {
+            match local_share::LocalShare::start(addr, &data_dir, static_dir.as_deref()) {
+                Ok(s) => started.push(s),
+                Err(e) if named => anyhow::bail!("--local-share {addr}: {e}"),
+                Err(e) => tracing::warn!("publication service at http://{addr}, which a project publishes to: {e}"),
+            }
+        }
+        started
+    };
     let listener = match tokio::net::TcpListener::bind(args.addr).await {
         Ok(listener) => listener,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -432,6 +461,7 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
     }
     let _ = clock.join();
     let _ = publisher.join();
+    drop(local_shares);
     drop(advertised);
     Ok(())
 }

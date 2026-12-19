@@ -278,8 +278,12 @@ impl Share {
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             for (project, head) in heads {
-                let manifest = revision_manifest(&db, &project, head as u64).map_err(|e| anyhow::anyhow!(e.message))?;
-                share.keep_reports(&db, &project, head as u64, &manifest).map_err(|e| anyhow::anyhow!(e.message))?;
+                // One that cannot be read is left out of merged reports until it publishes again.
+                let kept = revision_manifest(&db, &project, head as u64)
+                    .and_then(|manifest| share.keep_reports(&db, &project, head as u64, &manifest));
+                if let Err(e) = kept {
+                    tracing::warn!("the reports of project {project} (revision {head}) cannot be read: {}", e.message);
+                }
             }
         }
         Ok(share)

@@ -180,6 +180,14 @@ pub(crate) struct Sharing {
     pub max_file_bytes: u64,
 }
 
+/// Every address a project of this workspace publishes to.
+pub fn service_urls(app: &App) -> Result<Vec<String>> {
+    let db = app.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+    let mut stmt = db.prepare("SELECT DISTINCT service_url FROM sharing ORDER BY service_url")?;
+    let urls = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(urls)
+}
+
 pub(crate) fn sharing(tx: &rusqlite::Connection, project_id: &str) -> Result<Option<Sharing>> {
     Ok(tx
         .query_row(

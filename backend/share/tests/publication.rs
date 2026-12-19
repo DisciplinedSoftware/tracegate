@@ -33,8 +33,12 @@ fn service(max_bytes: Option<u64>) -> Service {
     Service { base, share, _runtime: runtime, dir }
 }
 
+/// A name no other test of this run has: tests start together, so a clock reading alone can repeat
+/// (two services on one folder then lock each other out).
 fn uuid_like() -> String {
-    format!("{}-{:?}", std::process::id(), std::time::Instant::now()).replace(|c: char| !c.is_ascii_alphanumeric(), "")
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{n}-{:?}", std::process::id(), std::time::Instant::now()).replace(|c: char| !c.is_ascii_alphanumeric(), "")
 }
 
 fn agent() -> ureq::Agent {

@@ -106,6 +106,15 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("publication service at http://{}, data in {}", listener.local_addr()?, cli.data_dir.display());
     axum::serve(listener, router(Arc::new(share)))
         .with_graceful_shutdown(async {
+            // Ctrl-C, or (on Unix) asked to stop: by the desktop that started it, at a logout.
+            #[cfg(unix)]
+            if let Ok(mut terminate) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
