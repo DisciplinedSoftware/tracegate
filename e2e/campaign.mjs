@@ -128,8 +128,14 @@ await page.getByLabel("Report on").selectOption({ label: "Spring" });
 await page.getByLabel("Coverage").filter({ hasText: "2 of 2 (100%)" }).waitFor();
 const ship1 = page.getByRole("region", { name: /^Ship v1 \(pinned\)/ });
 await ship1.getByLabel("Retries: 1").click();
-await ship1.getByRole("list", { name: "What makes Retries" }).getByText("Flaky check").waitFor();
-await ship1.getByLabel("Retries: 1").click();
+const retried = ship1.getByRole("list", { name: "What makes Retries" });
+await retried.getByText("Flaky check").waitFor();
+// A figure opens to the state that makes it: the run's page, at that state.
+await retried.getByRole("link", { name: "ship 1" }).click();
+await page.waitForURL((u) => u.pathname === `/items/${run.id}` && u.searchParams.has("visit"));
+await page.getByRole("table", { name: "States" }).locator('[aria-selected="true"]').waitFor();
+await page.goto(`${base}/campaigns?campaign=${spring.id}`);
+await page.getByLabel("Coverage").filter({ hasText: "2 of 2 (100%)" }).waitFor();
 assert.equal(await ship1.getByLabel("Not applicable (alternative not taken): 1").count(), 1);
 await page.getByRole("region", { name: /^Unit / }).getByLabel("Called by another run: 2").waitFor();
 await page.screenshot({ path: `${shots}/campaign-desktop.png`, fullPage: true });

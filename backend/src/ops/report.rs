@@ -228,8 +228,8 @@ fn report_process(ctx: &Ctx, input: ProcessInput) -> Result<Value> {
         value_added += planned_cycle.unwrap_or(0.0);
         waiting += planned_wait.unwrap_or(0.0);
         let s = stats.remove(&n.id).unwrap_or_default();
-        let is_join = n.role() == crate::model::Role::GateParallel;
-        let rework: i64 = if is_join { 0 } else { s.per_item.values().map(|c| (c - 1).max(0)).sum() };
+        let rework: i64 =
+            if entered_once_per_branch(&p.graph, n) { 0 } else { s.per_item.values().map(|c| (c - 1).max(0)).sum() };
         nodes.push(json!({
             "node_id": n.id,
             "name": n.label(),
@@ -448,4 +448,16 @@ pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
         return runnable(Path::new(name));
     }
     std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| runnable(&dir.join(name)))
+}
+
+/// A gate that is entered once per arriving branch: entering it again is not rework. A parallel
+/// gate always (its split is passed once per run of the flow before it, its join once per branch),
+/// an inclusive or complex one where it joins.
+pub(crate) fn entered_once_per_branch(graph: &crate::model::Graph, node: &crate::model::Node) -> bool {
+    use crate::model::Role;
+    match node.role() {
+        Role::GateParallel => true,
+        Role::GateInclusive | Role::GateComplex => graph.edges.iter().filter(|e| e.is_flow() && e.target == node.id).count() > 1,
+        _ => false,
+    }
 }

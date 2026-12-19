@@ -42,7 +42,7 @@ export function Campaigns() {
         <CampaignReport
           report={report.data}
           note="Live, on this computer."
-          run={(item, label) => <Link to={`/items/${item}`}>{label}</Link>}
+          run={(item, label, visit) => <Link to={`/items/${item}${visit ? `?visit=${visit}` : ""}`}>{label}</Link>}
         />
       ) : (
         !report.error && <p className="muted">Loading…</p>

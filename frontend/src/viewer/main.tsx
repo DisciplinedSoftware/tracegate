@@ -339,9 +339,9 @@ function Revision(props: {
                 <CampaignReport
                   report={record<CampaignReportData>(`report:campaign:${selected.id}`)!}
                   note="Published: the numbers the desktop had when this revision was taken."
-                  run={(item, label) =>
+                  run={(item, label, visit) =>
                     index?.processes.some((p) => p.items.some((i) => i.id === item)) ? (
-                      <button className="btn link" onClick={() => setSelected({ kind: "item", id: item })}>
+                      <button className="btn link" onClick={() => setSelected({ kind: "item", id: item, visit: visit?.split("/") })}>
                         {label}
                       </button>
                     ) : (

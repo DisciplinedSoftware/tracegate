@@ -19,7 +19,16 @@ export interface ReportPart {
   outcomes: { current: Record<string, number>; historical: Record<string, number> };
   time: { first_start: string | null; end: string | null; elapsed_seconds: number | null; task_seconds: number; open_runs: number };
   contributors?: Record<string, Record<string, unknown>[]>;
-  key?: { campaign_id: string | null; campaign_name: string | null; process_id: string; process_name: string; revision: string; epoch: string };
+  key?: {
+    campaign_id: string | null;
+    campaign_name: string | null;
+    project_id: string | null;
+    project_name: string | null;
+    process_id: string;
+    process_name: string;
+    revision: string;
+    epoch: string;
+  };
 }
 
 export interface CampaignReportData {
@@ -45,7 +54,7 @@ const OBLIGATIONS: [string, string][] = [
   ["stale", "Stale"],
   ["blocked", "Blocked"],
   ["cancelled", "Cancelled"],
-  ["unproven", "Closed without result"],
+  ["unproven", "No current result"],
   ["pending", "Pending"],
   ["undecided", "Not reached yet"],
   ["excluded", "Not applicable (alternative not taken)"],
@@ -68,8 +77,8 @@ export function coverageText(c: Coverage): string {
 
 export function CampaignReport(props: {
   report: CampaignReportData;
-  /** How to show a run (a link to it). */
-  run: (itemId: string, label: string, nodeId?: string) => ReactNode;
+  /** How to show a run (a link to it), or one state of it: `visit` is the path of states from the top level. */
+  run: (itemId: string, label: string, visit?: string) => ReactNode;
   /** Said above the figures: where they come from and as of when. */
   note?: ReactNode;
 }) {
@@ -98,7 +107,13 @@ export function CampaignReport(props: {
       </dl>
       {report.groups.length === 0 && <p className="muted">No runs.</p>}
       {report.groups.map((g) => (
-        <Group key={`${g.key?.campaign_id}/${g.key?.process_id}/${g.key?.revision}/${g.key?.epoch}`} group={g} definitions={d} run={props.run} />
+        <Group
+          key={`${g.key?.campaign_id}/${g.key?.process_id}/${g.key?.revision}/${g.key?.epoch}`}
+          group={g}
+          definitions={d}
+          run={props.run}
+          withProject={!report.scope.project_id}
+        />
       ))}
     </div>
   );
@@ -115,10 +130,16 @@ function Card(props: { label: string; title: string; children: ReactNode }) {
   );
 }
 
-function Group(props: { group: ReportPart; definitions: Record<string, Record<string, string>>; run: (itemId: string, label: string, nodeId?: string) => ReactNode }) {
+function Group(props: {
+  group: ReportPart;
+  definitions: Record<string, Record<string, string>>;
+  run: (itemId: string, label: string, visit?: string) => ReactNode;
+  /** The report spans projects: each group says its own. */
+  withProject: boolean;
+}) {
   const { group: g, definitions: d } = props;
   const [open, setOpen] = useState<string | null>(null);
-  const name = `${g.key?.process_name} ${g.key?.revision}, inputs ${g.key?.epoch}${g.key?.campaign_name ? ` (${g.key.campaign_name})` : ""}`;
+  const name = `${props.withProject && g.key?.project_name ? `${g.key.project_name} / ` : ""}${g.key?.process_name} ${g.key?.revision}, inputs ${g.key?.epoch}${g.key?.campaign_name ? ` (${g.key.campaign_name})` : ""}`;
   /** A figure that opens to what it is made of. */
   const figure = (key: string, label: string, title: string) => {
     const n = g.counts[key] ?? 0;
@@ -140,7 +161,7 @@ function Group(props: { group: ReportPart; definitions: Record<string, Record<st
             <ul className="contributors" aria-label={`What makes ${label}`}>
               {by.map((c, i) => (
                 <li key={i}>
-                  {props.run(String(c.item_id), String(c.run ?? c.item_id), c.node_id ? String(c.node_id) : undefined)}
+                  {props.run(String(c.item_id), String(c.run ?? c.item_id), c.visit_path ? String(c.visit_path) : undefined)}
                   {c.node_name ? <span> · {String(c.node_name)}</span> : null}
                   {c.receipt_id ? <span className="muted small"> · receipt {String(c.receipt_id)}</span> : null}
                   {c.attempt ? <span className="muted small"> · attempt {String(c.attempt)} ({String(c.status)})</span> : null}
@@ -185,6 +206,7 @@ function Group(props: { group: ReportPart; definitions: Record<string, Record<st
           <caption>Work and waits</caption>
           <tbody>
             {figure("iterations.attempts", "Attempts", d.iterations?.attempts ?? "")}
+            {figure("iterations.successful_attempts", "Successful attempts", d.iterations?.successful_attempts ?? "")}
             {figure("iterations.retries", "Retries", d.iterations?.retries ?? "")}
             {figure("iterations.failed_attempts", "Failed attempts", d.iterations?.failed_attempts ?? "")}
             {figure("iterations.rework_entries", "Rework", d.iterations?.rework_entries ?? "")}

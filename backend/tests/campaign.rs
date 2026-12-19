@@ -258,6 +258,12 @@ fn a_campaign_is_counted_once_the_same_locally_and_published() {
     assert_eq!(made_of.as_array().unwrap().len(), 2);
     assert!(made_of.as_array().unwrap().iter().all(|c| c["item_id"] == r1.as_str() && c["receipt_id"].is_string()));
     assert_eq!(done["contributors"]["iterations.retries"][0]["node_id"], "check_a");
+    // Down to the state: the path of states to the visit that holds the receipt, and to an attempt.
+    let state = made_of[0]["visit_path"].as_str().unwrap();
+    assert!(state.starts_with("vis_") && !state.contains('/'), "a top-level state: {state}");
+    assert!(done["contributors"]["iterations.retries"][0]["visit_path"].is_string());
+    let inner = units["contributors"]["obligations.accepted"][0]["visit_path"].as_str().unwrap();
+    assert!(inner.starts_with("vis_"), "{inner}");
     assert!(report["definitions"]["coverage"]["denominator"].is_string());
 
     // An empty campaign, and a project of runs with no obligations: empty, not 100%.
@@ -362,4 +368,119 @@ edges:
     let done = run(&app, "report_campaign", json!({ "process_id": p }));
     assert_eq!(count(&done["totals"], "obligations.excluded"), 1, "{}", done["totals"]["counts"]);
     assert_eq!(done["totals"]["coverage"]["denominator"]["kind"], "empty");
+}
+
+/// Rounds of a loop with a progress check, what remains (a scope measured by two runs counted
+/// once), and the waits there are now: for a lock, and outside.
+#[test]
+fn progress_remaining_and_waits_come_from_real_rows() {
+    let app = App::temporary().unwrap();
+    let project = run(&app, "project_create", json!({ "name": "Live" }))["id"].as_str().unwrap().to_string();
+    let looped = r#"
+name: Fixes
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: fix
+    kind: "bpmn:task"
+    name: Fix the next issue
+    run: { command: ./fix }
+    data: { progress: { scope: shared, ceiling: 100, allowance: 2, measure: fix.accepted, direction: increase, unresolved: fix.unresolved } }
+  - { id: more, kind: "bpmn:exclusiveGateway" }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: fix }
+  - { from: fix, to: more }
+  - { id: again, from: more, to: fix, condition: "fix.more" }
+  - { id: done, from: more, to: end }
+"#;
+    let fixes =
+        run(&app, "process_create", json!({ "project_id": project, "source": looped }))["id"].as_str().unwrap().to_string();
+    let first = run(&app, "item_create", json!({ "process_id": fixes, "name": "f1" }))["id"].as_str().unwrap().to_string();
+    let fix = |out: Value| {
+        let job = run(&app, "job_claim", json!({ "worker": "w" }))["job"].clone();
+        assert_eq!(job["node"]["id"], "fix", "{job}");
+        run(&app, "job_complete", json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0, "output": out }));
+    };
+    fix(json!({ "accepted": ["u1"], "unresolved": ["u2", "u3", "u4"], "more": true }));
+    fix(json!({ "accepted": ["u1", "u2"], "unresolved": ["u3", "u4"], "more": true }));
+    // A round that repeats the last one: no progress, within the allowance.
+    fix(json!({ "accepted": ["u1", "u2"], "unresolved": ["u3", "u4"], "more": true }));
+    // A second run measures the same scope.
+    let second = run(&app, "item_create", json!({ "process_id": fixes, "name": "f2" }))["id"].as_str().unwrap().to_string();
+    let mine = run(&app, "job_claim", json!({ "worker": "w" }))["job"].clone();
+    let theirs = run(&app, "job_claim", json!({ "worker": "w" }))["job"].clone();
+    assert_eq!(mine["item"]["id"], first.as_str(), "{mine}");
+    assert_eq!(theirs["item"]["id"], second.as_str(), "{theirs}");
+    run(
+        &app,
+        "job_complete",
+        json!({ "job_id": mine["id"], "token": mine["token"], "exit_code": 0,
+                                    "output": { "accepted": ["u1", "u2", "u3"], "unresolved": ["u4"], "more": true } }),
+    );
+    // What remains is the scope's latest measure (the first run's, 1), not the sum over the
+    // runs that measured it.
+    let report = run(&app, "report_campaign", json!({ "project_id": project }));
+    let g = group(&report, "Fixes", "initial");
+    assert_eq!(g["remaining"], json!([{ "units": "fix.unresolved", "count": 1 }]), "{}", g["contributors"]["remaining"]);
+    assert_eq!(g["contributors"]["remaining"][0]["item_id"], first.as_str());
+    // The second run's round leaves nothing unresolved: finished, a round with progress. It ends;
+    // the first run is still open, and the scope's latest measure, taken by the finished run, is 0.
+    run(
+        &app,
+        "job_complete",
+        json!({ "job_id": theirs["id"], "token": theirs["token"], "exit_code": 0,
+                                    "output": { "accepted": ["u1", "u2", "u3", "u4"], "unresolved": [], "more": false } }),
+    );
+    assert_eq!(run(&app, "item_get", json!({ "item_id": second }))["status"], "completed");
+    assert_eq!(run(&app, "item_get", json!({ "item_id": first }))["status"], "in_progress");
+    let marks = run(&app, "item_progress", json!({ "item_id": first }));
+    let report = run(&app, "report_campaign", json!({ "project_id": project }));
+    let g = group(&report, "Fixes", "initial");
+    let verdicts: Vec<&Value> =
+        g["contributors"]["iterations.progress"].as_array().unwrap().iter().map(|c| &c["verdict"]).collect();
+    assert!(verdicts.contains(&&json!("finished")), "{verdicts:?} {marks}");
+    assert_eq!(count(g, "iterations.progress"), 4, "three rounds with progress and the finished one: {} {marks}", g["counts"]);
+    assert_eq!(count(g, "iterations.no_progress"), 1, "the repeated round: {marks}");
+    assert_eq!(g["remaining"], json!([{ "units": "fix.unresolved", "count": 0 }]), "{}", g["contributors"]["remaining"]);
+    assert_eq!(g["contributors"]["remaining"][0]["item_id"], second.as_str());
+
+    // Waits now: a writer behind another, and a request waiting outside.
+    let locked = |name: &str| {
+        let source = format!(
+            "name: {name}\nnodes:\n  - {{ id: s, kind: \"bpmn:startEvent\" }}\n  - {{ id: w, kind: \"bpmn:task\", run: {{ command: ./w, resources: [{{ key: \"path:/data\", mode: write }}] }} }}\n  - {{ id: e, kind: \"bpmn:endEvent\" }}\nedges:\n  - {{ from: s, to: w }}\n  - {{ from: w, to: e }}\n"
+        );
+        run(&app, "process_create", json!({ "project_id": project, "source": source }))["id"].as_str().unwrap().to_string()
+    };
+    let writes = locked("Writes");
+    let w1 = run(&app, "item_create", json!({ "process_id": writes, "name": "w1" }))["id"].as_str().unwrap().to_string();
+    let w2 = run(&app, "item_create", json!({ "process_id": writes, "name": "w2" }))["id"].as_str().unwrap().to_string();
+    // The loops' queued fixes go first; then w1 takes the lock and w2 waits for it.
+    loop {
+        let job = run(&app, "job_claim", json!({ "worker": "w" }))["job"].clone();
+        assert!(job.is_object(), "w1's job is given out");
+        if job["item"]["id"] == w1.as_str() {
+            break;
+        }
+    }
+    let asks = run(
+        &app,
+        "process_create",
+        json!({ "project_id": project, "source": "name: Asks\nnodes:\n  - { id: s, kind: \"bpmn:startEvent\" }\n  - { id: ask, kind: \"bpmn:task\", data: { external: { type: review, result: { version: 1, outcomes: { ok: {} } } } } }\n  - { id: e, kind: \"bpmn:endEvent\" }\nedges:\n  - { from: s, to: ask }\n  - { from: ask, to: e }\n" }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a1 = run(&app, "item_create", json!({ "process_id": asks, "name": "a1" }))["id"].as_str().unwrap().to_string();
+    let report = run(&app, "report_campaign", json!({ "project_id": project }));
+    let w = group(&report, "Writes", "initial");
+    assert_eq!(count(w, "waits.locks"), 1, "{}", w["counts"]);
+    assert_eq!(w["contributors"]["waits.locks"][0]["item_id"], w2.as_str());
+    assert!(
+        w["contributors"]["waits.locks"][0]["waits_for"].to_string().contains("path:/data"),
+        "{}",
+        w["contributors"]["waits.locks"]
+    );
+    let a = group(&report, "Asks", "initial");
+    assert_eq!(count(a, "waits.external"), 1, "{}", a["counts"]);
+    assert_eq!(a["contributors"]["waits.external"][0]["item_id"], a1.as_str());
 }

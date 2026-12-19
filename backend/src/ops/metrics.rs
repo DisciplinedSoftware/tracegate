@@ -47,12 +47,34 @@ pub struct CampaignInput {
     pub as_of: Option<String>,
 }
 
+#[derive(Clone)]
+struct Remaining {
+    seq: i64,
+    count: i64,
+    unit: String,
+    by: Value,
+    open: bool,
+}
+
+impl Remaining {
+    fn merge(&mut self, other: &Remaining) {
+        let open = self.open || other.open;
+        if other.seq > self.seq {
+            *self = other.clone();
+        }
+        self.open = open;
+    }
+}
+
 /// The counts of one group, each with what it is made of.
 #[derive(Default)]
 struct Tally {
     counts: BTreeMap<String, i64>,
     contributors: BTreeMap<String, Vec<Value>>,
-    remaining: BTreeMap<String, i64>,
+    /// The latest measure of each progress scope, by whichever run took it, and whether a run of
+    /// it is still open. A scope (such as a campaign) can be measured by several runs: it is
+    /// counted once, while any of them is open.
+    remaining: BTreeMap<String, Remaining>,
     current_outcomes: BTreeMap<String, i64>,
     historical_outcomes: BTreeMap<String, i64>,
     first_start: Option<String>,
@@ -77,8 +99,13 @@ impl Tally {
         for (k, v) in &other.counts {
             *self.counts.entry(k.clone()).or_default() += v;
         }
-        for (k, v) in &other.remaining {
-            *self.remaining.entry(k.clone()).or_default() += v;
+        for (scope, mark) in &other.remaining {
+            match self.remaining.get_mut(scope) {
+                Some(m) => m.merge(mark),
+                None => {
+                    self.remaining.insert(scope.clone(), mark.clone());
+                }
+            }
         }
         for (k, v) in &other.current_outcomes {
             *self.current_outcomes.entry(k.clone()).or_default() += v;
@@ -114,16 +141,23 @@ impl Tally {
             (Some(a), Some(b)) => seconds_between(a, b),
             _ => None,
         };
+        let mut by_unit: BTreeMap<&str, i64> = BTreeMap::new();
+        for r in self.remaining.values().filter(|r| r.open) {
+            *by_unit.entry(&r.unit).or_default() += r.count;
+        }
+        let remaining: Vec<Value> = by_unit.iter().map(|(units, n)| json!({ "units": units, "count": n })).collect();
         let mut out = json!({
             "counts": self.counts,
             "coverage": coverage,
-            "remaining": self.remaining.iter().map(|(units, n)| json!({ "units": units, "count": n })).collect::<Vec<_>>(),
+            "remaining": remaining,
             "outcomes": { "current": self.current_outcomes, "historical": self.historical_outcomes },
             "time": { "first_start": self.first_start, "end": end, "elapsed_seconds": elapsed,
                       "task_seconds": self.task_seconds, "open_runs": self.open_runs },
         });
         if contributors {
             out["contributors"] = json!(self.contributors);
+            out["contributors"]["remaining"] =
+                json!(self.remaining.values().filter(|r| r.open).map(|r| r.by.clone()).collect::<Vec<_>>());
         }
         out
     }
@@ -178,7 +212,13 @@ fn text(v: &Value) -> String {
 }
 
 pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
-    let as_of = input.as_of.clone().unwrap_or_else(now);
+    let as_of = match &input.as_of {
+        Some(t) if chrono::DateTime::parse_from_rfc3339(t).is_err() => {
+            return Err(AppError::invalid(format!("as_of '{t}' is not a time in RFC 3339 (such as 2026-12-19T08:00:00Z)")));
+        }
+        Some(t) => t.clone(),
+        None => now(),
+    };
     let mut project = input.project_id.clone();
     let mut campaign_name = None;
     if let Some(c) = &input.campaign_id {
@@ -201,6 +241,7 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
     let lock_waits = crate::locks::waiting_now(ctx)?;
     let mut processes: HashMap<String, db::Process> = HashMap::new();
     let mut campaigns: HashMap<String, String> = HashMap::new();
+    let mut projects: HashMap<String, String> = HashMap::new();
     let mut groups: BTreeMap<(String, String, String, String), Tally> = BTreeMap::new();
 
     for row in ids {
@@ -240,12 +281,22 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
 
     let mut totals = Tally::default();
     let mut out_groups = Vec::new();
+    for p in processes.values() {
+        if let Some(id) = &p.project_id
+            && !projects.contains_key(id)
+        {
+            let name = rows(ctx, "SELECT name FROM projects WHERE id = ?1", &[id])?;
+            projects.insert(id.clone(), name.first().map(|r| text(&r[0])).unwrap_or_default());
+        }
+    }
     for ((campaign, process_id, revision, epoch), tally) in &groups {
         totals.merge_counts(tally);
         let mut g = tally.value(&as_of, true);
         g["key"] = json!({
             "campaign_id": if campaign.is_empty() { Value::Null } else { json!(campaign) },
             "campaign_name": campaigns.get(campaign),
+            "project_id": processes[process_id].project_id,
+            "project_name": processes[process_id].project_id.as_ref().and_then(|p| projects.get(p)),
             "process_id": process_id, "process_name": processes[process_id].name,
             "revision": revision, "epoch": epoch,
         });
@@ -297,6 +348,21 @@ fn count_run(
         t.open_runs += 1;
     }
 
+    // The states it went through, and the path of scopes to each (what a link to a state names).
+    let visits = db::item_visits(ctx.tx, &item.id)?;
+    let scope_of: HashMap<&str, Option<&str>> = visits.iter().map(|v| (v.id.as_str(), v.scope_id.as_deref())).collect();
+    let path_to = |visit: &str| -> String {
+        let mut path = vec![visit.to_string()];
+        let mut at = scope_of.get(visit).copied().flatten();
+        while let Some(scope) = at {
+            path.push(scope.to_string());
+            at = scope_of.get(scope).copied().flatten();
+        }
+        path.reverse();
+        path.join("/")
+    };
+    let latest_visit = |node: &str| visits.iter().rev().find(|v| v.node_id == node).map(|v| path_to(&v.id));
+
     // Obligations, from the engine's own verdicts.
     let report = crate::engine::gate_report(ctx, item, graph)?;
     let open: Vec<String> = db::open_visits(ctx.tx, &item.id)?.into_iter().map(|v| v.node_id).collect();
@@ -323,10 +389,13 @@ fn count_run(
             "waiting" | "running" => "pending",
             "not_reached" if ahead.contains(&node) => "undecided",
             "not_reached" => "excluded",
-            _ => "unproven",
+            // No current result: closed without one, or its latest replaced by a later run.
+            "closed_without_result" | "superseded" => "unproven",
+            other => return Err(AppError::invalid(format!("the gate report has a state this report does not know: '{other}'"))),
         };
         *seen.entry(bucket).or_default() += 1;
-        let by = json!({ "item_id": item.id, "node_id": node, "node_name": g["node_name"], "receipt_id": g["receipt_id"] });
+        let by = json!({ "item_id": item.id, "node_id": node, "node_name": g["node_name"], "receipt_id": g["receipt_id"],
+                         "visit_path": latest_visit(&node) });
         t.add(&format!("obligations.{bucket}"), by.clone());
         if bucket == "accepted" {
             let receipt = text(&g["receipt_id"]);
@@ -381,11 +450,10 @@ fn count_run(
     t.add(&format!("runs.acceptance.{acceptance}"), run.clone());
 
     // Visits: rework, and the time spent in actions.
-    let visits = db::item_visits(ctx.tx, &item.id)?;
     let mut entries: BTreeMap<String, i64> = BTreeMap::new();
     for v in &visits {
         let Some(node) = graph.node(&v.node_id) else { continue };
-        if !v.is_instance() && node.role() != Role::GateParallel {
+        if !v.is_instance() && !super::report::entered_once_per_branch(graph, node) {
             *entries.entry(v.node_id.clone()).or_default() += 1;
         }
         let holds = v.holds_inner() || matches!(node.kind.as_str(), "bpmn:subProcess" | "bpmn:callActivity");
@@ -396,18 +464,26 @@ fn count_run(
         }
     }
     for (node, n) in entries.iter().filter(|(_, n)| **n > 1) {
-        t.add_n("iterations.rework_entries", n - 1, json!({ "item_id": item.id, "node_id": node, "entries": n }));
+        t.add_n(
+            "iterations.rework_entries",
+            n - 1,
+            json!({ "item_id": item.id, "node_id": node, "entries": n, "visit_path": latest_visit(node) }),
+        );
     }
 
     // Attempts and retries of commands.
     for a in rows(
         ctx,
-        "SELECT a.attempt_id, a.attempt, a.status, j.node_id FROM job_attempts a JOIN jobs j ON j.id = a.job_id
+        "SELECT a.attempt_id, a.attempt, a.status, j.node_id, j.visit_id FROM job_attempts a JOIN jobs j ON j.id = a.job_id
           WHERE j.item_id = ?1 ORDER BY a.started_at, a.attempt_id",
         &[&item.id],
     )? {
-        let by = json!({ "item_id": item.id, "node_id": a[3], "attempt_id": a[0], "attempt": a[1], "status": a[2] });
+        let visit = a[4].as_str().filter(|v| scope_of.contains_key(v)).map(path_to);
+        let by = json!({ "item_id": item.id, "node_id": a[3], "attempt_id": a[0], "attempt": a[1], "status": a[2], "visit_path": visit });
         t.add("iterations.attempts", by.clone());
+        if a[2] == json!("completed") {
+            t.add("iterations.successful_attempts", by.clone());
+        }
         if a[1].as_i64().unwrap_or(1) > 1 {
             t.add("iterations.retries", by.clone());
         }
@@ -417,28 +493,38 @@ fn count_run(
     }
 
     // Rounds of loops with a progress check, and the units they still have to do.
-    let mut latest: BTreeMap<String, (i64, String)> = BTreeMap::new();
     for m in rows(
         ctx,
-        "SELECT kind, verdict, node_id, visit_id, unresolved, unresolved_units FROM progress_marks WHERE item_id = ?1 ORDER BY seq",
+        "SELECT kind, verdict, node_id, visit_id, unresolved, scope, seq FROM progress_marks WHERE item_id = ?1 ORDER BY seq",
         &[&item.id],
     )? {
+        let visit = m[3].as_str().filter(|v| scope_of.contains_key(v)).map(path_to);
         if m[0] == json!("iteration") {
-            let key = if m[1] == json!("progress") { "iterations.progress" } else { "iterations.no_progress" };
-            t.add(key, json!({ "item_id": item.id, "node_id": m[2], "visit_id": m[3], "verdict": m[1] }));
+            // `finished`: the round that left nothing unresolved, a round with progress too.
+            let key = if matches!(m[1].as_str(), Some("progress" | "finished")) {
+                "iterations.progress"
+            } else {
+                "iterations.no_progress"
+            };
+            t.add(key, json!({ "item_id": item.id, "node_id": m[2], "visit_path": visit, "verdict": m[1] }));
         }
-        if let Some(n) = m[4].as_i64() {
-            latest.insert(text(&m[2]), (n, text(&m[5])));
-        }
-    }
-    if !finished {
-        for (node, (n, units)) in latest {
-            let units = if units.is_empty() { "units".to_string() } else { units };
-            *t.remaining.entry(units.clone()).or_default() += n;
-            t.contributors
-                .entry("remaining".into())
-                .or_default()
-                .push(json!({ "item_id": item.id, "node_id": node, "count": n, "units": units }));
+        let Some(n) = m[4].as_i64() else { continue };
+        let node = text(&m[2]);
+        // The unit is what the loop measures: counts of different measures are kept apart.
+        let unit = graph
+            .node(&node)
+            .and_then(|n| n.progress())
+            .and_then(|p| p.unresolved_var().map(str::to_string))
+            .unwrap_or_else(|| "units".into());
+        let scope = format!("{}/{node}", text(&m[5]));
+        let seq = m[6].as_i64().unwrap_or(0);
+        let by = json!({ "item_id": item.id, "node_id": node, "visit_path": visit, "count": n, "units": unit, "scope": m[5] });
+        let mark = Remaining { seq, count: n, unit, by, open: !finished };
+        match t.remaining.get_mut(&scope) {
+            Some(r) => r.merge(&mark),
+            None => {
+                t.remaining.insert(scope, mark);
+            }
         }
     }
 
@@ -464,11 +550,11 @@ fn definitions() -> Value {
     json!({
         "runs": { "unit": "runs (items)", "basis": "the items of the scope, archived ones left out; a child run (an item a call activity sent out) is counted apart, in the group of its own process", "execution": "not started, in progress, completed: where the engine is, not whether the result is accepted" },
         "runs.acceptance": { "unit": "runs", "rule": "refused: an obligation has a current result that is not accepted; stale: one rests on a replaced input; blocked: one cannot go on; accepted: finished and every applicable obligation accepted; partial: some accepted, not all; pending: none accepted yet; no obligations: nothing mandatory on its route, so acceptance is not known (not counted as accepted)" },
-        "obligations": { "unit": "obligations: one mandatory action of one run, judged by its latest visit and receipt, on the definition the run is pinned to", "excluded": "actions a finished run did not reach (unselected alternatives), and actions an open run can no longer reach", "undecided": "actions an open run has not reached and still can: not counted in the denominator, which is then unknown", "historical": "superseded and stale receipts are history, not current results" },
+        "obligations": { "unit": "obligations: one mandatory action of one run, judged by its latest visit and receipt, on the definition the run is pinned to", "excluded": "actions a finished run did not reach (unselected alternatives), and actions an open run can no longer reach", "undecided": "actions an open run has not reached and still can: not counted in the denominator, which is then unknown", "unproven": "no current result: closed without one, or its latest replaced by a later run", "historical": "superseded and stale receipts are history, not current results" },
         "coverage": { "unit": "obligations", "numerator": "obligations with a current accepted receipt", "denominator": "applicable obligations: reached by their runs, unselected alternatives excluded; unknown (at least n) while open runs may still reach more; empty when there are none", "basis": "as of `as_of`" },
         "evidence": { "unit": "accepted obligations", "rule": "bytes: Tracegate holds the result's evidence and checked its digest; citation: only a locator and a digest someone gave; none: the result cites nothing" },
-        "iterations": { "attempts": "attempts of commands, each counted once", "retries": "attempts after the first of the same run of a command", "failed_attempts": "attempts that failed, were lost or are in doubt", "rework_entries": "entries into a state beyond the first of the same run (a parallel join entered once per branch and the runs of a repeated action are not rework)", "progress": "rounds of a loop with a progress check, judged progress or not" },
-        "remaining": { "unit": "as the loop's measure says (counts with different units are kept apart)", "rule": "the latest measure of each loop of an open run" },
+        "iterations": { "attempts": "attempts of commands, each counted once", "successful_attempts": "attempts that completed (whatever outcome their result gave)", "retries": "attempts after the first of the same run of a command", "failed_attempts": "attempts that failed, were lost or are in doubt", "rework_entries": "entries into a state beyond the first of the same run (a parallel join entered once per branch and the runs of a repeated action are not rework)", "progress": "rounds of a loop with a progress check, judged progress (or finished: nothing left unresolved) or not" },
+        "remaining": { "unit": "as the loop's measure says (counts with different units are kept apart)", "rule": "the latest measure of each progress scope that has a run still open, whichever run took it: a scope measured by several runs (such as a campaign) is counted once" },
         "waits": { "unit": "work waiting now", "basis": "live at `as_of`: waits are not kept as history" },
         "time": { "elapsed": "wall-clock from the first start to the last completion, or to `as_of` while a run is open", "task": "the sum of the stays in actions (parallel ones add up), from their start (or entry) to their close, or to `as_of` while open; stays in a sub-process, a call or a repeated action are not added, their insides are" },
     })
