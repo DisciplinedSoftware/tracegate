@@ -718,6 +718,13 @@ struct EvidenceInput {
     /// SHA-256 of the content (required with a locator).
     sha256: Option<String>,
     description: Option<String>,
+    /// Set by Tracegate on a `file://` locator it read (see `storage::resolve_locators`).
+    #[schemars(skip)]
+    #[serde(rename = "tracegate_read_sha256", skip_serializing_if = "Option::is_none")]
+    read: Option<String>,
+    #[schemars(skip)]
+    #[serde(rename = "tracegate_unread", skip_serializing_if = "Option::is_none")]
+    unread: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, serde::Serialize)]

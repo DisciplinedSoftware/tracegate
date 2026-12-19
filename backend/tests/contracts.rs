@@ -81,11 +81,6 @@ fn complete(app: &App, job: &Value, code: i64, result: Value) -> Value {
     run(app, "job_complete", json!({ "job_id": job["id"], "token": job["token"], "exit_code": code, "result": result }))
 }
 
-/// A report refused before it is looked at (its evidence cannot be read): the attempt goes on.
-fn refused(app: &App, job: &Value, result: Value) -> String {
-    fails(app, "job_complete", json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0, "result": result }))
-}
-
 fn item(app: &App, id: &str) -> Value {
     run(app, "item_get", json!({ "item_id": id }))
 }
@@ -252,7 +247,8 @@ fn a_stored_document_whose_bytes_changed_is_not_evidence() {
     let (app, _) = setup(0);
     let job = claim(&app);
     let doc = upload(&app, &job, "report.md", "original");
-    std::fs::write(app.blobs.path(doc["sha256"].as_str().unwrap()), "altered").unwrap();
+    // The same length: only reading it again shows the change.
+    std::fs::write(app.blobs.path(doc["sha256"].as_str().unwrap()), "Original").unwrap();
     let answer = complete(&app, &job, 0, envelope(&job, "proven", json!([{ "role": "report", "document_id": doc["id"] }])));
     assert!(answer["job"]["error"].as_str().unwrap().contains("no longer has its SHA-256"), "{answer}");
 }
@@ -290,39 +286,66 @@ fn a_file_locator_under_an_approved_folder_is_read_hashed_and_kept() {
     std::fs::write(&file, "proof").unwrap();
     let sha = tracegate::snapshot::sha256_hex(b"proof");
     let locator = format!("file://{}", file.to_str().unwrap().replace(' ', "%20"));
+    let cite = |locator: &str| json!([{ "role": "report", "locator": locator, "sha256": sha }]);
 
-    // No folder approved: refused, not cited.
-    let (app, id) = setup(0);
+    // No folder approved: the attempt fails, with the reason on record.
+    let (app, _) = setup(0);
     let job = claim(&app);
-    let answer = refused(&app, &job, envelope(&job, "proven", json!([{ "role": "report", "locator": locator, "sha256": sha }])));
-    assert!(answer.contains("no evidence folder is approved"), "{answer}");
+    let answer = complete(&app, &job, 0, envelope(&job, "proven", cite(&locator)));
+    assert!(answer["job"]["error"].as_str().unwrap().contains("no evidence folder is approved"), "{answer}");
 
     // Approved: the content is stored and the evidence is verified bytes.
+    let (app, id) = setup(0);
     app.evidence_roots.write().unwrap().push(root.clone());
-    let answer =
-        complete(&app, &job, 0, envelope(&job, "proven", json!([{ "role": "report", "locator": locator, "sha256": sha }])));
+    let job = claim(&app);
+    let answer = complete(&app, &job, 0, envelope(&job, "proven", cite(&locator)));
     assert_eq!(current(&app, &id), ["done"], "{answer}");
     assert!(app.blobs.exists(&sha));
     let kept = run(&app, "evidence_list", json!({ "item_id": id }))["evidence"].clone();
     assert_eq!(kept[0]["verified"], "bytes");
     assert_eq!(kept[0]["size"], 5);
 
-    // Changed since it was cited: refused.
+    // A caller cannot claim the file was read.
+    let (app, _) = setup(0);
+    let job = claim(&app);
+    tracegate::blobstore::put_bytes(app.blobs.as_ref(), b"proof").unwrap();
+    let claimed = json!([{ "role": "report", "locator": locator, "sha256": sha, "tracegate_read_sha256": sha }]);
+    let answer = complete(&app, &job, 0, envelope(&job, "proven", claimed));
+    assert!(answer["job"]["error"].as_str().unwrap().contains("was not read"), "{answer}");
+
+    // Changed since it was cited.
     let (app, _) = setup(0);
     app.evidence_roots.write().unwrap().push(root.clone());
     let job = claim(&app);
     std::fs::write(&file, "edited").unwrap();
-    let answer = refused(&app, &job, envelope(&job, "proven", json!([{ "role": "report", "locator": locator, "sha256": sha }])));
-    assert!(answer.contains("has changed"), "{answer}");
+    let answer = complete(&app, &job, 0, envelope(&job, "proven", cite(&locator)));
+    assert!(answer["job"]["error"].as_str().unwrap().contains("has changed"), "{answer}");
 
-    // Outside the approved folders, even by way of `..`: refused.
+    // Outside the approved folders, even by way of `..`.
+    let (app, _) = setup(0);
+    app.evidence_roots.write().unwrap().push(root.clone());
+    let job = claim(&app);
     let outside = std::env::temp_dir().join(format!("tg-outside-{}.txt", std::process::id()));
     std::fs::write(&outside, "proof").unwrap();
     let sneaky = format!("file://{}/../{}", root.to_str().unwrap(), outside.file_name().unwrap().to_str().unwrap());
-    let answer = refused(&app, &job, envelope(&job, "proven", json!([{ "role": "report", "locator": sneaky, "sha256": sha }])));
-    assert!(answer.contains("not under an approved evidence folder"), "{answer}");
+    let answer = complete(&app, &job, 0, envelope(&job, "proven", cite(&sneaky)));
+    assert!(answer["job"]["error"].as_str().unwrap().contains("not under an approved evidence folder"), "{answer}");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_file(&outside);
+}
+
+#[test]
+fn the_digest_of_another_items_file_cited_by_locator_is_only_a_citation() {
+    let (app, _) = setup(0);
+    let other = run(&app, "document_add", json!({ "process_id": job_process(&app), "name": "x.md", "text": "elsewhere" }));
+    let job = claim(&app);
+    let cited = json!([{ "role": "report", "locator": "s3://bucket/x.md", "sha256": other["sha256"] }]);
+    let answer = complete(&app, &job, 0, envelope(&job, "proven", cited));
+    assert!(answer["job"]["error"].as_str().unwrap().contains("only a citation was given"), "{answer}");
+}
+
+fn job_process(app: &App) -> Value {
+    run(app, "process_list", json!({}))["processes"][0]["id"].clone()
 }
 
 #[test]

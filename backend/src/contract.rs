@@ -62,7 +62,13 @@ pub struct Accepted {
 
 const ENVELOPE_FIELDS: [&str; 7] =
     ["tracegate_result", "operation_id", "attempt_id", "definition_digest", "outcome", "data", "evidence"];
-const EVIDENCE_FIELDS: [&str; 6] = ["role", "document_id", "locator", "artifact", "sha256", "description"];
+const EVIDENCE_FIELDS: [&str; 8] = ["role", "document_id", "locator", "artifact", "sha256", "description", RESOLVED, UNRESOLVED];
+
+/// Set on a `file://` locator by `storage::resolve_locators` before the result is checked: the
+/// SHA-256 of what it read and kept. Anything a caller sends under this name is removed first.
+pub const RESOLVED: &str = "tracegate_read_sha256";
+/// Set instead when the file could not be read, or no longer has the SHA-256 cited: why.
+pub const UNRESOLVED: &str = "tracegate_unread";
 
 pub fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
@@ -197,11 +203,20 @@ fn check_evidence(tx: &Transaction, app: &App, entry: &Value, expect: &Expect) -
             if !is_sha256(sha256) {
                 return Err(format!("the locator '{locator}' needs the SHA-256 of what it points at (64 lower-case hex digits)"));
             }
-            if locator.starts_with("file://") && !app.blobs.exists(sha256) {
-                // resolve_locators streams such a file into the store before the result is checked.
-                return Err(format!("'{locator}' was not read: it is not under an approved evidence folder"));
-            }
-            let verified = if app.blobs.exists(sha256) { "bytes" } else { "citation" };
+            // Verified bytes only for what resolve_locators read for this very call (a file:// under
+            // an approved folder). Other locators are citations, whatever the store holds: a digest
+            // of some other item's file proves nothing about this one.
+            let verified = if locator.starts_with("file://") {
+                if let Some(why) = map.get(UNRESOLVED).and_then(Value::as_str) {
+                    return Err(format!("'{locator}' was not read: {why}"));
+                }
+                if map.get(RESOLVED).and_then(Value::as_str) != Some(sha256) || !app.blobs.exists(sha256) {
+                    return Err(format!("'{locator}' was not read"));
+                }
+                "bytes"
+            } else {
+                "citation"
+            };
             Ok(json!({ "role": role, "locator": locator, "sha256": sha256, "verified": verified }))
         }
         (false, true) => {
@@ -229,12 +244,14 @@ fn check_evidence(tx: &Transaction, app: &App, entry: &Value, expect: &Expect) -
             if !sha256.is_empty() && sha256 != stored {
                 return Err(format!("the document '{document_id}' has the SHA-256 {stored}, not {sha256}"));
             }
-            // Content is hashed as it is stored and kept under its digest; here, in the write
-            // transaction, only that it is still there with its length is checked (reading it whole
-            // would hold every other call up). document_verify reads it again on demand.
+            // The content was read again, whole, before this transaction (storage::resolve_locators):
+            // here only what that found is looked at, and that the content is still there.
+            if let Some(why) = map.get(UNRESOLVED).and_then(Value::as_str) {
+                return Err(format!("the stored content of '{document_id}' no longer has its SHA-256 ({why})"));
+            }
             let size =
                 app.blobs.size(&stored).map_err(|_| format!("the content of '{document_id}' is missing from the store"))?;
-            if Some(size as i64) != doc.size {
+            if map.get(RESOLVED).and_then(Value::as_str) != Some(stored.as_str()) || Some(size as i64) != doc.size {
                 return Err(format!("the stored content of '{document_id}' no longer has its SHA-256"));
             }
             Ok(json!({ "role": role, "document_id": doc.id, "sha256": stored, "name": doc.name, "verified": "bytes" }))

@@ -161,11 +161,14 @@ struct ListInput {
     process_id: Option<String>,
     /// not_started, in_progress or completed.
     status: Option<String>,
+    /// Also the items archived instead of deleted, because evidence refers to them.
+    include_archived: Option<bool>,
 }
 
 fn item_list(ctx: &Ctx, input: ListInput) -> Result<Value> {
     let mut rows = Vec::new();
-    for item in db::list_items(ctx.tx, input.process_id.as_deref(), input.status.as_deref())? {
+    let archived = input.include_archived.unwrap_or(false);
+    for item in db::list_items_archived(ctx.tx, input.process_id.as_deref(), input.status.as_deref(), archived)? {
         let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
         let t = engine::tracking(ctx, &item, &p.graph)?;
         let names = |v: &[Visit]| v.iter().map(|v| v.node_name.clone()).collect::<Vec<_>>();
@@ -252,6 +255,7 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
         outcome: String::new(),
         snapshot_id: if input.pin.unwrap_or(p.pin_items) { Some(crate::snapshot::pin(ctx.tx, &p.id)?) } else { None },
         campaign_id: input.campaign_id,
+        archived_at: None,
     };
     ctx.tx.execute(
         "INSERT INTO items (id, process_id, name, description, external_ref, metadata, status, created_at, updated_at, variables, snapshot_id, campaign_id)
@@ -371,7 +375,12 @@ fn item_delete(ctx: &Ctx, input: IdInput) -> Result<Value> {
             item.name
         )));
     }
-    super::storage::refuse_if_evidence(ctx, "item_id", &item.id, &format!("the item '{}'", item.name))?;
+    // Evidence is kept with what it is evidence of: such an item is archived, not deleted.
+    if super::storage::evidence_count(ctx, "item_id", &item.id)? > 0 {
+        engine::archive_item(ctx, &item, "Archived instead of deleted: evidence refers to it.")?;
+        ctx.touch(Some(&item.process_id), Some(&item.id));
+        return Ok(json!({ "archived": item.id, "why": "evidence refers to it; it is kept, left out of lists" }));
+    }
     engine::item_removed(ctx, &item)?;
     ctx.tx.execute("DELETE FROM items WHERE id = ?1", [&item.id])?;
     ctx.touch(Some(&item.process_id), None);

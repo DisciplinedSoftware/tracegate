@@ -135,7 +135,9 @@ pub enum Called {
 /// The process `caller` calls by `target` (an id or a name). A process calls processes of its
 /// own project only: those of other projects are not found, by id or by name.
 pub fn resolve_called(tx: &Transaction, caller: &str, target: &str) -> Result<Called> {
-    const SAME_PROJECT: &str = "kind = 'process' AND project_id IS (SELECT project_id FROM processes WHERE id = ?1)";
+    // An archived process is not called any more.
+    const SAME_PROJECT: &str =
+        "kind = 'process' AND archived_at IS NULL AND project_id IS (SELECT project_id FROM processes WHERE id = ?1)";
     let by_id: Option<String> = tx
         .query_row(&format!("SELECT id FROM processes WHERE id = ?2 AND {SAME_PROJECT}"), [caller, target], |r| r.get(0))
         .optional()?;

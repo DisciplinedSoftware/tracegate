@@ -82,8 +82,10 @@ pub struct Op {
     prepare: Option<fn(&App, &mut Value) -> Result<()>>,
     /// For operations that read files at length: run instead of `run`, outside any transaction;
     /// they take the store only for short reads (`App::run` of another operation).
-    direct: Option<fn(&App, Value) -> Result<Value>>,
+    direct: Option<Handler2>,
 }
+
+type Handler2 = Box<dyn Fn(&App, Value) -> Result<Value> + Send + Sync>;
 
 impl Op {
     pub fn mutating(&self) -> bool {
@@ -103,11 +105,6 @@ impl Op {
         self.prepare = Some(prepare);
         self
     }
-    /// Runs this operation outside a transaction (see [`Op::direct`]); `f` is not called.
-    pub fn direct(mut self, direct: fn(&App, Value) -> Result<Value>) -> Op {
-        self.direct = Some(direct);
-        self
-    }
     pub fn path_params(&self) -> Vec<&'static str> {
         self.path.split('/').filter_map(|s| s.strip_prefix('{')?.strip_suffix('}')).collect()
     }
@@ -116,6 +113,30 @@ impl Op {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
+
+/// An operation that reads or writes files at length: it runs outside any transaction (see
+/// [`Op::direct`]) and takes the store only for short reads of its own.
+pub fn direct_op<I>(
+    name: &'static str,
+    method: &'static str,
+    path: &'static str,
+    summary: &'static str,
+    f: fn(&App, I) -> Result<Value>,
+) -> Op
+where
+    I: DeserializeOwned + JsonSchema + 'static,
+{
+    fn never(_: &Ctx, _: Empty) -> Result<Value> {
+        Err(AppError::Internal("this operation runs outside a transaction".into()))
+    }
+    let mut o = op::<Empty, Value>(name, method, path, summary, never);
+    o.schema = op::<I, Value>(name, method, path, summary, |_, _| unreachable!()).schema;
+    o.direct = Some(Box::new(move |app, input| {
+        let input: I = serde_json::from_value(input).map_err(|e| AppError::invalid(format!("invalid input: {e}")))?;
+        f(app, input)
+    }));
+    o
+}
 
 pub fn op<I, O>(
     name: &'static str,
@@ -226,8 +247,17 @@ impl App {
     pub fn run(&self, name: &str, input: Value, source: &'static str) -> Result<Value> {
         let op = find(name).ok_or_else(|| AppError::NotFound(format!("unknown operation '{name}'")))?;
         let mut input = if input.is_null() { json!({}) } else { input };
-        if let Some(direct) = op.direct {
-            return direct(self, input);
+        if let Some(direct) = &op.direct {
+            let output = direct(self, input.clone())?;
+            if op.mutating() && op.audit {
+                let conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+                let actor = input.get("actor").and_then(Value::as_str).unwrap_or("");
+                conn.execute(
+                    "INSERT INTO audit_log (at, op, source, actor, process_id, item_id, detail) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
+                    params![now(), op.name, source, actor, audit_detail(&input).to_string()],
+                )?;
+            }
+            return Ok(output);
         }
         if let Some(prepare) = op.prepare {
             prepare(self, &mut input)?;

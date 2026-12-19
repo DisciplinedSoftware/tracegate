@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS processes (
     pin_items    INTEGER NOT NULL DEFAULT 0,
     -- The project the process belongs to. Templates belong to the workspace's library (NULL).
     project_id  TEXT REFERENCES projects(id),
+    -- Put away instead of deleted, because evidence refers to its items.
+    archived_at TEXT,
     CHECK (kind = 'template' OR project_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS processes_project ON processes(project_id);
@@ -72,7 +74,9 @@ CREATE TABLE IF NOT EXISTS items (
     outcome      TEXT NOT NULL DEFAULT '',
     snapshot_id  TEXT,
     -- The campaign this run is part of, if any: a campaign of the process's project.
-    campaign_id  TEXT REFERENCES campaigns(id)
+    campaign_id  TEXT REFERENCES campaigns(id),
+    -- Put away instead of deleted, because evidence refers to it: kept, left out of lists.
+    archived_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS items_campaign ON items(campaign_id);
 CREATE INDEX IF NOT EXISTS items_process ON items(process_id);
@@ -590,6 +594,17 @@ impl App {
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", STORE_VERSION)?;
         conn.execute_batch(SCHEMA)?;
+        // Stores made before a column was added get it.
+        for (table, column) in [("items", "archived_at"), ("processes", "archived_at")] {
+            let has: bool = conn.query_row(
+                &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+                [column],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+            }
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS visits_scope ON visits(scope_id); CREATE INDEX IF NOT EXISTS items_parent ON items(parent_item_id);
              CREATE INDEX IF NOT EXISTS items_snapshot ON items(snapshot_id);",
@@ -697,10 +712,13 @@ pub struct Process {
     pub pin_items: bool,
     /// The project the process belongs to; `None` for a template (the workspace's library).
     pub project_id: Option<String>,
+    /// Put away instead of deleted, because evidence refers to its items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 const PROCESS_COLS: &str =
-    "id, kind, name, description, version, source_id, created_at, updated_at, graph, pin_items, project_id";
+    "id, kind, name, description, version, source_id, created_at, updated_at, graph, pin_items, project_id, archived_at";
 
 fn process_from_row(r: &Row) -> rusqlite::Result<Process> {
     let graph: String = r.get(8)?;
@@ -716,6 +734,7 @@ fn process_from_row(r: &Row) -> rusqlite::Result<Process> {
         graph: serde_json::from_str(&graph).unwrap_or_default(),
         pin_items: r.get::<_, i64>(9)? != 0,
         project_id: r.get(10)?,
+        archived_at: r.get(11)?,
     })
 }
 
@@ -728,6 +747,7 @@ pub fn load_process(tx: &Transaction, id: &str) -> Result<Process> {
 pub fn list_processes(tx: &Transaction, kind: Option<&str>, project_id: Option<&str>) -> Result<Vec<Process>> {
     let mut stmt = tx.prepare(&format!(
         "SELECT {PROCESS_COLS} FROM processes WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR project_id = ?2)
+           AND archived_at IS NULL
          ORDER BY name COLLATE NOCASE, created_at"
     ))?;
     let rows = stmt.query_map(params![kind, project_id], process_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -796,10 +816,13 @@ pub struct Item {
     pub snapshot_id: Option<String>,
     /// The campaign this run is part of, if any.
     pub campaign_id: Option<String>,
+    /// Put away instead of deleted, because evidence refers to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 const ITEM_COLS: &str = "id, process_id, name, description, external_ref, metadata, status, created_at, started_at, completed_at, updated_at, variables, \
-     parent_item_id, parent_visit_id, outcome, snapshot_id, campaign_id";
+     parent_item_id, parent_visit_id, outcome, snapshot_id, campaign_id, archived_at";
 
 fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
     let metadata: String = r.get(5)?;
@@ -824,6 +847,7 @@ fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
         outcome: r.get(14)?,
         snapshot_id: r.get(15)?,
         campaign_id: r.get(16)?,
+        archived_at: r.get(17)?,
     })
 }
 
@@ -851,12 +875,24 @@ pub fn load_item(tx: &Transaction, id: &str) -> Result<Item> {
         .ok_or_else(|| AppError::not_found("item", id))
 }
 
+/// The items of a process (or all), archived ones left out.
 pub fn list_items(tx: &Transaction, process_id: Option<&str>, status: Option<&str>) -> Result<Vec<Item>> {
+    list_items_archived(tx, process_id, status, false)
+}
+
+/// The items of a process (or all); with `archived`, those put away too.
+pub fn list_items_archived(
+    tx: &Transaction,
+    process_id: Option<&str>,
+    status: Option<&str>,
+    archived: bool,
+) -> Result<Vec<Item>> {
     let mut stmt = tx.prepare(&format!(
         "SELECT {ITEM_COLS} FROM items WHERE (?1 IS NULL OR process_id = ?1) AND (?2 IS NULL OR status = ?2)
+           AND (?3 OR archived_at IS NULL)
          ORDER BY name COLLATE NOCASE, created_at"
     ))?;
-    let rows = stmt.query_map(params![process_id, status], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = stmt.query_map(params![process_id, status, archived], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 

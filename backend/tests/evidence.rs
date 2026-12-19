@@ -42,8 +42,7 @@ edges:
 const STRICT: [&str; 2] = ["result_contract", "protected"];
 
 fn setup(app: &App) -> (String, String) {
-    let project = run(app, "project_create", json!({ "name": "Release" }));
-    let p = run(app, "process_create", json!({ "source": CHECKED, "project_id": project["id"] }));
+    let p = run(app, "process_create", json!({ "source": CHECKED }));
     let item = run(app, "item_create", json!({ "process_id": p["id"], "name": "x" }));
     (p["id"].as_str().unwrap().to_string(), item["id"].as_str().unwrap().to_string())
 }
@@ -94,12 +93,8 @@ fn neither_direct_deletion_nor_parent_cleanup_removes_referenced_evidence() {
     assert_eq!(e["outcome"], "proven");
     assert!(e["visit_id"].is_string() && e["node_id"] == "check" && e["project_id"].is_string(), "{e}");
 
-    // Direct deletion of the document, and of the item and process it is evidence for: refused.
+    // Direct deletion of the document: refused.
     let why = fails(&app, "document_delete", json!({ "document_id": doc["id"] }));
-    assert!(why.contains("cited as evidence"), "{why}");
-    let why = fails(&app, "item_delete", json!({ "item_id": item_id }));
-    assert!(why.contains("cited as evidence"), "{why}");
-    let why = fails(&app, "process_delete", json!({ "process_id": process_id, "force": true }));
     assert!(why.contains("cited as evidence"), "{why}");
 
     // Not even by changing the record underneath.
@@ -122,11 +117,24 @@ fn neither_direct_deletion_nor_parent_cleanup_removes_referenced_evidence() {
     assert!(app.blobs.exists(&sha));
     assert_eq!(app.blobs.verify(&sha).unwrap(), 10);
 
-    // The project is archived instead: everything stays.
-    let project = run(&app, "process_get", json!({ "process_id": process_id }))["project_id"].clone();
-    run(&app, "project_update", json!({ "project_id": project, "archived": true }));
+    // Deleting the item archives it instead: kept, out of lists, its evidence and content there.
+    let answer = run(&app, "item_delete", json!({ "item_id": item_id }));
+    assert_eq!(answer["archived"], json!(item_id), "{answer}");
+    assert!(run(&app, "item_get", json!({ "item_id": item_id }))["archived_at"].is_string());
+    assert_eq!(run(&app, "item_list", json!({ "process_id": process_id }))["items"], json!([]));
+    let listed = run(&app, "item_list", json!({ "process_id": process_id, "include_archived": true }));
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+
+    // So does deleting its process, even forced, in any project (the default one included).
+    let answer = run(&app, "process_delete", json!({ "process_id": process_id, "force": true }));
+    assert_eq!(answer["archived"], json!(process_id), "{answer}");
+    assert!(run(&app, "process_get", json!({ "process_id": process_id }))["archived_at"].is_string());
+    let names: Vec<Value> =
+        run(&app, "process_list", json!({}))["processes"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+    assert!(!names.contains(&json!(process_id)));
     assert!(app.blobs.exists(&sha));
     assert_eq!(run(&app, "evidence_list", json!({ "process_id": process_id }))["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(run(&app, "document_read", json!({ "document_id": doc["id"] }))["content"], "the report");
 }
 
 #[test]
@@ -278,4 +286,36 @@ fn a_backup_holds_the_database_and_the_content_it_refers_to_and_opens_as_the_wor
     drop(restored);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&target);
+}
+
+#[test]
+fn deleting_a_parent_whose_called_child_holds_evidence_keeps_the_child() {
+    let app = App::temporary().unwrap();
+    let (child_process, _) = setup(&app);
+    let caller = run(
+        &app,
+        "process_create",
+        json!({ "source": "name: Caller\nnodes:\n  - { id: call, kind: \"bpmn:callActivity\", name: Call, data: { called_process: Checked } }\n" }),
+    );
+    let parent = run(&app, "item_create", json!({ "process_id": caller["id"], "name": "parent" }));
+    // Two jobs wait: the setup's item and the called child; prove the child's.
+    let mut job = claim(&app);
+    let children = run(&app, "item_list", json!({ "process_id": child_process }))["items"].clone();
+    let child = children.as_array().unwrap().iter().find(|i| i["name"] != "x").cloned().expect("a called child");
+    while job["item"]["id"] != child["id"] {
+        prove(&app, &job, &upload(&app, &job, "r.md", "first"));
+        job = claim(&app);
+    }
+    let doc = upload(&app, &job, "child.md", "child report");
+    prove(&app, &job, &doc);
+
+    // The parent has no evidence of its own: it is deleted; its child stays, with its evidence.
+    let answer = run(&app, "item_delete", json!({ "item_id": parent["id"] }));
+    assert_eq!(answer["deleted"], parent["id"], "{answer}");
+    assert!(run(&app, "item_get", json!({ "item_id": child["id"] }))["id"].is_string());
+    let kept = run(&app, "evidence_list", json!({ "item_id": child["id"] }))["evidence"].clone();
+    assert_eq!(kept[0]["document_id"], doc["id"]);
+    // The calling process goes; the called one, holding evidence, is archived.
+    assert!(run(&app, "process_delete", json!({ "process_id": caller["id"], "force": true }))["deleted"].is_string());
+    assert!(run(&app, "process_delete", json!({ "process_id": child_process, "force": true }))["archived"].is_string());
 }

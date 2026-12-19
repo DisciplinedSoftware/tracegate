@@ -14,8 +14,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Op, op};
+use super::{Ctx, Op, direct_op, op};
 use crate::blobstore::{BlobError, GRACE, is_sha256};
+use crate::contract;
 use crate::db::{self, App, new_id, now};
 use crate::error::{AppError, Result};
 
@@ -35,30 +36,27 @@ pub fn ops() -> Vec<Op> {
             "Remove stored content nothing refers to any more (and uploads abandoned for a day). `dry_run` (the default) only reports what would go. Evidence and what documents refer to are never removed.",
             storage_collect,
         ),
-        op(
+        direct_op(
             "document_verify",
             "GET",
             "/documents/{document_id}/verify",
             "Read a file document's stored content again and check it still has its SHA-256.",
-            no_transaction,
-        )
-        .direct(document_verify),
-        op(
+            document_verify,
+        ),
+        direct_op(
             "storage_verify",
             "GET",
             "/storage/verify",
             "Read all stored content again and check each still has its SHA-256: what is damaged or missing, and which documents and evidence refer to it.",
-            no_transaction,
-        )
-        .direct(storage_verify),
-        op(
+            storage_verify,
+        ),
+        direct_op(
             "workspace_backup",
             "POST",
             "/storage/backup",
             "Copy the workspace to `target` (a new or empty folder): a consistent copy of the database, and the stored content it refers to, checked as it is copied. Collection waits meanwhile. To restore, open the copy as the workspace (stop Tracegate, put the folder in place, start it).",
-            no_transaction,
-        )
-        .direct(workspace_backup),
+            workspace_backup,
+        ),
         op(
             "evidence_list",
             "GET",
@@ -101,12 +99,17 @@ pub fn stored_size(ctx: &Ctx, sha256: &str) -> Result<u64> {
     Ok(size)
 }
 
-/// Refuses to delete what evidence refers to (`column` = `item_id`, `process_id` or `document_id`).
+/// How many evidence records refer to it (`column` = `item_id`, `process_id` or `document_id`).
+pub fn evidence_count(ctx: &Ctx, column: &str, id: &str) -> Result<i64> {
+    Ok(ctx.tx.query_row(&format!("SELECT COUNT(*) FROM evidence WHERE {column} = ?1"), [id], |r| r.get(0))?)
+}
+
+/// Refuses to delete a document evidence refers to.
 pub fn refuse_if_evidence(ctx: &Ctx, column: &str, id: &str, what: &str) -> Result<()> {
-    let n: i64 = ctx.tx.query_row(&format!("SELECT COUNT(*) FROM evidence WHERE {column} = ?1"), [id], |r| r.get(0))?;
+    let n = evidence_count(ctx, column, id)?;
     if n > 0 {
         return Err(AppError::conflict(format!(
-            "{what} is cited as evidence ({n} record{}): evidence is kept, with what it is evidence of. Archive its project to put it away.",
+            "{what} is cited as evidence ({n} record{}): evidence is kept, with what it is evidence of. Deleting its item or process archives them instead.",
             if n == 1 { "" } else { "s" }
         )));
     }
@@ -306,18 +309,6 @@ struct DocumentIdInput {
     document_id: String,
 }
 
-/// Stands for operations that run outside a transaction ([`Op::direct`]): never called.
-fn no_transaction(_: &Ctx, _: NoCheck) -> Result<Value> {
-    Err(AppError::Internal("this operation runs outside a transaction".into()))
-}
-
-/// Input of the operations that run outside a transaction, checked by them.
-#[derive(Deserialize, JsonSchema)]
-struct NoCheck {
-    #[allow(dead_code)]
-    document_id: Option<String>,
-}
-
 fn verify_one(app: &App, sha256: &str) -> Value {
     match app.blobs.verify(sha256) {
         Ok(size) => json!({ "sha256": sha256, "size": size, "intact": true }),
@@ -325,8 +316,7 @@ fn verify_one(app: &App, sha256: &str) -> Value {
     }
 }
 
-fn document_verify(app: &App, input: Value) -> Result<Value> {
-    let input: DocumentIdInput = serde_json::from_value(input).map_err(|e| AppError::invalid(format!("invalid input: {e}")))?;
+fn document_verify(app: &App, input: DocumentIdInput) -> Result<Value> {
     let d = app.run("document_get", json!({ "document_id": input.document_id }), "internal")?;
     let Some(sha256) = d["sha256"].as_str().filter(|_| d["kind"] == "file") else {
         return Err(AppError::invalid("only file documents have stored content"));
@@ -337,10 +327,7 @@ fn document_verify(app: &App, input: Value) -> Result<Value> {
     Ok(out)
 }
 
-fn storage_verify(app: &App, input: Value) -> Result<Value> {
-    if input.as_object().is_some_and(|m| !m.is_empty()) {
-        return Err(AppError::invalid("storage_verify takes no input"));
-    }
+fn storage_verify(app: &App, _input: NoInput) -> Result<Value> {
     let refs: Vec<(String, Vec<String>)> = {
         let conn = app.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
         let mut stmt = conn.prepare(
@@ -375,8 +362,7 @@ struct BackupInput {
     target: String,
 }
 
-fn workspace_backup(app: &App, input: Value) -> Result<Value> {
-    let input: BackupInput = serde_json::from_value(input).map_err(|e| AppError::invalid(format!("invalid input: {e}")))?;
+fn workspace_backup(app: &App, input: BackupInput) -> Result<Value> {
     let target = std::path::PathBuf::from(&input.target);
     if !target.is_absolute() {
         return Err(AppError::invalid("target must be an absolute path"));
@@ -442,20 +428,47 @@ pub fn resolve_locators(app: &App, input: &mut Value) -> Result<()> {
         }
     }
     for entry in entries {
-        let Some(locator) = entry.get("locator").and_then(Value::as_str).map(str::to_string) else { continue };
-        let Some(rest) = locator.strip_prefix("file://") else { continue };
-        let path = resolve_path(app, rest).map_err(|why| AppError::invalid(format!("evidence '{locator}': {why}")))?;
-        let blob = crate::blobstore::put_file(app.blobs.as_ref(), &path)
-            .map_err(|e| AppError::invalid(format!("evidence '{locator}' cannot be read: {e}")))?;
-        match entry.get("sha256").and_then(Value::as_str) {
-            Some(cited) if cited != blob.sha256 => {
-                return Err(AppError::invalid(format!(
-                    "evidence '{locator}' has changed: its content has the SHA-256 {}, not the {cited} cited",
-                    blob.sha256
-                )));
+        let Some(fields) = entry.as_object_mut() else { continue };
+        // Only this step says what it read: nothing a caller sends can claim it.
+        fields.remove(contract::RESOLVED);
+        fields.remove(contract::UNRESOLVED);
+        // A cited document: its stored content is read again, whole, and must still have its digest.
+        if let Some(document_id) = fields.get("document_id").and_then(Value::as_str).map(str::to_string) {
+            let stored = app
+                .run("document_get", json!({ "document_id": document_id }), "internal")
+                .ok()
+                .and_then(|d| d["sha256"].as_str().map(str::to_string));
+            if let Some(sha) = stored {
+                match app.blobs.verify(&sha) {
+                    Ok(_) => fields.insert(contract::RESOLVED.into(), json!(sha)),
+                    Err(e) => fields.insert(contract::UNRESOLVED.into(), json!(e.to_string())),
+                };
             }
-            Some(_) => {}
-            None => entry["sha256"] = json!(blob.sha256),
+            continue;
+        }
+        let Some(locator) = fields.get("locator").and_then(Value::as_str).map(str::to_string) else { continue };
+        let Some(rest) = locator.strip_prefix("file://") else { continue };
+        // A file that cannot be read, or has changed, is not an error of the call: the result is
+        // then refused by its contract, with the reason, as any other result that does not meet it.
+        let outcome = resolve_path(app, rest).and_then(|path| {
+            crate::blobstore::put_file(app.blobs.as_ref(), &path).map_err(|e| format!("it cannot be read ({e})"))
+        });
+        match outcome {
+            Ok(blob) => match fields.get("sha256").and_then(Value::as_str) {
+                Some(cited) if cited != blob.sha256 => {
+                    let why = format!("it has changed: its content has the SHA-256 {}, not the {cited} cited", blob.sha256);
+                    fields.insert(contract::UNRESOLVED.into(), json!(why));
+                }
+                cited => {
+                    if cited.is_none() {
+                        fields.insert("sha256".into(), json!(blob.sha256));
+                    }
+                    fields.insert(contract::RESOLVED.into(), json!(blob.sha256));
+                }
+            },
+            Err(why) => {
+                fields.insert(contract::UNRESOLVED.into(), json!(why));
+            }
         }
     }
     Ok(())

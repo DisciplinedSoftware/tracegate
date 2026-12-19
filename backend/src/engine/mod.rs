@@ -3509,6 +3509,16 @@ pub fn item_removed(ctx: &Ctx, item: &Item) -> Result<()> {
     drain(ctx, deferred)
 }
 
+/// Puts an item away instead of deleting it, because evidence refers to it: whatever called it
+/// or it called hears of it as of a deletion, it is cancelled if it was still running, and it is
+/// kept, left out of lists, with its history.
+pub fn archive_item(ctx: &Ctx, item: &Item, why: &str) -> Result<()> {
+    item_removed(ctx, item)?;
+    drain(ctx, vec![Deferred::CancelItem { item_id: item.id.clone(), why: why.to_string() }])?;
+    ctx.tx.execute("UPDATE items SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL", params![item.id, now()])?;
+    Ok(())
+}
+
 // ------------------------------------------------------ messages and signals
 
 /// Where an event creates an item: on a start event, on a receive task that creates items, or

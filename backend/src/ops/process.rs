@@ -420,6 +420,7 @@ fn copy_definition(
         graph: from.graph.clone(),
         pin_items: from.pin_items,
         project_id,
+        archived_at: None,
     };
     db::insert_process(ctx.tx, &p)?;
     ctx.tx.execute(
@@ -489,6 +490,7 @@ fn process_create(ctx: &Ctx, input: CreateInput) -> Result<ProcessView> {
         graph,
         pin_items: input.pin_items.unwrap_or(false),
         project_id,
+        archived_at: None,
     };
     db::insert_process(ctx.tx, &p)?;
     ctx.touch(Some(&p.id), None);
@@ -645,9 +647,18 @@ fn process_delete(ctx: &Ctx, input: DeleteInput) -> Result<Value> {
             names.join(", ")
         )));
     }
-    // Evidence is kept with what it is evidence of: such a process is archived with its project,
-    // not deleted. (Its content goes when nothing refers to it any more: storage_collect.)
-    super::storage::refuse_if_evidence(ctx, "process_id", &p.id, &format!("the process '{}'", p.name))?;
+    // Evidence is kept with what it is evidence of: such a process is archived, with its items,
+    // instead of deleted. Nothing starts in it any more and nothing calls it.
+    if super::storage::evidence_count(ctx, "process_id", &p.id)? > 0 {
+        for item in db::list_items_archived(ctx.tx, Some(&p.id), None, true)? {
+            crate::engine::archive_item(ctx, &item, "Archived with its process instead of deleted: evidence refers to it.")?;
+        }
+        for table in ["schedules", "start_conditions", "start_parts"] {
+            ctx.tx.execute(&format!("DELETE FROM {table} WHERE process_id = ?1"), [&p.id])?;
+        }
+        ctx.tx.execute("UPDATE processes SET archived_at = ?2 WHERE id = ?1", params![p.id, now()])?;
+        return Ok(json!({ "archived": p.id, "items_archived": items, "why": "evidence refers to its items; they are kept" }));
+    }
     // Items elsewhere that these items called, or that called them, must hear of it.
     for item in db::list_items(ctx.tx, Some(&p.id), None)? {
         crate::engine::item_removed(ctx, &item)?;
