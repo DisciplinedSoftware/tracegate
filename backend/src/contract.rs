@@ -21,9 +21,14 @@
 //! operation (and attempt, and snapshot); that the outcome is declared and, for a command, is what
 //! its exit code means; that the evidence the outcome requires is there; that a cited document
 //! belongs to this item, was uploaded for this attempt (a command's result may not cite what an
-//! earlier attempt left), and that its stored bytes still have the SHA-256 the envelope gives. Of an
-//! external locator it checks the form and that a SHA-256 is given, nothing more: fetching those
-//! bytes and judging whether the evidence proves anything is the consumer's work, not Tracegate's.
+//! earlier attempt left), and that its stored content is there with the SHA-256 the envelope gives
+//! (content is hashed as it is stored, and kept under its digest; see blobstore.rs).
+//!
+//! A locator with a SHA-256 is a *citation*: a claim about bytes Tracegate has not seen. It is
+//! *verified* when Tracegate holds bytes with that digest, which is what happens to a `file://`
+//! locator under an approved evidence folder: the file is streamed, hashed and kept before the
+//! result is checked (`storage::resolve_locators`). Other locators are never fetched. The evidence an
+//! outcome requires must be verified; a citation may be given beside it.
 //! Exit code, worker, timing and run number are recorded by the server and cannot be reported.
 
 use rusqlite::{OptionalExtension, Transaction};
@@ -140,8 +145,14 @@ pub fn validate(tx: &Transaction, app: &App, envelope: &Value, expect: &Expect) 
         evidence.push(check_evidence(tx, app, entry, expect).map_err(|why| format!("evidence {}: {why}", i + 1))?);
     }
     for role in &spec.evidence {
-        if !evidence.iter().any(|e| e["role"] == json!(role)) {
+        let given: Vec<&Value> = evidence.iter().filter(|e| e["role"] == json!(role)).collect();
+        if given.is_empty() {
             return Err(format!("the outcome '{outcome}' requires evidence of the role '{role}', and none was given"));
+        }
+        if !given.iter().any(|e| e["verified"] == json!("bytes")) {
+            return Err(format!(
+                "the outcome '{outcome}' requires evidence of the role '{role}', and only a citation was given: Tracegate holds no bytes with its SHA-256. Upload it, or cite a file:// locator under an approved evidence folder"
+            ));
         }
     }
     Ok(Accepted { outcome: outcome.to_string(), data, evidence })
@@ -186,7 +197,12 @@ fn check_evidence(tx: &Transaction, app: &App, entry: &Value, expect: &Expect) -
             if !is_sha256(sha256) {
                 return Err(format!("the locator '{locator}' needs the SHA-256 of what it points at (64 lower-case hex digits)"));
             }
-            Ok(json!({ "role": role, "locator": locator, "sha256": sha256 }))
+            if locator.starts_with("file://") && !app.blobs.exists(sha256) {
+                // resolve_locators streams such a file into the store before the result is checked.
+                return Err(format!("'{locator}' was not read: it is not under an approved evidence folder"));
+            }
+            let verified = if app.blobs.exists(sha256) { "bytes" } else { "citation" };
+            Ok(json!({ "role": role, "locator": locator, "sha256": sha256, "verified": verified }))
         }
         (false, true) => {
             let doc: Option<Document> = tx
@@ -213,12 +229,15 @@ fn check_evidence(tx: &Transaction, app: &App, entry: &Value, expect: &Expect) -
             if !sha256.is_empty() && sha256 != stored {
                 return Err(format!("the document '{document_id}' has the SHA-256 {stored}, not {sha256}"));
             }
-            let bytes = std::fs::read(app.blob_path(&doc.id))
-                .map_err(|e| format!("the content of '{document_id}' cannot be read ({e})"))?;
-            if crate::snapshot::sha256_hex(&bytes) != stored {
+            // Content is hashed as it is stored and kept under its digest; here, in the write
+            // transaction, only that it is still there with its length is checked (reading it whole
+            // would hold every other call up). document_verify reads it again on demand.
+            let size =
+                app.blobs.size(&stored).map_err(|_| format!("the content of '{document_id}' is missing from the store"))?;
+            if Some(size as i64) != doc.size {
                 return Err(format!("the stored content of '{document_id}' no longer has its SHA-256"));
             }
-            Ok(json!({ "role": role, "document_id": doc.id, "sha256": stored, "name": doc.name }))
+            Ok(json!({ "role": role, "document_id": doc.id, "sha256": stored, "name": doc.name, "verified": "bytes" }))
         }
     }
 }

@@ -484,6 +484,7 @@ fn external_submit(ctx: &Ctx, input: SubmitInput) -> Result<Value> {
           WHERE id = ?1",
         params![r.id(), accepted.outcome, input.result.to_string(), digest, run_id, at],
     )?;
+    super::storage::record_evidence(ctx, &cited(&r, "external_result", Some(&accepted.outcome), ""), &accepted.evidence)?;
     if let Err(problem) = engine::external_answered(ctx, r.s("item_id"), r.s("visit_id"), Value::Object(result))? {
         ctx.tx.execute(
             "UPDATE external_requests SET diagnostic = ?2 WHERE id = ?1",
@@ -659,6 +660,7 @@ fn external_reconcile(ctx: &Ctx, input: ReconcileInput) -> Result<Value> {
     if input.action != ReconcileAction::Block && checked.is_empty() {
         return Err(AppError::invalid(format!("{action} needs evidence of what was found")));
     }
+    super::storage::record_evidence(ctx, &cited(&r, "reconciliation", None, actor), &checked)?;
     let at = now();
     let mut kept_result = None;
     match input.action {
@@ -699,6 +701,11 @@ fn external_reconcile(ctx: &Ctx, input: ReconcileInput) -> Result<Value> {
             result.insert("request_id".into(), json!(r.id()));
             result.insert("external_run_id".into(), json!(run_id));
             result.insert("confirmed_by".into(), json!(actor));
+            super::storage::record_evidence(
+                ctx,
+                &cited(&r, "reconciliation", Some(&accepted.outcome), actor),
+                &accepted.evidence,
+            )?;
             if let Err(problem) = engine::external_answered(ctx, r.s("item_id"), r.s("visit_id"), Value::Object(result))? {
                 ctx.tx.execute(
                     "UPDATE external_requests SET diagnostic = ?2 WHERE id = ?1",
@@ -750,4 +757,20 @@ pub fn requests_of_item(tx: &rusqlite::Transaction, item_id: &str) -> Result<Vec
         tx.prepare(&format!("SELECT {VIEW_COLS} FROM external_requests WHERE item_id = ?1 ORDER BY created_at, rowid"))?;
     let rows = stmt.query_map([item_id], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows.into_iter().map(|r| Value::Object(r.view)).collect())
+}
+
+/// Where evidence about an external request was cited.
+fn cited<'a>(r: &'a Request, kind: &'a str, outcome: Option<&'a str>, actor: &'a str) -> super::storage::Cited<'a> {
+    super::storage::Cited {
+        kind,
+        item_id: r.s("item_id"),
+        visit_id: Some(r.s("visit_id")),
+        node_id: Some(r.s("node_id")),
+        operation_id: Some(r.s("operation_id")),
+        job_id: None,
+        attempt_id: None,
+        request_id: Some(r.id()),
+        outcome,
+        actor: if actor.is_empty() { r.s("owner") } else { actor },
+    }
 }

@@ -10,12 +10,13 @@ use rusqlite::params;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{Ctx, Op, op};
 use crate::db::{self, Document, Note, new_id, now};
 use crate::error::{AppError, Result};
 
+/// The most content a call may carry inline (text or base64 in JSON). Files of any size are
+/// streamed in instead (see transfer.rs).
 pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn ops() -> Vec<Op> {
@@ -47,9 +48,10 @@ pub fn ops() -> Vec<Op> {
             "document_add",
             "POST",
             "/documents",
-            "Attach a document to a gate, an action or any other node, on the definition (process_id) or on one item (item_id). Content is one of: `url` (a link), `text`, or `content_base64` (any file).",
+            "Attach a document to a gate, an action or any other node, on the definition (process_id) or on one item (item_id). Content is one of: `url` (a link), `text`, `content_base64` (a file of up to 50 MB), or `blob_sha256` (content already stored: a file of any size streamed with POST /api/uploads).",
             document_add,
-        ),
+        )
+        .prepared(store_inline),
         op("document_get", "GET", "/documents/{document_id}", "Get a document's metadata.", document_get),
         op(
             "document_read",
@@ -265,6 +267,9 @@ struct DocumentAddInput {
     text: Option<String>,
     /// File content, base64 encoded.
     content_base64: Option<String>,
+    /// Content already in Tracegate's store, by its SHA-256: a file streamed with POST /api/uploads
+    /// (any size), or an artifact a worker stored.
+    blob_sha256: Option<String>,
     /// e.g. text/markdown, application/pdf. Guessed from the name when omitted.
     media_type: Option<String>,
     /// For workers: the job whose current attempt produced the file, with the token of that
@@ -299,7 +304,9 @@ fn guess_media_type(name: &str) -> &'static str {
     }
 }
 
-/// Writes file content to the blob store and records the document.
+/// Writes small file content (given whole) to the blob store and records the document. Large
+/// content is streamed into the store first (an upload, or a worker's artifact) and given as
+/// `blob_sha256`.
 #[allow(clippy::too_many_arguments)]
 fn store_file(
     ctx: &Ctx,
@@ -311,15 +318,61 @@ fn store_file(
     bytes: &[u8],
     author: &str,
 ) -> Result<()> {
-    let sha256: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
-    let path = ctx.app.blob_path(id);
-    std::fs::write(&path, bytes)?;
-    ctx.blob_created(path);
+    let blob = crate::blobstore::put_bytes(ctx.app.blobs.as_ref(), bytes).map_err(super::storage::blob_error)?;
+    super::storage::link_blob(ctx, &blob.sha256, blob.size)?;
+    insert_file(ctx, id, t, name, description, media_type, &blob.sha256, blob.size, author)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_file(
+    ctx: &Ctx,
+    id: &str,
+    t: &Target,
+    name: &str,
+    description: &str,
+    media_type: &str,
+    sha256: &str,
+    size: u64,
+    author: &str,
+) -> Result<()> {
     ctx.tx.execute(
         "INSERT INTO documents (id, scope, process_id, item_id, node_id, visit_id, name, description, kind, media_type, size, sha256, author, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'file', ?9, ?10, ?11, ?12, ?13)",
-        params![id, t.scope, t.process_id, t.item_id, t.node_id, t.visit_id, name, description, media_type, bytes.len() as i64, sha256, author, now()],
+        params![id, t.scope, t.process_id, t.item_id, t.node_id, t.visit_id, name, description, media_type, size as i64, sha256, author, now()],
     )?;
+    Ok(())
+}
+
+/// Before the transaction: content given inline is decoded, hashed and stored, and the call goes
+/// on with its `blob_sha256`, so no file is written while the store is held.
+fn store_inline(app: &crate::db::App, input: &mut Value) -> Result<()> {
+    let Some(map) = input.as_object_mut() else { return Ok(()) };
+    if map.get("name").and_then(Value::as_str).is_none_or(|n| n.trim().is_empty()) || map.contains_key("blob_sha256") {
+        return Ok(()); // refused, with the reason, by document_add
+    }
+    let bytes = match (map.get("text"), map.get("content_base64")) {
+        (Some(Value::String(text)), None) => text.as_bytes().to_vec(),
+        (None, Some(Value::String(b64))) => {
+            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            B64.decode(cleaned).map_err(|e| AppError::invalid(format!("content_base64 is not valid base64: {e}")))?
+        }
+        _ => return Ok(()),
+    };
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(AppError::invalid(format!(
+            "content given inline is limited to {} MB: stream a larger file with POST /api/uploads, then give its blob_sha256",
+            MAX_DOCUMENT_BYTES / 1024 / 1024
+        )));
+    }
+    if map.contains_key("text") && map.get("media_type").and_then(Value::as_str).is_none_or(str::is_empty) {
+        let name = map["name"].as_str().unwrap_or_default();
+        let guess = guess_media_type(name);
+        map.insert("media_type".into(), json!(if guess == "application/octet-stream" { "text/plain" } else { guess }));
+    }
+    let blob = crate::blobstore::put_bytes(app.blobs.as_ref(), &bytes).map_err(super::storage::blob_error)?;
+    map.remove("text");
+    map.remove("content_base64");
+    map.insert("blob_sha256".into(), json!(blob.sha256));
     Ok(())
 }
 
@@ -340,9 +393,12 @@ pub fn store_job_log(ctx: &Ctx, job: &db::Job, text: &str, author: &str) -> Resu
 }
 
 fn document_add(ctx: &Ctx, input: DocumentAddInput) -> Result<Document> {
-    let given = [input.url.is_some(), input.text.is_some(), input.content_base64.is_some()].iter().filter(|x| **x).count();
+    let given = [input.url.is_some(), input.text.is_some(), input.content_base64.is_some(), input.blob_sha256.is_some()]
+        .iter()
+        .filter(|x| **x)
+        .count();
     if given != 1 {
-        return Err(AppError::invalid("give exactly one of url, text or content_base64"));
+        return Err(AppError::invalid("give exactly one of url, text, content_base64 or blob_sha256"));
     }
     // A worker's upload for one attempt: it goes where the job is, and is marked as that attempt's.
     // (binding id, attempt id, where it goes)
@@ -406,6 +462,16 @@ fn document_add(ctx: &Ctx, input: DocumentAddInput) -> Result<Document> {
     let name =
         input.name.filter(|n| !n.trim().is_empty()).ok_or_else(|| AppError::invalid("name is required for file content"))?;
     let is_text = input.text.is_some();
+    if let Some(sha256) = input.blob_sha256 {
+        // Content streamed into the store beforehand (POST /api/uploads, or a worker's artifact).
+        let size = super::storage::stored_size(ctx, &sha256)?;
+        let media_type = input.media_type.filter(|m| !m.is_empty()).unwrap_or_else(|| guess_media_type(&name).to_string());
+        insert_file(ctx, &id, &t, &name, &description, &media_type, &sha256, size, &author)?;
+        if let Some((owner, attempt, _)) = &bound {
+            ctx.tx.execute("UPDATE documents SET job_id = ?2, attempt_id = ?3 WHERE id = ?1", params![id, owner, attempt])?;
+        }
+        return db::load_document(ctx.tx, &id);
+    }
     let bytes = match (input.text, input.content_base64) {
         (Some(text), _) => text.into_bytes(),
         (_, Some(b64)) => {
@@ -415,7 +481,10 @@ fn document_add(ctx: &Ctx, input: DocumentAddInput) -> Result<Document> {
         _ => unreachable!(),
     };
     if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(AppError::invalid(format!("the document is larger than {} MB", MAX_DOCUMENT_BYTES / 1024 / 1024)));
+        return Err(AppError::invalid(format!(
+            "content given inline is limited to {} MB: stream a larger file with POST /api/uploads, then give its blob_sha256",
+            MAX_DOCUMENT_BYTES / 1024 / 1024
+        )));
     }
     let media_type = input.media_type.filter(|m| !m.is_empty()).unwrap_or_else(|| {
         let guess = guess_media_type(&name);
@@ -443,7 +512,16 @@ fn document_read(ctx: &Ctx, input: DocumentIdInput) -> Result<Value> {
     if d.kind == "link" {
         return Ok(json!({ "document": d, "encoding": "link", "content": d.url }));
     }
-    let bytes = std::fs::read(ctx.app.blob_path(&d.id))?;
+    let sha256 = d.sha256.clone().unwrap_or_default();
+    if d.size.unwrap_or(0) as usize > MAX_DOCUMENT_BYTES {
+        return Err(AppError::invalid(format!(
+            "the document is larger than {} MB: download it from /api/documents/{}/content",
+            MAX_DOCUMENT_BYTES / 1024 / 1024,
+            d.id
+        )));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut ctx.app.blobs.open(&sha256).map_err(super::storage::blob_error)?, &mut bytes)?;
     let textual = d.media_type.as_deref().is_some_and(|m| {
         m.starts_with("text/") || matches!(m, "application/json" | "application/yaml" | "application/xml" | "image/svg+xml")
     });
@@ -481,10 +559,10 @@ fn document_update(ctx: &Ctx, input: DocumentUpdateInput) -> Result<Document> {
 
 fn document_delete(ctx: &Ctx, input: DocumentIdInput) -> Result<Value> {
     let d = db::load_document(ctx.tx, &input.document_id)?;
+    // A document a result, a reconciliation or a failed attempt cited stays: it is evidence.
+    super::storage::refuse_if_evidence(ctx, "document_id", &d.id, &format!("the document '{}'", d.name))?;
+    // Its content stays too while anything else refers to it, and goes with storage_collect after.
     ctx.tx.execute("DELETE FROM documents WHERE id = ?1", [&d.id])?;
-    if d.kind == "file" {
-        ctx.blob_removed(ctx.app.blob_path(&d.id));
-    }
     ctx.touch(Some(&d.process_id), d.item_id.as_deref());
     Ok(json!({ "deleted": d.id }))
 }

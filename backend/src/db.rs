@@ -368,6 +368,50 @@ CREATE TABLE IF NOT EXISTS audit_log (
     item_id    TEXT,
     detail     TEXT NOT NULL DEFAULT '{}'
 );
+-- The content of file documents and evidence, kept once per SHA-256 (see blobstore.rs). A row
+-- says the bytes are in place; who refers to them is in documents and evidence.
+CREATE TABLE IF NOT EXISTS blobs (
+    sha256      TEXT PRIMARY KEY,
+    size        INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+-- What an accepted result, a failed attempt, a reconciliation or an answered external request
+-- cited, as it was when it was cited. Rows are never changed nor deleted, and an item or a
+-- document they name cannot be deleted either (no cascade: the delete fails).
+CREATE TABLE IF NOT EXISTS evidence (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL CHECK (kind IN ('result', 'failed_attempt', 'reconciliation', 'external_result')),
+    role         TEXT NOT NULL,
+    -- `bytes`: Tracegate holds the content and checked its SHA-256. `citation`: a locator and a
+    -- digest someone gave, whose bytes Tracegate has not seen.
+    verified     TEXT NOT NULL CHECK (verified IN ('bytes', 'citation')),
+    sha256       TEXT,
+    size         INTEGER,
+    locator      TEXT,
+    document_id  TEXT REFERENCES documents(id),
+    name         TEXT NOT NULL DEFAULT '',
+    project_id   TEXT,
+    process_id   TEXT NOT NULL,
+    item_id      TEXT NOT NULL REFERENCES items(id),
+    visit_id     TEXT,
+    node_id      TEXT,
+    operation_id TEXT,
+    job_id       TEXT,
+    attempt_id   TEXT,
+    request_id   TEXT,
+    snapshot_id  TEXT,
+    outcome      TEXT,
+    actor        TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evidence_item ON evidence(item_id);
+CREATE INDEX IF NOT EXISTS evidence_sha ON evidence(sha256);
+CREATE INDEX IF NOT EXISTS evidence_document ON evidence(document_id);
+CREATE TRIGGER IF NOT EXISTS evidence_unchanged BEFORE UPDATE ON evidence
+BEGIN SELECT RAISE(ABORT, 'evidence is never changed'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_kept BEFORE DELETE ON evidence
+BEGIN SELECT RAISE(ABORT, 'evidence is never deleted'); END;
+CREATE INDEX IF NOT EXISTS documents_sha ON documents(sha256);
 "#;
 
 /// What `workspace.json` says a store is. A data directory without it, or with another format or
@@ -405,6 +449,13 @@ struct Marker {
 pub struct App {
     pub db: Mutex<Connection>,
     pub data_dir: PathBuf,
+    /// The bytes of documents and evidence (`blobs/` of the workspace).
+    pub blobs: std::sync::Arc<dyn crate::blobstore::BlobStore>,
+    /// Folders whose files may be cited as `file://` evidence: Tracegate reads such a file itself,
+    /// keeps a copy and checks its SHA-256 (an approved local resolver). Nothing else is fetched.
+    pub evidence_roots: std::sync::RwLock<Vec<PathBuf>>,
+    /// Held while a backup copies content: collection waits rather than remove what it copies.
+    pub backup: Mutex<()>,
     /// The workspace this store holds.
     pub workspace_id: String,
     /// How long a message nobody waits for is kept when its sender does not say (seconds).
@@ -517,6 +568,7 @@ impl App {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let app = Self::init(conn, data_dir.to_path_buf(), &marker.workspace_id, false, Some(lock))?;
         app.recover_after_restart()?;
+        crate::ops::storage::migrate_flat_blobs(&app)?;
         Ok(app)
     }
 
@@ -565,9 +617,13 @@ impl App {
                 )?;
             }
         }
+        let blobs = std::sync::Arc::new(crate::blobstore::LocalBlobStore::new(&data_dir.join("blobs"))?);
         Ok(App {
             db: Mutex::new(conn),
             data_dir,
+            blobs,
+            evidence_roots: Default::default(),
+            backup: Mutex::new(()),
             workspace_id: workspace_id.to_string(),
             message_ttl: 0.0,
             temporary,
@@ -589,10 +645,6 @@ impl App {
             tracing::info!("{n} command(s) were running when Tracegate last stopped; they are handled as lost");
         }
         Ok(())
-    }
-
-    pub fn blob_path(&self, document_id: &str) -> PathBuf {
-        self.data_dir.join("blobs").join(document_id)
     }
 }
 

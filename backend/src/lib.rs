@@ -1,5 +1,6 @@
 //! Tracegate: map a process, track items through its gates, keep the trace.
 
+pub mod blobstore;
 pub mod bpmn;
 pub mod calendar;
 pub mod contract;
@@ -19,4 +20,5 @@ pub mod owner;
 pub mod seed;
 pub mod snapshot;
 pub mod source;
+pub mod transfer;
 pub mod worker;

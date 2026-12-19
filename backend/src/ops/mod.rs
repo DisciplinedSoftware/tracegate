@@ -27,6 +27,7 @@ pub mod job;
 pub mod process;
 pub mod project;
 pub mod report;
+pub mod storage;
 
 pub struct Ctx<'a> {
     pub tx: &'a Transaction<'a>,
@@ -76,6 +77,12 @@ pub struct Op {
     /// OpenAPI operation. Nothing outside the desktop can take or report a job.
     pub internal: bool,
     run: Handler,
+    /// Work done before the transaction, without holding the store: streaming and hashing files
+    /// the input names (see `storage::resolve_locators`). It may complete the input.
+    prepare: Option<fn(&App, &mut Value) -> Result<()>>,
+    /// For operations that read files at length: run instead of `run`, outside any transaction;
+    /// they take the store only for short reads (`App::run` of another operation).
+    direct: Option<fn(&App, Value) -> Result<Value>>,
 }
 
 impl Op {
@@ -90,6 +97,15 @@ impl Op {
     /// Keeps this operation inside the runtime (see [`Op::internal`]).
     pub fn internal(mut self) -> Op {
         self.internal = true;
+        self
+    }
+    pub fn prepared(mut self, prepare: fn(&App, &mut Value) -> Result<()>) -> Op {
+        self.prepare = Some(prepare);
+        self
+    }
+    /// Runs this operation outside a transaction (see [`Op::direct`]); `f` is not called.
+    pub fn direct(mut self, direct: fn(&App, Value) -> Result<Value>) -> Op {
+        self.direct = Some(direct);
         self
     }
     pub fn path_params(&self) -> Vec<&'static str> {
@@ -127,6 +143,8 @@ where
         schema,
         audit: true,
         internal: false,
+        prepare: None,
+        direct: None,
         run: Box::new(move |ctx, input| {
             let input: I = serde_json::from_value(input).map_err(|e| AppError::invalid(format!("invalid input: {e}")))?;
             Ok(serde_json::to_value(f(ctx, input)?)?)
@@ -147,6 +165,13 @@ pub fn registry() -> &'static [Op] {
         ops.extend(decision::ops());
         ops.extend(attach::ops());
         ops.extend(report::ops());
+        ops.extend(storage::ops());
+        // Results and reconciliations may cite file:// evidence: read it before the transaction.
+        for o in &mut ops {
+            if matches!(o.name, "job_complete" | "job_reconcile" | "external_submit" | "external_reconcile") {
+                o.prepare = Some(storage::resolve_locators);
+            }
+        }
         ops
     })
 }
@@ -200,7 +225,13 @@ impl App {
     /// Runs one operation in a transaction. Mutating operations leave an audit record.
     pub fn run(&self, name: &str, input: Value, source: &'static str) -> Result<Value> {
         let op = find(name).ok_or_else(|| AppError::NotFound(format!("unknown operation '{name}'")))?;
-        let input = if input.is_null() { json!({}) } else { input };
+        let mut input = if input.is_null() { json!({}) } else { input };
+        if let Some(direct) = op.direct {
+            return direct(self, input);
+        }
+        if let Some(prepare) = op.prepare {
+            prepare(self, &mut input)?;
+        }
         let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
         // A writer takes the write lock up front and waits its turn (busy timeout). A deferred transaction
         // would instead fail when another process, such as `tracegate mcp`, writes in between.

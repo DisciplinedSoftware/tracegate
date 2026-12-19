@@ -371,12 +371,7 @@ fn item_delete(ctx: &Ctx, input: IdInput) -> Result<Value> {
             item.name
         )));
     }
-    let mut stmt = ctx.tx.prepare("SELECT id FROM documents WHERE item_id = ?1 AND kind = 'file'")?;
-    let blobs = stmt.query_map([&item.id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    for id in blobs {
-        ctx.blob_removed(ctx.app.blob_path(&id));
-    }
+    super::storage::refuse_if_evidence(ctx, "item_id", &item.id, &format!("the item '{}'", item.name))?;
     engine::item_removed(ctx, &item)?;
     ctx.tx.execute("DELETE FROM items WHERE id = ?1", [&item.id])?;
     ctx.touch(Some(&item.process_id), None);

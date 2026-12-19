@@ -498,6 +498,12 @@ fn record_attempt(
                 diagnostic = ?8, receipt = ?9 WHERE attempt_id = ?1",
         params![job.attempt_id, status, now(), exit_code, outcome, report.to_string(), digest, diagnostic, receipt.to_string()],
     )?;
+    // What a failed or doubtful attempt uploaded is kept as the evidence of what happened.
+    if matches!(status, "failed" | "uncertain")
+        && let Some(attempt_id) = job.attempt_id.as_deref()
+    {
+        super::storage::record_failed_attempt(ctx, job, attempt_id, job.worker.as_deref().unwrap_or_default())?;
+    }
     Ok(())
 }
 
@@ -562,6 +568,22 @@ fn job_complete(ctx: &Ctx, input: CompleteInput) -> Result<Value> {
                 let envelope = input.result.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
                 engine::work_done(ctx, &job, Some(Value::Object(result)), Some(input.exit_code), &envelope)?;
                 record_attempt(ctx, &job, "completed", Some(input.exit_code), &accepted.outcome, &report, &digest, "")?;
+                super::storage::record_evidence(
+                    ctx,
+                    &super::storage::Cited {
+                        kind: "result",
+                        item_id: &job.item_id,
+                        visit_id: Some(&job.visit_id),
+                        node_id: Some(&job.node_id),
+                        operation_id: Some(&job.operation_id),
+                        job_id: Some(&job.id),
+                        attempt_id: job.attempt_id.as_deref(),
+                        request_id: None,
+                        outcome: Some(&accepted.outcome),
+                        actor: job.worker.as_deref().unwrap_or_default(),
+                    },
+                    &accepted.evidence,
+                )?;
             }
             Err(problem) => {
                 let why = format!("The result does not meet its contract: {problem}.");
@@ -771,6 +793,21 @@ fn job_reconcile(ctx: &Ctx, input: ReconcileInput) -> Result<Value> {
     if input.action != ReconcileAction::Block && checked.is_empty() {
         return Err(AppError::invalid(format!("{action} needs evidence of what was found")));
     }
+    fn cited<'a>(job: &'a Job, actor: &'a str, outcome: Option<&'a str>) -> super::storage::Cited<'a> {
+        super::storage::Cited {
+            kind: "reconciliation",
+            item_id: &job.item_id,
+            visit_id: Some(&job.visit_id),
+            node_id: Some(&job.node_id),
+            operation_id: Some(&job.operation_id),
+            job_id: Some(&job.id),
+            attempt_id: job.attempt_id.as_deref(),
+            request_id: None,
+            outcome,
+            actor,
+        }
+    }
+    super::storage::record_evidence(ctx, &cited(&job, actor, None), &checked)?;
     let at = now();
     let mut kept_result: Option<Value> = None;
     match input.action {
@@ -803,6 +840,7 @@ fn job_reconcile(ctx: &Ctx, input: ReconcileInput) -> Result<Value> {
             result.insert("operation_id".into(), json!(job.operation_id));
             result.insert("run".into(), json!(job.run));
             result.insert("confirmed_by".into(), json!(actor));
+            super::storage::record_evidence(ctx, &cited(&job, actor, Some(&accepted.outcome)), &accepted.evidence)?;
             kept_result = Some(envelope.clone());
             let visit_open = db::load_visit(ctx.tx, &job.visit_id).is_ok_and(|v| v.status == "active");
             if visit_open && job.status != "cancelled" {

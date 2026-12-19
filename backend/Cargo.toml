@@ -33,6 +33,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 chrono-tz = "0.10.4"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 fancy-regex = "0.21.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 libc = "0.2.191"
 rmcp = { version = "3.12.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
 regex = "1"
@@ -45,6 +46,7 @@ serde_yaml_ng = "0.10.0"
 sha2 = "0.11.2"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "io-std", "io-util", "time"] }
+tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

@@ -433,12 +433,8 @@ fn copy_definition(
     let docs = stmt.query_map([&from.id], db::document_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     for d in docs {
+        // A copy refers to the same content: blobs are kept once per SHA-256.
         let id = new_id("doc");
-        if d.kind == "file" {
-            let target = ctx.app.blob_path(&id);
-            std::fs::copy(ctx.app.blob_path(&d.id), &target)?;
-            ctx.blob_created(target);
-        }
         ctx.tx.execute(
             "INSERT INTO documents (id, scope, process_id, node_id, name, description, kind, url, media_type, size, sha256, author, created_at)
              VALUES (?1, 'process', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -649,12 +645,9 @@ fn process_delete(ctx: &Ctx, input: DeleteInput) -> Result<Value> {
             names.join(", ")
         )));
     }
-    let mut stmt = ctx.tx.prepare("SELECT id FROM documents WHERE process_id = ?1 AND kind = 'file'")?;
-    let blobs = stmt.query_map([&p.id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    for id in blobs {
-        ctx.blob_removed(ctx.app.blob_path(&id));
-    }
+    // Evidence is kept with what it is evidence of: such a process is archived with its project,
+    // not deleted. (Its content goes when nothing refers to it any more: storage_collect.)
+    super::storage::refuse_if_evidence(ctx, "process_id", &p.id, &format!("the process '{}'", p.name))?;
     // Items elsewhere that these items called, or that called them, must hear of it.
     for item in db::list_items(ctx.tx, Some(&p.id), None)? {
         crate::engine::item_removed(ctx, &item)?;

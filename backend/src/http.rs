@@ -11,14 +11,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Map, Value, json};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -185,7 +183,7 @@ fn coerce(op: &Op, key: &str, raw: &str) -> Value {
     json!(raw)
 }
 
-async fn run(app: Arc<App>, name: &'static str, input: Value) -> Result<Value, AppError> {
+pub(crate) async fn run(app: Arc<App>, name: &'static str, input: Value) -> Result<Value, AppError> {
     tokio::task::spawn_blocking(move || app.run(name, input, "rest"))
         .await
         .map_err(|e| AppError::Internal(format!("operation panicked: {e}")))?
@@ -215,69 +213,6 @@ async fn dispatch(
     run(app, op.name, Value::Object(input)).await.map(Json)
 }
 
-async fn upload(State(app): State<Arc<App>>, mut form: Multipart) -> Result<Json<Value>, AppError> {
-    let mut input = Map::new();
-    let bad = |e: axum::extract::multipart::MultipartError| AppError::invalid(format!("invalid upload: {e}"));
-    while let Some(field) = form.next_field().await.map_err(bad)? {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "file" {
-            let file_name = field.file_name().map(str::to_string);
-            let media_type = field.content_type().map(str::to_string);
-            let bytes = field.bytes().await.map_err(bad)?;
-            if let Some(n) = file_name {
-                input.entry("name").or_insert(json!(n));
-            }
-            if let Some(m) = media_type.filter(|m| m != "application/octet-stream") {
-                input.entry("media_type").or_insert(json!(m));
-            }
-            input.insert("content_base64".into(), json!(B64.encode(&bytes)));
-        } else if matches!(
-            name.as_str(),
-            "process_id" | "item_id" | "node_id" | "visit_id" | "name" | "description" | "author" | "media_type"
-        ) {
-            let text = field.text().await.map_err(bad)?;
-            if !text.is_empty() {
-                input.insert(name, json!(text));
-            }
-        }
-    }
-    if !input.contains_key("content_base64") {
-        return Err(AppError::invalid("the form needs a `file` field"));
-    }
-    run(app, "document_add", Value::Object(input)).await.map(Json)
-}
-
-async fn download(State(app): State<Arc<App>>, Path(document_id): Path<String>) -> Result<Response, AppError> {
-    let doc = run(app.clone(), "document_get", json!({ "document_id": document_id })).await?;
-    if doc["kind"] == "link" {
-        return Err(AppError::invalid("this document is a link; open its url instead"));
-    }
-    let id = doc["id"].as_str().unwrap_or_default().to_string();
-    let bytes = tokio::fs::read(app.blob_path(&id)).await?;
-    let media = doc["media_type"].as_str().unwrap_or("application/octet-stream");
-    // Uploaded files are untrusted: only passive formats are shown inline, and never as active content.
-    let (served_as, disposition) = match media {
-        "image/png" | "image/jpeg" | "image/gif" | "application/pdf" => (media, "inline"),
-        m if m.starts_with("text/") || matches!(m, "application/json" | "application/yaml" | "application/xml") => {
-            ("text/plain; charset=utf-8", "inline")
-        }
-        _ => ("application/octet-stream", "attachment"),
-    };
-    let file_name: String =
-        doc["name"].as_str().unwrap_or("document").chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').collect();
-    let mut response = bytes.into_response();
-    let headers = response.headers_mut();
-    let value = |s: &str| HeaderValue::from_str(s).unwrap_or(HeaderValue::from_static("attachment"));
-    headers.insert(header::CONTENT_TYPE, value(served_as));
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        value(&format!("{disposition}; filename=\"{}\"", file_name.replace(|c: char| !c.is_ascii(), "_"))),
-    );
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
-    Ok(response)
-}
-
 /// What the owner says about itself at `/api/health`.
 pub fn health() -> tracegate_types::Health {
     tracegate_types::Health {
@@ -298,8 +233,7 @@ pub fn router(app: Arc<App>, options: HttpOptions) -> Router {
         .route("/session/ticket", post(ticket).with_state(sessions.clone()))
         .route("/session/open", get(open_session).with_state(sessions.clone()))
         .route("/openapi.json", get(|| async { Json(ops::openapi()) }))
-        .route("/documents/upload", post(upload))
-        .route("/documents/{document_id}/content", get(download));
+        .merge(crate::transfer::routes());
     for op in ops::surface() {
         let handler =
             move |State(app): State<Arc<App>>,

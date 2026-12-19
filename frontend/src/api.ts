@@ -291,6 +291,32 @@ export interface Project {
   item_count: number;
 }
 
+/** How much stored content the workspace holds (`storage_usage`). */
+export interface StorageUsage {
+  blobs: number;
+  bytes: number;
+  referenced: { blobs: number; bytes: number };
+  unreferenced: { blobs: number; bytes: number };
+  uploads: { count: number; bytes: number };
+  evidence_records: number;
+  missing: string[];
+}
+
+/** What collection removed, or would remove with a dry run (`storage_collect`). */
+export interface StorageCollect {
+  dry_run: boolean;
+  blobs: { sha256: string; size: number }[];
+  bytes: number;
+  uploads: { upload_id: string; bytes: number }[];
+}
+
+/** Stored content read again and checked against its digest (`storage_verify`). */
+export interface StorageVerify {
+  checked: number;
+  intact: boolean;
+  damaged: { sha256: string; problem: string; referred_by: string[] }[];
+}
+
 /** Something the processes need from this machine (`report_dependencies`). */
 export interface Dependency {
   kind: "program" | "directory" | "pool";
@@ -1411,6 +1437,11 @@ export const api = {
   documentDelete: (id: string) => call<unknown>("DELETE", `/documents/${id}`),
   documentUrl: (doc: Doc) =>
     doc.kind === "link" ? (doc.url ?? "#") : `/api/documents/${doc.id}/content`,
+
+  storageUsage: () => call<StorageUsage>("GET", "/storage"),
+  storageCollect: (dryRun: boolean) =>
+    call<StorageCollect>("POST", "/storage/collect", { dry_run: dryRun }),
+  storageVerify: () => call<StorageVerify>("GET", "/storage/verify"),
 
   dependencies: (projectId?: string | null) =>
     call<{

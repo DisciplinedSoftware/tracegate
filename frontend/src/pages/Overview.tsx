@@ -2,7 +2,17 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { useProject } from "../project";
-import { api, type Delivery, type OverviewRow, type Receiver, type StateRef, type Variables, type Workers } from "../api";
+import {
+  api,
+  type Delivery,
+  type OverviewRow,
+  type Receiver,
+  type StateRef,
+  type StorageCollect,
+  type StorageVerify,
+  type Variables,
+  type Workers,
+} from "../api";
 import { ErrorBox, Icon, ItemPill, Modal, Spinner, ago, duration, useActor } from "../util";
 
 /** Who a state is waiting for, in a few words. */
@@ -68,6 +78,93 @@ function WaitsFor({ state }: { state: StateRef }) {
 }
 
 /** Workers and the queues they serve. */
+function megabytes(n: number): string {
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} kB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+/**
+ * What the stored files take, what is kept as evidence, and a cleanup that is always shown as a
+ * dry run first: only content nothing refers to any more is removed.
+ */
+function StoragePanel() {
+  const qc = useQueryClient();
+  const usage = useQuery({ queryKey: ["storage"], queryFn: api.storageUsage, refetchInterval: 60_000 });
+  const [plan, setPlan] = useState<StorageCollect | null>(null);
+  const [check, setCheck] = useState<StorageVerify | null>(null);
+  const preview = useMutation({ mutationFn: () => api.storageCollect(true), onSuccess: setPlan });
+  const collect = useMutation({
+    mutationFn: () => api.storageCollect(false),
+    onSuccess: () => {
+      setPlan(null);
+      void qc.invalidateQueries({ queryKey: ["storage"] });
+    },
+  });
+  const verify = useMutation({ mutationFn: api.storageVerify, onSuccess: setCheck });
+  const u = usage.data;
+  if (!u) return null;
+  return (
+    <section className="storage-panel" aria-label="Storage">
+      <h2>
+        Storage <span className="muted small">{megabytes(u.bytes)} in {u.blobs} file{u.blobs === 1 ? "" : "s"}</span>
+      </h2>
+      <p className="small">
+        {megabytes(u.referenced.bytes)} kept for documents and evidence ({u.evidence_records} evidence record
+        {u.evidence_records === 1 ? "" : "s"}, never removed); {megabytes(u.unreferenced.bytes)} no longer referred to
+        {u.uploads.count > 0 ? `; ${u.uploads.count} unfinished upload${u.uploads.count === 1 ? "" : "s"} (${megabytes(u.uploads.bytes)})` : ""}.
+      </p>
+      {u.missing.length > 0 && (
+        <p className="hint danger small">
+          <Icon name="warn" size={13} /> {u.missing.length} stored file{u.missing.length === 1 ? " is" : "s are"} missing from the disk.
+        </p>
+      )}
+      <div className="storage-actions">
+        <button className="btn small" onClick={() => preview.mutate()} disabled={preview.isPending}>
+          Check what cleanup would remove
+        </button>
+        <button className="btn small" onClick={() => verify.mutate()} disabled={verify.isPending}>
+          {verify.isPending ? "Reading every file…" : "Verify stored files"}
+        </button>
+      </div>
+      <ErrorBox error={preview.error ?? collect.error ?? verify.error} />
+      {plan && (
+        <div className="storage-plan" role="status">
+          {plan.blobs.length === 0 && plan.uploads.length === 0 ? (
+            <p className="small">Nothing to remove: every stored file is referred to, or was stored within the last hour.</p>
+          ) : (
+            <>
+              <p className="small">
+                Cleanup would remove {plan.blobs.length} file{plan.blobs.length === 1 ? "" : "s"} nothing refers to ({megabytes(plan.bytes)})
+                {plan.uploads.length > 0 ? ` and ${plan.uploads.length} abandoned upload${plan.uploads.length === 1 ? "" : "s"}` : ""}.
+              </p>
+              <ul className="small mono">
+                {plan.blobs.slice(0, 10).map((b) => (
+                  <li key={b.sha256}>
+                    {b.sha256.slice(0, 16)}… {megabytes(b.size)}
+                  </li>
+                ))}
+              </ul>
+              <button className="btn small danger" onClick={() => collect.mutate()} disabled={collect.isPending}>
+                Remove them
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {check && (
+        <p className={`small ${check.intact ? "" : "hint danger"}`} role="status">
+          {check.intact
+            ? `All ${check.checked} stored file${check.checked === 1 ? "" : "s"} still have their SHA-256.`
+            : `${check.damaged.length} of ${check.checked} stored files are damaged or missing: ${check.damaged
+                .map((d) => d.referred_by.join(", "))
+                .join("; ")}.`}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function WorkersPanel({ data }: { data: Workers }) {
   const online = data.workers.filter((w) => w.online);
   const queued = data.pools.reduce((n, p) => n + p.queued, 0);
@@ -544,6 +641,7 @@ export function Overview() {
           </table>
         </div>
       )}
+      <StoragePanel />
     </div>
   );
 }

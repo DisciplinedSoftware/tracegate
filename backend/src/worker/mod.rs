@@ -14,12 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Map, Value, json};
 
 use crate::db::App;
-use crate::ops::{attach::MAX_DOCUMENT_BYTES, job::MAX_LOG_BYTES};
+use crate::ops::job::MAX_LOG_BYTES;
 
 pub mod tree;
 
@@ -455,12 +453,11 @@ fn finish(
             let mut uploaded: BTreeMap<String, (String, String)> = BTreeMap::new();
             let mut upload_failures = Vec::new();
             for (name, path) in files {
-                let attached = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
-                    if bytes.len() > MAX_DOCUMENT_BYTES {
-                        return Err(format!("it is larger than {} MB", MAX_DOCUMENT_BYTES / 1024 / 1024));
-                    }
+                // Streamed into the store, whatever its size, and hashed on the way.
+                let stored = crate::blobstore::put_file(client.0.blobs.as_ref(), &path).map_err(|e| e.to_string());
+                let attached = stored.and_then(|blob| {
                     let mut input = json!({
-                        "name": name, "content_base64": B64.encode(&bytes), "author": options.name,
+                        "name": name, "blob_sha256": blob.sha256, "author": options.name,
                         "description": format!("Produced by the command of '{node}', run {}.", job["run"]),
                     });
                     if strict {
@@ -472,7 +469,7 @@ fn finish(
                         input["node_id"] = job["node"]["id"].clone();
                         input["visit_id"] = job["visit_id"].clone();
                     }
-                    let sha = crate::snapshot::sha256_hex(&bytes);
+                    let sha = blob.sha256;
                     client
                         .call_patiently("document_add", input, stop)
                         .map(|doc| (doc["id"].as_str().unwrap_or_default().to_string(), sha))

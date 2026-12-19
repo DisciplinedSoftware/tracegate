@@ -70,6 +70,10 @@ struct DesktopArgs {
     /// The GitHub Copilot CLI the Copilot chat runs. Default: `copilot` on PATH.
     #[arg(long, env = "TRACEGATE_COPILOT")]
     copilot: Option<PathBuf>,
+    /// A folder whose files results may cite as `file://` evidence: Tracegate reads such a file,
+    /// keeps a copy and checks its SHA-256. Repeat for several. Nothing else is fetched.
+    #[arg(long = "evidence-root")]
+    evidence_roots: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -234,6 +238,10 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
         app.message_ttl = tracegate::model::parse_duration_seconds(&serde_json::Value::String(text.to_string()))
             .filter(|s| *s >= 0.0)
             .ok_or_else(|| anyhow::anyhow!("--message-ttl '{text}' is not a duration such as 30s, 10m or PT1H"))?;
+    }
+    for root in &args.evidence_roots {
+        let root = root.canonicalize().map_err(|e| anyhow::anyhow!("--evidence-root {}: {e}", root.display()))?;
+        app.evidence_roots.write().map_err(|_| anyhow::anyhow!("evidence folders"))?.push(root);
     }
     let app = Arc::new(app);
     if args.seed {
