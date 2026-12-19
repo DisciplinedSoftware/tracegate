@@ -2,7 +2,8 @@
 // - the editor's outline is a tree read with the keyboard; closing a sub-process hides its steps,
 //   breadcrumbs say where a step is, focus dims the rest, search finds a step inside;
 // - steps are grouped into a sub-process after a preview, a grouping that would change the process
-//   is refused with the reason, and undo and redo take the change back and forth;
+//   is refused with the reason, and undo and redo take the change back and forth, checked as
+//   grouping is (an item standing in a step holds back an undo that would move it);
 // - a process that calls itself is not opened without end in the outline;
 // - a link to one state of an item (?visit=) opens its history at that state, on the desktop and in
 //   the viewer; the viewer draws the pinned version, marks the flow not taken, and opening one
@@ -167,7 +168,7 @@ await row("group").waitFor();
 assert.equal(await row("notes").evaluate((r) => r.parentElement?.closest("li")?.getAttribute("data-id")), "group", "the step is inside, with its id");
 const grouped = await json("GET", `/processes/${train.id}`);
 assert.equal(grouped.graph.nodes.find((n) => n.id === "notes").parent, "group");
-await page.getByRole("button", { name: "Undo" }).click();
+await page.getByRole("button", { name: "Undo", exact: true }).click();
 await row("group").waitFor({ state: "detached" });
 await page.getByRole("status").filter({ hasText: /^Saved$/ }).waitFor();
 for (let i = 0; i < 50 && (await json("GET", `/processes/${train.id}`)).graph.nodes.some((n) => n.id === "group"); i++) await sleep(100);
@@ -245,5 +246,42 @@ const again2 = await outsider.newPage();
 await again2.goto(deep);
 await again2.locator(`#visit-${second.id}[aria-selected="true"]`).waitFor();
 assert.ok(again2.url().includes(`item=${item.id}`), again2.url());
+// Undo is checked as grouping is: taking the grouping back while an item (not pinned) stands in
+// the grouped step would move it out of its scope under it. Refused, with the reason; nothing changes.
+const guard = await json("POST", "/processes", {
+  project_id: project.id,
+  source: `name: Undo guard
+nodes:
+  - { id: g_start, kind: "bpmn:startEvent" }
+  - { id: draft, kind: "bpmn:task", name: Draft it, data: { task_type: user } }
+  - { id: g_end, kind: "bpmn:endEvent" }
+edges:
+  - { from: g_start, to: draft }
+  - { from: draft, to: g_end }
+`,
+});
+await page.goto(`${base}/processes/${guard.id}`);
+await page.getByRole("tree", { name: "Undo guard" }).waitFor();
+await page.getByLabel("Choose Draft it").check();
+await page.getByRole("button", { name: /Group 1 into a sub-process/ }).click();
+dialog = page.getByRole("dialog");
+await dialog.getByLabel("Name of the sub-process").fill("Drafting");
+await dialog.getByRole("button", { name: "Apply" }).click();
+await row("group").waitFor();
+const standing = await json("POST", "/items", { process_id: guard.id, name: "in draft" });
+await page.getByRole("button", { name: "Undo", exact: true }).click();
+const refusal = page.getByRole("alert", { name: "Undo refused" });
+await refusal.getByText(/item 'in draft' is in 'Draft it'/).waitFor();
+assert.equal((await json("GET", `/processes/${guard.id}`)).graph.nodes.find((n) => n.id === "draft").parent, "group", "nothing was taken back");
+await row("group").waitFor();
+assert.equal(await page.getByRole("button", { name: "Undo", exact: true }).isEnabled(), true, "the grouping can still be undone");
+await page.screenshot({ path: `${shots}/nested-undo-refused.png` });
+// Once the item is gone, the same undo goes through.
+await json("DELETE", `/items/${standing.id}`);
+await page.getByRole("button", { name: "Undo", exact: true }).click();
+await row("group").waitFor({ state: "detached" });
+await refusal.waitFor({ state: "detached" });
+assert.equal((await json("GET", `/processes/${guard.id}`)).graph.nodes.some((n) => n.id === "group"), false, "undo is saved");
+
 await browser.close();
-console.log("nested: outline, grouping, undo, recursion, state links and lazy published history checked in the browser");
+console.log("nested: outline, grouping, checked undo, recursion, state links and lazy published history checked in the browser");

@@ -244,24 +244,43 @@ function Editor(props: {
     },
     [queue, remember],
   );
-  const undo = useCallback(() => {
-    const prev = session.undo.pop();
-    if (!prev) return;
-    session.redo.push(graphNow.current);
-    session.lastPush = 0;
-    setGraph(prev);
-    queue({ graph: prev });
-    bump((x) => x + 1);
-  }, [session, queue]);
-  const redo = useCallback(() => {
-    const next = session.redo.pop();
-    if (!next) return;
-    session.undo.push(graphNow.current);
-    session.lastPush = 0;
-    setGraph(next);
-    queue({ graph: next });
-    bump((x) => x + 1);
-  }, [session, queue]);
+  // Undo and redo are saved at once, and checked as grouping is: a step taken back into or out of
+  // a scope where an item stands, or across a compensation scope, is refused with the reason, and
+  // then neither the diagram nor what can be undone changes.
+  const [historyRefusal, setHistoryRefusal] = useState<string | null>(null);
+  const stepHistory = useCallback(
+    async (from: Graph[], to: Graph[]) => {
+      const target = from.pop();
+      if (!target) return;
+      bump((x) => x + 1);
+      await flush();
+      if (stateRef.current !== "saved") {
+        from.push(target);
+        bump((x) => x + 1);
+        return;
+      }
+      const current = graphNow.current;
+      setState("saving");
+      try {
+        const saved = await api.processUpdate(process.id, { graph: target, expected_version: version.current });
+        version.current = saved.version;
+        client.setQueryData(["process", process.id], saved);
+        to.push(current);
+        session.lastPush = 0;
+        setGraph(target);
+        setHistoryRefusal(null);
+        setState("saved");
+      } catch (e) {
+        from.push(target);
+        setState(e instanceof ApiError && e.status === 409 && e.message.includes("version") ? "conflict" : "saved");
+        setHistoryRefusal(errorText(e));
+      }
+      bump((x) => x + 1);
+    },
+    [session, flush, process.id, client],
+  );
+  const undo = useCallback(() => void stepHistory(session.undo, session.redo), [session, stepHistory]);
+  const redo = useCallback(() => void stepHistory(session.redo, session.undo), [session, stepHistory]);
   // Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) on the diagram, not while typing in a field.
   useEffect(() => {
     if (tab !== "diagram") return;
@@ -391,6 +410,15 @@ function Editor(props: {
         </div>
       )}
       <ErrorBox error={layout.error ?? remove.error} />
+      {historyRefusal && (
+        <div className="banner" role="alert" aria-label="Undo refused">
+          <Icon name="warn" />
+          <span>Not taken back: {historyRefusal}</span>
+          <button className="btn small" onClick={() => setHistoryRefusal(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="tabs" role="tablist">
         {tabs.map(([id, label]) => (

@@ -557,6 +557,10 @@ pub(crate) fn check_version(p: &Process, expected: Option<i64>) -> Result<()> {
 /// Pinned items do not count: they keep running on their snapshot.
 pub(crate) fn save_graph(ctx: &Ctx, p: &mut Process) -> Result<()> {
     p.graph.normalize()?;
+    // A step that changes scope is checked as grouping checks it, however the diagram was sent.
+    if let Ok(stored) = db::load_process(ctx.tx, &p.id) {
+        super::structure::check_scope_changes(ctx, &stored, &p.graph)?;
+    }
     let mut stmt = ctx.tx.prepare(
         "SELECT DISTINCT v.node_id, v.node_name, i.name FROM visits v JOIN items i ON i.id = v.item_id
          WHERE i.process_id = ?1 AND v.status != 'closed' AND i.snapshot_id IS NULL",

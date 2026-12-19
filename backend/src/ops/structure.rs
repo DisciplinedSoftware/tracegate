@@ -362,25 +362,7 @@ fn node_ungroup(ctx: &Ctx, input: UngroupInput) -> Result<Value> {
     if sub.kind != "bpmn:subProcess" {
         return Err(refuse(format!("'{name}' is not a sub-process")));
     }
-    let frame_means = [
-        (sub.is_event_sub(), "it is an event sub-process"),
-        (sub.is_transaction(), "it is a transaction: what it completed is undone when it is cancelled"),
-        (sub.is_ad_hoc(), "it is ad-hoc: its steps start in any order"),
-        (sub.multi_instance().is_some() || sub.data.contains_key("multi_instance"), "it runs once per element of a collection"),
-        (sub.loop_spec().is_some() || sub.data.contains_key("loop"), "it runs in a loop"),
-        (sub.keeps_variables(), "it keeps its own variables"),
-        (
-            !sub.input_mapping().is_empty()
-                || !sub.output_mapping().is_empty()
-                || ["input", "output", "input_all", "output_all"].iter().any(|k| sub.data.contains_key(*k)),
-            "it maps variables in or out",
-        ),
-        (sub.for_compensation(), "it undoes another action (compensation)"),
-        (sub.data.contains_key("mandatory"), "it is a mandatory action: its results would have nothing to belong to"),
-        (sub.data.contains_key("progress"), "it carries a progress check for its loop"),
-        (sub.data.contains_key("requires"), "what it requires would no longer be checked"),
-    ];
-    if let Some((_, why)) = frame_means.iter().find(|(yes, _)| *yes) {
+    if let Some(why) = frame_meaning(sub) {
         return Err(refuse(format!("'{name}' cannot be ungrouped: {why}")));
     }
     if let Some(b) = g.nodes.iter().find(|n| n.attached_to.as_deref() == Some(sub.id.as_str())) {
@@ -458,6 +440,73 @@ fn node_ungroup(ctx: &Ctx, input: UngroupInput) -> Result<Value> {
         "removed_edges": [leaving[0].id, arriving[0].id],
     });
     finish(ctx, p, next, input.dry_run, preview)
+}
+
+/// What a sub-process's frame means beyond grouping its steps: taking its steps out of it would
+/// lose that. `None` for a plain frame.
+fn frame_meaning(sub: &Node) -> Option<&'static str> {
+    let means = [
+        (sub.is_event_sub(), "it is an event sub-process"),
+        (sub.is_transaction(), "it is a transaction: what it completed is undone when it is cancelled"),
+        (sub.is_ad_hoc(), "it is ad-hoc: its steps start in any order"),
+        (sub.multi_instance().is_some() || sub.data.contains_key("multi_instance"), "it runs once per element of a collection"),
+        (sub.loop_spec().is_some() || sub.data.contains_key("loop"), "it runs in a loop"),
+        (sub.keeps_variables(), "it keeps its own variables"),
+        (
+            !sub.input_mapping().is_empty()
+                || !sub.output_mapping().is_empty()
+                || ["input", "output", "input_all", "output_all"].iter().any(|k| sub.data.contains_key(*k)),
+            "it maps variables in or out",
+        ),
+        (sub.for_compensation(), "it undoes another action (compensation)"),
+        (sub.data.contains_key("mandatory"), "it is a mandatory action: its results would have nothing to belong to"),
+        (sub.data.contains_key("progress"), "it carries a progress check for its loop"),
+        (sub.data.contains_key("requires"), "what it requires would no longer be checked"),
+    ];
+    means.into_iter().find(|(yes, _)| *yes).map(|(_, why)| why)
+}
+
+/// The checks of grouping, ungrouping and moving, for any change of the diagram that moves steps
+/// from one scope to another: an undo or a redo in the editor, a step dragged into a frame, a
+/// whole diagram sent by the API or an agent. Nothing is checked when no step changes scope.
+pub(crate) fn check_scope_changes(ctx: &Ctx, before: &Process, after: &Graph) -> Result<()> {
+    let g = &before.graph;
+    // Steps found in both diagrams whose scope is not the same (boundary events go with their action).
+    let moved: Vec<(&Node, &Node)> = g
+        .nodes
+        .iter()
+        .filter_map(|old| after.node(&old.id).map(|new| (old, new)))
+        .filter(|(old, new)| old.parent != new.parent && old.role() != Role::Boundary)
+        .collect();
+    // Frames taken away or turned into something else, whose steps stay.
+    let unframed: Vec<&Node> = g
+        .nodes
+        .iter()
+        .filter(|f| f.kind == "bpmn:subProcess" && after.node(&f.id).is_none_or(|n| n.kind != "bpmn:subProcess"))
+        .filter(|f| moved.iter().any(|(old, _)| old.parent.as_deref() == Some(f.id.as_str())))
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    for f in &unframed {
+        if let Some(why) = frame_meaning(f) {
+            return Err(refuse(format!("'{}' cannot lose its steps: {why}", f.label())));
+        }
+    }
+    for (old, new) in &moved {
+        if old.is_event_sub() {
+            return Err(refuse(format!("'{}' is started by its scope: moving it would change which", old.label())));
+        }
+        if old.kind == "bpmn:dataObject" && !old.data_str("variable").is_empty() {
+            return Err(refuse(format!("'{}' holds a variable of its scope: moving it would change who sees it", old.label())));
+        }
+        let moving = with_dependents(g, &BTreeSet::from([old.id.clone()]));
+        let scopes = [old.parent.clone(), new.parent.clone()];
+        refuse_if_compensation(g, &moving, &scopes)?;
+        refuse_if_compensation(after, &moving, &scopes)?;
+        refuse_if_occupied(ctx, before, &moving)?;
+    }
+    Ok(())
 }
 
 fn node_move(ctx: &Ctx, input: MoveInput) -> Result<Value> {

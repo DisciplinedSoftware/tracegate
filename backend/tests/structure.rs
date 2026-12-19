@@ -339,3 +339,118 @@ edges:
     let check = fails(&app, "node_group", json!({ "process_id": comp, "node_ids": ["check"] }));
     assert!(check.contains("compensates what completed in its scope"), "{check}");
 }
+
+/// The diagram with `id` put in scope `parent` (and the boundary events on it with it).
+fn reparent(graph: &Value, id: &str, parent: Option<&str>) -> Value {
+    let mut g = graph.clone();
+    for n in g["nodes"].as_array_mut().unwrap() {
+        if n["id"] == id || n["attached_to"] == id {
+            n["parent"] = parent.map(|p| json!(p)).unwrap_or(Value::Null);
+        }
+    }
+    g
+}
+
+fn graph_of(app: &App, p: &str) -> Value {
+    run(app, "process_get", json!({ "process_id": p }))["graph"].clone()
+}
+
+#[test]
+fn undo_and_redo_are_checked_as_grouping_is() {
+    // The editor's undo sends back a whole earlier diagram (process_update): a step changing scope
+    // that way is refused for the same reasons node_group, node_ungroup and node_move refuse it.
+    let (app, p) = setup();
+    let ungrouped = graph_of(&app, &p);
+    run(&app, "node_group", json!({ "process_id": p, "node_ids": ["a"], "id": "solo" }));
+    let grouped = graph_of(&app, &p);
+    run(&app, "node_ungroup", json!({ "process_id": p, "node_id": "solo" }));
+
+    // An item now stands in A: undoing the ungroup would move it into another scope under it.
+    let item = run(&app, "item_create", json!({ "process_id": p, "name": "here" }))["id"].as_str().unwrap().to_string();
+    let undo = fails(&app, "process_update", json!({ "process_id": p, "graph": grouped }));
+    assert!(undo.contains("item 'here' is in 'A'"), "{undo}");
+    assert_eq!(meaning(&graph_of(&app, &p)), meaning(&ungrouped), "a refused undo changes nothing");
+    // An edit that moves no step between scopes is not affected: the item stays where it is.
+    let mut renamed = graph_of(&app, &p);
+    renamed["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "c").unwrap()["name"] = json!("C again");
+    run(&app, "process_update", json!({ "process_id": p, "graph": renamed }));
+    // Once the item is gone, the same undo, and its redo, go through.
+    run(&app, "item_delete", json!({ "item_id": item }));
+    run(&app, "process_update", json!({ "process_id": p, "graph": grouped }));
+    run(&app, "process_update", json!({ "process_id": p, "graph": ungrouped }));
+    // A pinned item does not follow the live definition: it does not hold the undo back.
+    run(&app, "item_create", json!({ "process_id": p, "name": "pinned", "pin": true }));
+    run(&app, "process_update", json!({ "process_id": p, "graph": grouped }));
+
+    // Undoing the making of a frame that means something (here a transaction) would take its steps out.
+    let tx = run(
+        &app,
+        "process_create",
+        json!({ "source": r#"
+name: Booking
+nodes:
+  - { id: s, kind: "bpmn:startEvent" }
+  - { id: box, kind: "bpmn:subProcess", name: Box, data: { transaction: true } }
+  - { id: bs, kind: "bpmn:startEvent", parent: box }
+  - { id: t, kind: "bpmn:task", name: T, parent: box, data: { task_type: user } }
+  - { id: be, kind: "bpmn:endEvent", parent: box }
+  - { id: e, kind: "bpmn:endEvent" }
+edges:
+  - { from: s, to: box }
+  - { from: bs, to: t }
+  - { from: t, to: be }
+  - { from: box, to: e }
+"# }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut unframed = reparent(&graph_of(&app, &tx), "t", None);
+    unframed["nodes"].as_array_mut().unwrap().retain(|n| !["box", "bs", "be"].contains(&n["id"].as_str().unwrap()));
+    unframed["edges"].as_array_mut().unwrap().retain(|e| {
+        let ends = [e["source"].as_str().unwrap(), e["target"].as_str().unwrap()];
+        !ends.iter().any(|x| ["box", "bs", "be"].contains(x))
+    });
+    let lost = fails(&app, "process_update", json!({ "process_id": tx, "graph": unframed }));
+    assert!(lost.contains("'Box' cannot lose its steps") && lost.contains("transaction"), "{lost}");
+
+    // Compensation stays in its scope: neither the action that can be undone nor a step of the scope
+    // a compensation throw undoes may be moved into a frame by sending the diagram.
+    let comp = run(
+        &app,
+        "process_create",
+        json!({ "source": r#"
+name: Compensated
+nodes:
+  - { id: s, kind: "bpmn:startEvent" }
+  - { id: book, kind: "bpmn:task", name: Book, data: { task_type: user } }
+  - { id: undo_on, kind: "bpmn:boundaryEvent", attached_to: book, data: { event_type: compensation } }
+  - { id: cancel, kind: "bpmn:task", name: Cancel booking, data: { task_type: user, for_compensation: true } }
+  - { id: check, kind: "bpmn:task", name: Check, data: { task_type: user } }
+  - { id: undo_all, kind: "bpmn:intermediateEvent", name: Undo all, data: { event_type: compensation, throw: true } }
+  - { id: e, kind: "bpmn:endEvent" }
+  - { id: side, kind: "bpmn:subProcess", name: Side }
+  - { id: ss, kind: "bpmn:startEvent", parent: side }
+  - { id: se, kind: "bpmn:endEvent", parent: side }
+  - { id: holder, kind: "bpmn:dataObject", name: Holder, data: { variable: total } }
+edges:
+  - { from: s, to: book }
+  - { from: book, to: check }
+  - { from: check, to: undo_all }
+  - { from: undo_all, to: e }
+  - { kind: "bpmn:association", from: undo_on, to: cancel }
+  - { from: ss, to: se }
+"# }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let g = graph_of(&app, &comp);
+    let book = fails(&app, "process_update", json!({ "process_id": comp, "graph": reparent(&g, "book", Some("side")) }));
+    assert!(book.contains("takes part in compensation"), "{book}");
+    let check = fails(&app, "process_update", json!({ "process_id": comp, "graph": reparent(&g, "check", Some("side")) }));
+    assert!(check.contains("compensates what completed in its scope"), "{check}");
+    let holder = fails(&app, "process_update", json!({ "process_id": comp, "graph": reparent(&g, "holder", Some("side")) }));
+    assert!(holder.contains("holds a variable of its scope"), "{holder}");
+    assert_eq!(run(&app, "process_get", json!({ "process_id": comp }))["version"], 1, "nothing was saved");
+}
