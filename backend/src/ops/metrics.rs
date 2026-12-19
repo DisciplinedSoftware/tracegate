@@ -525,7 +525,7 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str) 
     // What it waits for at the moment of the report: the waits kept for it that were open then.
     for w in rows(
         ctx,
-        "SELECT id, kind, node_id, reason, started_at FROM waits WHERE item_id = ?1 AND ended_at IS NULL ORDER BY started_at, id",
+        "SELECT id, kind, node_id, reason, started_at, subject FROM waits WHERE item_id = ?1 AND ended_at IS NULL ORDER BY started_at, id",
         &[&item.id],
     )? {
         let key = match w[1].as_str() {
@@ -536,11 +536,12 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str) 
         };
         let node = text(&w[2]);
         let node_name = graph.node(&node).map(|n| n.label()).unwrap_or_else(|| node.clone());
-        t.add(
-            key,
-            json!({ "item_id": item.id, "wait_id": w[0], "node_id": node, "node_name": node_name, "reason": w[3], "since": w[4],
-                    "visit_path": latest_visit(&node) }),
-        );
+        let mut by = json!({ "item_id": item.id, "wait_id": w[0], "node_id": node, "node_name": node_name, "reason": w[3], "since": w[4],
+                             "visit_path": latest_visit(&node) });
+        if key == "waits.external" {
+            by["request_id"] = w[5].clone();
+        }
+        t.add(key, by);
     }
     Ok(())
 }

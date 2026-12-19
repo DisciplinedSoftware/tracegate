@@ -413,12 +413,18 @@ impl App {
         given: &str,
         source: &'static str,
     ) -> Result<Value> {
-        let mut store = {
+        let key = moment.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut kept = self.as_of_store.lock().map_err(|_| AppError::Internal("store lock poisoned".into()))?;
+        {
             let conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
             let read = conn.unchecked_transaction()?;
             crate::asof::check(&read, moment, given)?;
-            crate::asof::rebuild(&read, moment)?
-        };
+            if kept.as_ref().is_none_or(|(at, _)| *at != key) {
+                *kept = Some((key.clone(), crate::asof::rebuild(&read, moment)?));
+            }
+        }
+        let store = &mut kept.as_mut().expect("rebuilt").1;
+        // Not committed: whatever a report might write is not kept in the store of that moment.
         let tx = store.transaction()?;
         let ctx = Ctx {
             tx: &tx,

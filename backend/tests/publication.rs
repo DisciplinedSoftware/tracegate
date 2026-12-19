@@ -748,6 +748,7 @@ fn the_whole_audit_log_is_published_and_only_its_last_part_is_sent_again() {
     let (svc, desk, credential, _) = setup("audit");
     run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));
     let item = desk.item("busy");
+    let quiet = desk.item("quiet");
     // Every change is an audit entry of the process: far more than the 1,000 once published.
     for n in 0..2_500 {
         run(desk.app(), "item_update", json!({ "item_id": item, "variables": { "n": n } }));
@@ -808,6 +809,14 @@ fn the_whole_audit_log_is_published_and_only_its_last_part_is_sent_again() {
         assert!(!sent.contains(old), "a full audit record was sent again");
     }
     assert!(sent.contains(&second[last]), "the changed audit record was sent");
+    // A run that did not change publishes the same records: its gates and timeline say nothing of
+    // when they were read.
+    for record in [format!("item:{quiet}/gates"), format!("item:{quiet}/timeline")] {
+        let (one, two) = (digest(1, &record), digest(2, &record));
+        assert!(one.is_some(), "{record} is published");
+        assert_eq!(one, two, "{record} keeps its digest");
+        assert!(!sent.contains(&two.unwrap()), "{record} was sent again");
+    }
 }
 
 #[test]

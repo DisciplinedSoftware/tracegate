@@ -584,3 +584,39 @@ fn a_json_text_written_by_a_json_function_is_recorded_as_the_text_it_is() {
     let report = journal::verify_db(&path, &[]).unwrap();
     assert!(report.ok(), "{:#?}", report.problems);
 }
+
+#[test]
+fn a_long_text_kept_in_full_and_changed_is_found_and_refused() {
+    let app = App::temporary().unwrap();
+    let project = run(&app, "project_create", json!({ "name": "Long" }));
+    let notes = "n".repeat(6000);
+    let p = run(
+        &app,
+        "process_create",
+        json!({ "project_id": project["id"], "source": format!("name: Long\nnodes:\n  - {{ id: s, kind: \"bpmn:startEvent\", data: {{ notes: \"{notes}\" }} }}\n") }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let moment = tracegate::db::now();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // As it was: the report of then is made from the text kept in full.
+    run(&app, "report_process", json!({ "process_id": p["id"], "as_of": moment }));
+
+    // The kept text changed behind Tracegate's back: verify finds it, and no report is made from it.
+    let dir = tempdir();
+    let path = copy(&app, &dir);
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(conn.execute("UPDATE journal_texts SET text = replace(text, 'nnnn', 'mmmm')", []).unwrap(), 1);
+    drop(conn);
+    one(&verify_db(&path, &[]), "is not that text: it was changed");
+    {
+        let conn = app.db.lock().unwrap();
+        conn.execute_batch("DROP TRIGGER journal_texts_fixed; UPDATE journal_texts SET text = replace(text, 'nnnn', 'mmmm')")
+            .unwrap();
+    }
+    // (Another moment: the store of the first is kept as it was rebuilt.)
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let later = tracegate::db::now();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let refused = app.run("report_process", json!({ "process_id": p["id"], "as_of": later }), "cli").unwrap_err();
+    assert!(refused.to_string().contains("is not that text"), "{refused}");
+}

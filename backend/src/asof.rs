@@ -66,7 +66,13 @@ pub fn rebuild(live: &Connection, moment: chrono::DateTime<chrono::Utc>) -> Resu
     // Each journaled table: its rows by key, in the order they were made, as their last entry left them.
     let journaled: Vec<&str> = crate::journal::TABLES.iter().map(|(t, _)| *t).collect();
     let mut tables: HashMap<String, Replayed> = HashMap::new();
-    let mut stmt = live.prepare("SELECT kind, at, body FROM journal WHERE at <= ?1 AND kind LIKE '%.%' ORDER BY seq")?;
+    // Up to the first entry written after the moment, in the order written (should the clock have
+    // gone back, a later entry dated earlier is not taken).
+    let mut stmt = live.prepare(
+        "SELECT kind, at, body FROM journal
+          WHERE seq < COALESCE((SELECT MIN(seq) FROM journal WHERE at > ?1), 9223372036854775807) AND kind LIKE '%.%'
+          ORDER BY seq",
+    )?;
     let mut rows = stmt.query([&at])?;
     while let Some(r) = rows.next()? {
         let kind: String = r.get(0)?;

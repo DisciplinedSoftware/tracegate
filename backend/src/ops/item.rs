@@ -633,9 +633,7 @@ struct GatesInput {
 fn item_gates(ctx: &Ctx, input: GatesInput) -> Result<Value> {
     let item = db::load_item(ctx.tx, &input.item_id)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
-    let mut report = engine::gate_report(ctx, &item, &p.graph)?;
-    report["as_of"] = json!(crate::db::now());
-    Ok(report)
+    engine::gate_report(ctx, &item, &p.graph)
 }
 
 fn item_progress(ctx: &Ctx, input: ItemRef) -> Result<Value> {

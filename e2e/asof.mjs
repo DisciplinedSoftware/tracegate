@@ -71,6 +71,10 @@ await page.goto(`${base}/campaigns`);
 const totals = page.getByRole("definition").filter({ hasText: / completed · / });
 await totals.filter({ hasText: "1 completed · 1 in progress" }).waitFor();
 await page.getByLabel("As of").fill(local(moment));
+// Typed, not yet applied: still now.
+await sleep(600);
+assert.equal(await totals.filter({ hasText: "1 completed · 1 in progress" }).count(), 1);
+await page.getByLabel("As of").press("Enter");
 await totals.filter({ hasText: "0 completed · 1 in progress" }).waitFor();
 await page.getByRole("note").filter({ hasText: /^As it stood at .*rebuilt from the journal/ }).waitFor();
 assert.match(page.url(), /as_of=/);
@@ -87,12 +91,15 @@ await page.goto(`${base}/processes/${signOff.id}`);
 await page.getByRole("tab", { name: "Report" }).or(page.getByRole("button", { name: "Report", exact: true })).first().click();
 const items = page.locator(".tile").filter({ hasText: "Items" }).locator(".tile-value");
 await items.filter({ hasText: /^2$/ }).waitFor();
+// Applied when the field is left.
 await page.getByLabel("As of").fill(local(moment));
+await page.getByLabel("As of").evaluate((el) => el.blur());
 await items.filter({ hasText: /^1$/ }).waitFor();
 await page.screenshot({ path: `${shots}/asof-process.png`, fullPage: true });
 
 // A moment before the workspace was made is refused, and says why.
 await page.getByLabel("As of").fill("2001-01-01T00:00:00");
+await page.getByLabel("As of").press("Enter");
 await page.getByText(/before this workspace was made/).waitFor();
 
 assert.deepEqual(errors, []);

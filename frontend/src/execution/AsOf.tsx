@@ -1,5 +1,6 @@
 // The moment a report is of: now, or an earlier date and time, kept in the page's address (`as_of`)
 // so that a link to the report says when. An earlier moment is rebuilt from the journal.
+import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 /** The moment chosen on this page (RFC 3339), or undefined for now. */
@@ -27,6 +28,13 @@ function local(iso: string): string {
 }
 
 export function AsOfPicker({ asOf, onChange }: { asOf: string | undefined; onChange: (moment: string | undefined) => void }) {
+  // Applied when left or on Enter, not at each part of the date typed: an earlier moment is rebuilt.
+  const [draft, setDraft] = useState(asOf ? local(asOf) : "");
+  useEffect(() => setDraft(asOf ? local(asOf) : ""), [asOf]);
+  const apply = () => {
+    const moment = draft ? new Date(draft).toISOString() : undefined;
+    if (moment !== asOf && (moment === undefined || !Number.isNaN(Date.parse(moment)))) onChange(moment);
+  };
   return (
     <span className="as-of" style={{ display: "inline-flex", gap: 6, alignItems: "baseline", flexWrap: "wrap" }}>
       <label>
@@ -35,8 +43,12 @@ export function AsOfPicker({ asOf, onChange }: { asOf: string | undefined; onCha
           type="datetime-local"
           step={1}
           aria-label="As of"
-          value={asOf ? local(asOf) : ""}
-          onChange={(e) => onChange(e.target.value ? new Date(e.target.value).toISOString() : undefined)}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={apply}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") apply();
+          }}
         />
       </label>
       {asOf ? (

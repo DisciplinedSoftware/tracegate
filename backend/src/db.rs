@@ -650,6 +650,9 @@ pub struct App {
     pub evidence_roots: std::sync::RwLock<Vec<PathBuf>>,
     /// Held while a backup copies content: collection waits rather than remove what it copies.
     pub backup: Mutex<()>,
+    /// The store last rebuilt for a report as of an earlier moment, with that moment: the store of
+    /// a moment past does not change, so the next report of that moment is made on it again.
+    pub(crate) as_of_store: Mutex<Option<(String, Connection)>>,
     /// The workspace this store holds.
     pub workspace_id: String,
     /// How long a message nobody waits for is kept when its sender does not say (seconds).
@@ -842,6 +845,7 @@ impl App {
             blobs,
             evidence_roots: Default::default(),
             backup: Mutex::new(()),
+            as_of_store: Mutex::new(None),
             workspace_id: workspace_id.to_string(),
             message_ttl: 0.0,
             temporary,

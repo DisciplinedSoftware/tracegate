@@ -237,9 +237,17 @@ fn keep_texts(conn: &Connection, row: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The full text of a long text the journal keeps by its digest, when it was kept.
+/// The full text of a long text the journal keeps by its digest, when it was kept. A kept text
+/// that is not the one its digest names is refused.
 pub fn kept_text(conn: &Connection, sha256: &str) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT text FROM journal_texts WHERE sha256 = ?1", [sha256], |r| r.get(0)).optional()?)
+    let text: Option<String> =
+        conn.query_row("SELECT text FROM journal_texts WHERE sha256 = ?1", [sha256], |r| r.get(0)).optional()?;
+    match text {
+        Some(t) if sha256_hex(t.as_bytes()) != sha256 => {
+            Err(crate::error::AppError::Internal(format!("the long text kept as {sha256} is not that text: it was changed")))
+        }
+        other => Ok(other),
+    }
 }
 
 fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
@@ -925,6 +933,21 @@ pub fn verify_db(path: &Path, heads: &[Head]) -> Result<Report> {
     }
     for head in heads.iter().filter(|h| !projects.contains(&h.project_id)) {
         check_heads(&mut report, &head.project_id, &BTreeMap::new(), std::slice::from_ref(head));
+    }
+    // The long texts kept in full: each must be the text its digest names.
+    let has_texts: bool =
+        conn.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'journal_texts'", [], |r| {
+            r.get(0)
+        })?;
+    if has_texts {
+        let mut stmt = conn.prepare("SELECT sha256, text FROM journal_texts ORDER BY sha256")?;
+        let texts: Vec<(String, String)> =
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (digest, text) in texts {
+            if sha256_hex(text.as_bytes()) != digest {
+                report.problems.push(format!("the long text kept as {digest} is not that text: it was changed"));
+            }
+        }
     }
     // The state tables against the journal, over what it recorded of each row: a column added
     // since is not in older entries.

@@ -103,6 +103,8 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     let campaign = id(run(&app, "campaign_create", json!({ "project_id": project, "name": "Spring" })));
     let unit = id(run(&app, "process_create", json!({ "project_id": project, "source": UNIT.replace("CONTRACT", CONTRACT) })));
     let train_id = id(run(&app, "process_create", json!({ "project_id": project, "source": train("Check A") })));
+    let bench = id(run(&app, "process_create", json!({ "project_id": project, "source": BENCH })));
+    let batch = id(run(&app, "process_create", json!({ "project_id": project, "source": BATCH })));
     let mut items: Vec<String> = Vec::new();
     let mut taken: Vec<Taken> = Vec::new();
     // Every report, now; then the clock moves on before the next change (less than a lease).
@@ -114,11 +116,20 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
             ("report_process", json!({ "process_id": unit }), "generated_at"),
         ];
         for item in items {
-            reports.push(("item_gates", json!({ "item_id": item }), "as_of"));
+            reports.push(("item_gates", json!({ "item_id": item }), "-"));
         }
+        // A gate report does not say when it was made: it is of the campaign report's moment, as
+        // nothing changes in between.
+        let mut first = String::new();
         for (op, input, field) in reports {
             let output = run(app, op, input.clone());
-            let moment = output[field].as_str().unwrap_or_else(|| panic!("{op} says when: {output}")).to_string();
+            let moment = match output[field].as_str() {
+                Some(m) => m.to_string(),
+                None => first.clone(),
+            };
+            if first.is_empty() {
+                first = moment.clone();
+            }
             taken.push(Taken { op, input, output, moment });
         }
         advance_clock_for_tests(2.0);
@@ -196,8 +207,34 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     assert_eq!(gone["archived"], json!(r3), "{gone}");
     take(&app, &items);
 
+    // 7. Two runs need the bench: one has it, the other waits for its lock; a third waits for an
+    // answer from outside.
+    let b1 = id(run(&app, "item_create", json!({ "process_id": bench, "name": "b1" })));
+    let b2 = id(run(&app, "item_create", json!({ "process_id": bench, "name": "b2" })));
+    let a1 = id(run(&app, "item_create", json!({ "process_id": batch, "name": "a1" })));
+    let holder = run(&app, "job_claim", json!({ "worker": "plain" }))["job"].clone();
+    assert_eq!(holder["item"]["id"], json!(b1), "{holder}");
+    take(&app, &items);
+
+    // 8. The waits are over; r2, which had no result yet, is deleted for good.
+    run(&app, "job_complete", json!({ "job_id": holder["id"], "token": holder["token"], "exit_code": 0 }));
+    let next = run(&app, "job_claim", json!({ "worker": "plain" }))["job"].clone();
+    assert_eq!(next["item"]["id"], json!(b2), "{next}");
+    run(&app, "job_complete", json!({ "job_id": next["id"], "token": next["token"], "exit_code": 0 }));
+    let r = run(&app, "external_claim", json!({ "owner": "o", "types": ["batch"] }))["request"].clone();
+    run(
+        &app,
+        "external_submit",
+        json!({ "request_id": r["id"], "token": r["token"], "operation_id": r["operation_id"],
+                "result": { "tracegate_result": 1, "operation_id": r["operation_id"], "outcome": "done", "data": {}, "evidence": [] } }),
+    );
+    let gone = run(&app, "item_delete", json!({ "item_id": r2 }));
+    assert!(gone.get("archived").is_none(), "deleted, not archived: {gone}");
+    items.retain(|i| *i != r2);
+    take(&app, &items);
+
     // Made again now, each as of its moment: the same report.
-    assert!(taken.iter().map(|t| t.moment.clone()).collect::<std::collections::BTreeSet<_>>().len() >= 6);
+    assert!(taken.iter().map(|t| t.moment.clone()).collect::<std::collections::BTreeSet<_>>().len() >= 8);
     for t in &taken {
         let mut input = t.input.clone();
         input["as_of"] = json!(t.moment);
@@ -218,6 +255,19 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     assert_eq!(early["totals"]["counts"]["runs.total"], 1, "{}", early["totals"]["counts"]);
     let before_archive = run(&app, "report_campaign", json!({ "campaign_id": campaign, "as_of": at(4) }));
     assert_eq!(before_archive["totals"]["counts"]["runs.total"], 3 + 3, "r1, r3, r2 and the three units they called");
+    // The waits open at moment 7, over at 8; r2, deleted since, was there at 7.
+    let waiting = run(&app, "report_campaign", json!({ "project_id": project, "as_of": at(6) }));
+    let counts = &waiting["totals"]["counts"];
+    assert_eq!((counts["waits.locks"].as_i64(), counts["waits.external"].as_i64()), (Some(1), Some(1)), "{counts}");
+    let lock = &waiting["groups"].as_array().unwrap().iter().find(|g| g["key"]["process_id"] == json!(bench)).unwrap()["contributors"]
+        ["waits.locks"][0];
+    assert_eq!(lock["item_id"], json!(b2));
+    assert!(lock["reason"].as_str().unwrap().contains("name:bench is held (write)"), "{lock}");
+    assert!(waiting.to_string().contains(&format!("\"{r2}\"")), "r2 is in the report of then");
+    let over = run(&app, "report_campaign", json!({ "project_id": project, "as_of": at(7) }));
+    assert!(over["totals"]["counts"].get("waits.locks").is_none_or(|n| n == 0), "{}", over["totals"]["counts"]);
+    assert!(!over.to_string().contains(&format!("\"{r2}\"")), "r2 is gone from the report of now");
+    let _ = a1;
 
     // A moment before the workspace was made is refused; one still to come is now; a wrong one says so.
     let refused = app.run("report_campaign", json!({ "campaign_id": campaign, "as_of": "2001-01-01T00:00:00Z" }), "cli");
@@ -230,6 +280,28 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     let wrong = app.run("item_gates", json!({ "item_id": r1, "as_of": "yesterday" }), "cli");
     assert!(wrong.unwrap_err().to_string().contains("RFC 3339"));
 }
+
+const BENCH: &str = r#"
+name: Bench
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: work, kind: "bpmn:task", name: Use the bench, run: { command: ./work, resources: [{ key: "name:bench", mode: write }] } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: work }
+  - { from: work, to: end }
+"#;
+
+const BATCH: &str = r#"
+name: Batch
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: batch, kind: "bpmn:task", name: Run batch, data: { external: { type: batch, result: { version: 1, outcomes: { done: {} } } } } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: batch }
+  - { from: batch, to: end }
+"#;
 
 fn numbers(report: &Value) -> Value {
     json!({ "totals": report["totals"]["counts"], "groups": report["groups"].as_array().map(|g| g.len()) })
