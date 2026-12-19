@@ -2,7 +2,8 @@
 name = "tracegate-desktop"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The chats (tracegate-chat) need 1.94.1.
+rust-version = "1.94.1"
 license.workspace = true
 description = "The Tracegate desktop host: owns one workspace on this machine, runs its engine, workers and UI."
 
@@ -13,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 tracegate.workspace = true
 tracegate-types.workspace = true
+tracegate-chat.workspace = true
 anyhow = "1.0.105"
 axum = "0.8"
 clap = { version = "4.6.10", features = ["derive", "env"] }

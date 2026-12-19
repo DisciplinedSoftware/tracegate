@@ -107,7 +107,8 @@ enum Answer {
 /// A mark of the variables a condition was put to a worker with: an answer for other values is stale.
 fn fingerprint(vars: &Vars) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(Value::Object(vars.clone()).to_string().as_bytes());
+    // Canonical: the same variables give the same mark however their keys were built.
+    let digest = Sha256::digest(crate::snapshot::canonical(&Value::Object(vars.clone())).as_bytes());
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -2955,7 +2956,8 @@ fn map_decision_result(result: Value, how: &str) -> Value {
         one => vec![one.clone()],
     };
     let entry = |row: &Value| match row {
-        Value::Object(m) => m.values().next().cloned().unwrap_or(Value::Null),
+        // The entry of the first name, as when the result's names were always kept sorted.
+        Value::Object(m) => m.iter().min_by(|a, b| a.0.cmp(b.0)).map(|(_, v)| v.clone()).unwrap_or(Value::Null),
         other => other.clone(),
     };
     let object = |row: &Value| match row {

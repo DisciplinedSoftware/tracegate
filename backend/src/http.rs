@@ -31,6 +31,9 @@ pub struct HttpOptions {
     pub static_dir: Option<PathBuf>,
     /// The access token of this run: every API and MCP call must present it.
     pub token: String,
+    /// Routes the host adds under `/api` (the desktop's chats, at `/api/chat`): behind the same
+    /// guard and the same token as the rest, outside the operations.
+    pub mounted: Vec<(&'static str, Router)>,
 }
 
 pub const LOCAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -312,6 +315,9 @@ pub fn router(app: Arc<App>, options: HttpOptions) -> Router {
             other => panic!("operation {} has unsupported method {other}", op.name),
         };
         api = api.route(op.path, method_router);
+    }
+    for (path, routes) in options.mounted {
+        api = api.nest_service(path, routes);
     }
     let api = api
         .fallback(|| async { AppError::NotFound("no such API route; see /api/openapi.json".into()) })

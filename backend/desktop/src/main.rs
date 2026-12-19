@@ -67,13 +67,21 @@ struct DesktopArgs {
     /// Do not show the UI on start (for a start at login, or under a test).
     #[arg(long)]
     no_open: bool,
+    /// The GitHub Copilot CLI the Copilot chat runs. Default: `copilot` on PATH.
+    #[arg(long, env = "TRACEGATE_COPILOT")]
+    copilot: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// MCP on stdin/stdout for clients that start a program. It works through the Tracegate
     /// that runs this workspace, which must be started first.
-    Mcp,
+    Mcp {
+        /// Work as this conversation of the desktop's chat: each change waits for the person
+        /// there. Given by the desktop to the agent it starts (GitHub Copilot).
+        #[arg(long)]
+        chat: Option<String>,
+    },
     /// Add the example templates when they are missing. Needs the workspace not to be running.
     Seed,
     /// Print the OpenAPI description of the local REST API.
@@ -150,7 +158,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&tracegate::ops::openapi())?);
             Ok(())
         }
-        Some(Command::Mcp) => {
+        Some(Command::Mcp { chat }) => {
             let owner = OwnerClient::find(&data_dir).ok_or_else(|| {
                 anyhow::anyhow!(
                     "no Tracegate runs the workspace in {}: start Tracegate first, then connect again",
@@ -158,7 +166,14 @@ async fn main() -> anyhow::Result<()> {
                 )
             })?;
             tracing::info!("MCP on stdio, through the Tracegate at {}", owner.base);
-            tracegate::mcp::serve_stdio(Arc::new(owner)).await
+            match chat {
+                Some(session) => {
+                    let bridge = tracegate_chat::bridge::ChatBridge::find(&data_dir, &session)
+                        .ok_or_else(|| anyhow::anyhow!("no Tracegate runs the workspace in {}", data_dir.display()))?;
+                    tracegate::mcp::serve_stdio(Arc::new(bridge)).await
+                }
+                None => tracegate::mcp::serve_stdio(Arc::new(owner)).await,
+            }
         }
         Some(Command::Seed) => {
             let app = open_or_explain(&data_dir)?;
@@ -173,6 +188,21 @@ fn seed(app: &App) -> anyhow::Result<()> {
         tracing::info!("added example template '{name}'");
     }
     Ok(())
+}
+
+/// The authoring chats: Claude and GitHub Copilot, each usable when this user has signed in to it.
+/// They act through the public operations only, and ask the person before each change.
+fn chats(app: &Arc<App>, data_dir: &Path, args: &DesktopArgs) -> anyhow::Result<Arc<tracegate_chat::Chats>> {
+    use tracegate_chat::{claude::ClaudeProvider, copilot};
+    let mcp = copilot::McpCommand {
+        command: std::env::current_exe()?,
+        args: vec!["--data-dir".into(), data_dir.display().to_string(), "mcp".into()],
+    };
+    // Copilot works in an empty folder outside the workspace, one per conversation.
+    let scratch = std::env::temp_dir().join(format!("tracegate-copilot-{}", std::process::id()));
+    let copilot = copilot::CopilotProvider::new(args.copilot.clone(), mcp, scratch);
+    let runner: Arc<dyn tracegate::ops::Runner> = app.clone();
+    Ok(Arc::new(tracegate_chat::Chats::new(runner, vec![Arc::new(ClaudeProvider), Arc::new(copilot)])))
 }
 
 fn open_or_explain(data_dir: &Path) -> anyhow::Result<App> {
@@ -251,7 +281,9 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
         options.pools.join(", ")
     );
     let workers = worker::spawn(Arc::new(Client::local(app.clone())), options, args.workers, stop.clone());
-    let router = http::router(app.clone(), HttpOptions { static_dir, token: token.clone() });
+    let chats = chats(&app, &data_dir, &args)?;
+    let mounted = vec![("/chat", tracegate_chat::routes::router(chats.clone()))];
+    let router = http::router(app.clone(), HttpOptions { static_dir, token: token.clone(), mounted });
     owner::write_owner_info(
         &data_dir,
         &OwnerInfo {
@@ -311,6 +343,7 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
         served = axum::serve(listener, router).with_graceful_shutdown(stopped) => served?,
         _ = patience => tracing::info!("connections still open after 3 seconds were dropped"),
     }
+    chats.close_all();
     tracing::info!("stopping: running commands are ended and handed back");
     stop.store(true, Ordering::Relaxed);
     for t in workers {

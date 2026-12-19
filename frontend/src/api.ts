@@ -142,7 +142,10 @@ export interface DmnLogic {
 }
 
 export interface DecisionFileFull extends DecisionFile {
-  model: { decisions?: { id: string; name: string; logic: DmnLogic | null }[]; [more: string]: unknown };
+  model: {
+    decisions?: { id: string; name: string; logic: DmnLogic | null }[];
+    [more: string]: unknown;
+  };
   /** The XML as imported. */
   source: string;
 }
@@ -224,7 +227,15 @@ export interface Meta {
  * Who does the work of a state: a person, a worker (command), a timer, an event (a message, a signal or
  * a condition it waits for), another process (call activity), its inner steps (sub-process), or the engine.
  */
-export type Performer = "person" | "worker" | "timer" | "engine" | "event" | "process" | "steps" | "external";
+export type Performer =
+  | "person"
+  | "worker"
+  | "timer"
+  | "engine"
+  | "event"
+  | "process"
+  | "steps"
+  | "external";
 
 export interface Resolved {
   role: string;
@@ -286,7 +297,13 @@ export interface Dependency {
   name: string;
   available: boolean;
   detail: string;
-  needed_by: { process_id: string; process_name: string; node_id: string; node_name: string; what: string }[];
+  needed_by: {
+    process_id: string;
+    process_name: string;
+    node_id: string;
+    node_name: string;
+    what: string;
+  }[];
 }
 
 /** A campaign groups related runs of one project for reporting. */
@@ -405,7 +422,8 @@ export interface NodeTrack {
   interrupted: number;
 }
 
-export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type JobStatus =
+  "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 /** One piece of work the engine handed out for a state: a command for a worker, or a timer. */
 export interface Job {
@@ -428,7 +446,11 @@ export interface Job {
     script_file?: string;
     /** Timers: when it is due, and for a repeating one how often it fired. */
     due?: string;
-    cycle?: { repeat: number | null; every: number | { months: number; seconds: number } | { cron: string }; fired: number } | null;
+    cycle?: {
+      repeat: number | null;
+      every: number | { months: number; seconds: number } | { cron: string };
+      fired: number;
+    } | null;
     /** The job asks a worker for the conditions of the state's flows written in a scripting language. */
     conditions?: boolean;
     /** With `conditions`: the one condition is the state's own (`loop`, `completion`, `event:<part>`). */
@@ -509,7 +531,14 @@ export interface JobDetail extends Job {
   recovery_actions: RecoveryAction[];
 }
 
-export type RequestStatus = "pending" | "claimed" | "running" | "completed" | "withdrawn" | "cancel_requested" | "cancelled";
+export type RequestStatus =
+  | "pending"
+  | "claimed"
+  | "running"
+  | "completed"
+  | "withdrawn"
+  | "cancel_requested"
+  | "cancelled";
 
 /** The request of an external action. */
 export interface ExternalRequest {
@@ -552,8 +581,22 @@ export interface Snapshot {
   created_at: string;
   root: string;
   version: number;
-  processes: { process_id: string; name: string; version: number; current_version: number | null; digest: string; changed_since: boolean }[];
-  decisions: { decision_id: string; name: string; version: number; current_version: number | null; digest: string; changed_since: boolean }[];
+  processes: {
+    process_id: string;
+    name: string;
+    version: number;
+    current_version: number | null;
+    digest: string;
+    changed_since: boolean;
+  }[];
+  decisions: {
+    decision_id: string;
+    name: string;
+    version: number;
+    current_version: number | null;
+    digest: string;
+    changed_since: boolean;
+  }[];
   /** The diagram the item runs on. */
   graph: Graph;
 }
@@ -601,7 +644,12 @@ export interface AvailableAction {
   /** For an open ad-hoc sub-process: the inner steps that can be started. */
   steps: StepOption[];
   choose: "none" | "one" | "many";
-  outcomes: { edge_id: string; name: string; target_node_id: string; target_name: string }[];
+  outcomes: {
+    edge_id: string;
+    name: string;
+    target_node_id: string;
+    target_name: string;
+  }[];
   /** Who the state waits for. */
   performer: Performer;
   /** The work handed out for this state, if any. */
@@ -684,11 +732,24 @@ export interface ChildItem {
 export interface Delivery {
   delivered: boolean;
   received_by: Receiver | Receiver[] | null;
-  started: { item_id: string; item_name: string; process_id: string; process_name: string }[];
+  started: {
+    item_id: string;
+    item_name: string;
+    process_id: string;
+    process_name: string;
+  }[];
   /** A message nobody waited for was kept for as long as its `ttl` says. */
   kept?: boolean;
   /** Starts that need several events and have taken this one: how many of how many have come, for which key. */
-  remembered?: { process_id: string; process_name: string; node_id: string; node_name: string; key: string; arrived: number; of: number }[];
+  remembered?: {
+    process_id: string;
+    process_name: string;
+    node_id: string;
+    node_name: string;
+    key: string;
+    arrived: number;
+    of: number;
+  }[];
 }
 
 export interface Receiver {
@@ -800,7 +861,15 @@ export interface Doc {
 
 export interface HistoryEvent {
   at: string;
-  kind: "entered" | "started" | "closed" | "note" | "document" | "job" | "event" | "child";
+  kind:
+    | "entered"
+    | "started"
+    | "closed"
+    | "note"
+    | "document"
+    | "job"
+    | "event"
+    | "child";
   node_id: string | null;
   node_name: string | null;
   visit_id: string | null;
@@ -820,7 +889,13 @@ export interface StateRef {
   /** A protected command in doubt: unresolved or blocked. */
   recovery?: string | null;
   /** The request of an external action. */
-  request?: { status: RequestStatus; type: string; external_run_id: string | null; owner: string | null; recovery: string | null } | null;
+  request?: {
+    status: RequestStatus;
+    type: string;
+    external_run_id: string | null;
+    owner: string | null;
+    recovery: string | null;
+  } | null;
   /** The message or signal names the state listens for. */
   listens_for?: string[];
   /** The item a call activity sent out. */
@@ -875,7 +950,12 @@ export interface Overview {
 
 export interface ProcessReport {
   process: { id: string; name: string };
-  items: { total: number; not_started: number; in_progress: number; completed: number };
+  items: {
+    total: number;
+    not_started: number;
+    in_progress: number;
+    completed: number;
+  };
   nodes: {
     node_id: string;
     name: string;
@@ -896,6 +976,52 @@ export interface ProcessReport {
   };
   actual: { completed_items: number; average_lead_time_seconds: number | null };
 }
+
+/** A chat provider of the desktop, and whether this user can use it here. */
+export interface ChatProvider {
+  name: string;
+  title: string;
+  available: boolean;
+  detail: string;
+}
+
+export interface ChatSession {
+  id: string;
+  provider: string;
+  allow_changes: boolean;
+  busy: boolean;
+  events?: ChatEvent[];
+}
+
+/** What a conversation shows, in order (see the chat crate's `Event`). */
+export type ChatEvent =
+  | { type: "user"; text: string }
+  | { type: "text"; text: string }
+  | {
+      type: "tool_call";
+      id: string;
+      name: string;
+      input: unknown;
+      changes: boolean;
+    }
+  | {
+      type: "approval";
+      id: string;
+      call_id: string;
+      name: string;
+      input: unknown;
+    }
+  | { type: "decided"; id: string; allowed: boolean }
+  | {
+      type: "tool_result";
+      id: string;
+      name: string;
+      ok: boolean;
+      output: string;
+    }
+  | { type: "notice"; text: string }
+  | { type: "error"; message: string }
+  | { type: "done" };
 
 export type Format = "yaml" | "json" | "bpmn";
 
@@ -930,14 +1056,25 @@ async function parse<T>(response: Response): Promise<T> {
     /* not JSON: handled below */
   }
   if (!response.ok) {
-    const err = (body as { error?: { code?: string; message?: string } } | null)?.error;
-    if (response.status === 401 && !response.url.endsWith("/api/session")) unauthorized();
-    throw new ApiError(response.status, err?.code ?? "error", err?.message ?? `The server answered ${response.status}.`);
+    const err = (body as { error?: { code?: string; message?: string } } | null)
+      ?.error;
+    if (response.status === 401 && !response.url.endsWith("/api/session"))
+      unauthorized();
+    throw new ApiError(
+      response.status,
+      err?.code ?? "error",
+      err?.message ?? `The server answered ${response.status}.`,
+    );
   }
   return body as T;
 }
 
-async function call<T>(method: string, path: string, body?: unknown, query?: Query): Promise<T> {
+async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  query?: Query,
+): Promise<T> {
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(query ?? {})) {
     if (v !== undefined && v !== null) params.set(k, String(v));
@@ -947,11 +1084,16 @@ async function call<T>(method: string, path: string, body?: unknown, query?: Que
   try {
     response = await fetch(`/api${path}${qs}`, {
       method,
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      headers:
+        body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
-    throw new ApiError(0, "unreachable", "The Tracegate server cannot be reached.");
+    throw new ApiError(
+      0,
+      "unreachable",
+      "The Tracegate server cannot be reached.",
+    );
   }
   return parse<T>(response);
 }
@@ -964,21 +1106,55 @@ export interface Target {
 }
 
 export const api = {
+  chatProviders: () =>
+    call<{ providers: ChatProvider[] }>("GET", "/chat/providers").then(
+      (r) => r.providers,
+    ),
+  chatStart: (provider: string) =>
+    call<ChatSession>("POST", "/chat/sessions", { provider }),
+  chatSession: (id: string) => call<ChatSession>("GET", `/chat/sessions/${id}`),
+  chatSend: (id: string, text: string) =>
+    call<ChatSession>("POST", `/chat/sessions/${id}/messages`, { text }),
+  chatDecide: (id: string, approval: string, allow: boolean) =>
+    call<unknown>("POST", `/chat/sessions/${id}/approvals/${approval}`, {
+      allow,
+    }),
+  chatAllowChanges: (id: string, allow_changes: boolean) =>
+    call<ChatSession>("PATCH", `/chat/sessions/${id}`, { allow_changes }),
+  chatClose: (id: string) => call<null>("DELETE", `/chat/sessions/${id}`),
+  /** The conversation so far, then each event as it happens. */
+  chatEvents: (id: string) =>
+    new EventSource(`/api/chat/sessions/${id}/events`),
   meta: () => call<Meta>("GET", "/meta/kinds"),
 
-  projects: () => call<{ projects: Project[]; default_project_id: string }>("GET", "/projects"),
-  projectCreate: (name: string, description?: string) => call<Project>("POST", "/projects", { name, description }),
-  projectUpdate: (id: string, body: { name?: string; description?: string; archived?: boolean }) =>
-    call<Project>("PATCH", `/projects/${id}`, body),
+  projects: () =>
+    call<{ projects: Project[]; default_project_id: string }>(
+      "GET",
+      "/projects",
+    ),
+  projectCreate: (name: string, description?: string) =>
+    call<Project>("POST", "/projects", { name, description }),
+  projectUpdate: (
+    id: string,
+    body: { name?: string; description?: string; archived?: boolean },
+  ) => call<Project>("PATCH", `/projects/${id}`, body),
   campaigns: (projectId: string) =>
-    call<{ campaigns: Campaign[] }>("GET", `/projects/${projectId}/campaigns`).then((r) => r.campaigns),
-  campaignCreate: (projectId: string, name: string) => call<Campaign>("POST", `/projects/${projectId}/campaigns`, { name }),
+    call<{ campaigns: Campaign[] }>(
+      "GET",
+      `/projects/${projectId}/campaigns`,
+    ).then((r) => r.campaigns),
+  campaignCreate: (projectId: string, name: string) =>
+    call<Campaign>("POST", `/projects/${projectId}/campaigns`, { name }),
 
   /** Processes of one project (templates belong to none). */
-  processes: (kind: "process" | "template" | "all", projectId?: string | null) =>
-    call<{ processes: ProcessSummary[] }>("GET", "/processes", undefined, { kind, project_id: projectId ?? undefined }).then(
-      (r) => r.processes,
-    ),
+  processes: (
+    kind: "process" | "template" | "all",
+    projectId?: string | null,
+  ) =>
+    call<{ processes: ProcessSummary[] }>("GET", "/processes", undefined, {
+      kind,
+      project_id: projectId ?? undefined,
+    }).then((r) => r.processes),
   process: (id: string) => call<Process>("GET", `/processes/${id}`),
   processCreate: (body: {
     name?: string;
@@ -991,28 +1167,58 @@ export const api = {
   }) => call<Process>("POST", "/processes", body),
   processUpdate: (
     id: string,
-    body: { name?: string; description?: string; graph?: Graph; expected_version?: number; pin_items?: boolean },
+    body: {
+      name?: string;
+      description?: string;
+      graph?: Graph;
+      expected_version?: number;
+      pin_items?: boolean;
+    },
   ) => call<Process>("PATCH", `/processes/${id}`, body),
-  processDelete: (id: string, force: boolean) => call<unknown>("DELETE", `/processes/${id}`, undefined, { force }),
+  processDelete: (id: string, force: boolean) =>
+    call<unknown>("DELETE", `/processes/${id}`, undefined, { force }),
   processExport: (id: string, format: Format) =>
-    call<{ source: string; file_name: string; media_type: string; version: number }>(
-      "GET",
-      `/processes/${id}/source`,
-      undefined,
-      { format },
-    ),
-  processImport: (id: string, source: string, format: Format, expected_version?: number) =>
-    call<Process>("PUT", `/processes/${id}/source`, { source, format, expected_version }),
-  processLayout: (id: string) => call<Process>("POST", `/processes/${id}/layout`, {}),
-  processDrawing: (graph: Graph) => call<Drawing>("POST", "/drawing", { graph }),
+    call<{
+      source: string;
+      file_name: string;
+      media_type: string;
+      version: number;
+    }>("GET", `/processes/${id}/source`, undefined, { format }),
+  processImport: (
+    id: string,
+    source: string,
+    format: Format,
+    expected_version?: number,
+  ) =>
+    call<Process>("PUT", `/processes/${id}/source`, {
+      source,
+      format,
+      expected_version,
+    }),
+  processLayout: (id: string) =>
+    call<Process>("POST", `/processes/${id}/layout`, {}),
+  processDrawing: (graph: Graph) =>
+    call<Drawing>("POST", "/drawing", { graph }),
   templateFromProcess: (id: string, name?: string) =>
     call<Process>("POST", `/processes/${id}/template`, { name }),
-  processFromTemplate: (templateId: string, name: string, description?: string, projectId?: string | null) =>
-    call<Process>("POST", `/templates/${templateId}/processes`, { name, description, project_id: projectId ?? undefined }),
-  processReport: (id: string) => call<ProcessReport>("GET", `/reports/processes/${id}`),
+  processFromTemplate: (
+    templateId: string,
+    name: string,
+    description?: string,
+    projectId?: string | null,
+  ) =>
+    call<Process>("POST", `/templates/${templateId}/processes`, {
+      name,
+      description,
+      project_id: projectId ?? undefined,
+    }),
+  processReport: (id: string) =>
+    call<ProcessReport>("GET", `/reports/processes/${id}`),
 
   items: (processId?: string) =>
-    call<{ items: ItemRow[] }>("GET", "/items", undefined, { process_id: processId }).then((r) => r.items),
+    call<{ items: ItemRow[] }>("GET", "/items", undefined, {
+      process_id: processId,
+    }).then((r) => r.items),
   item: (id: string) => call<ItemView>("GET", `/items/${id}`),
   itemCreate: (body: {
     process_id: string;
@@ -1027,78 +1233,196 @@ export const api = {
     campaign_id?: string;
   }) => call<ItemView>("POST", "/items", body),
   /** `variables` are merged into the item's; a null value removes one. Waiting gates are decided again. */
-  itemUpdate: (id: string, body: { name?: string; description?: string; external_ref?: string; variables?: Variables; actor?: string }) =>
-    call<ItemView>("PATCH", `/items/${id}`, body),
+  itemUpdate: (
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      external_ref?: string;
+      variables?: Variables;
+      actor?: string;
+    },
+  ) => call<ItemView>("PATCH", `/items/${id}`, body),
   /** Lets the engine look at the item again, e.g. after the diagram was corrected. */
-  itemAdvance: (id: string, actor?: string) => call<ItemView>("POST", `/items/${id}/advance`, { actor }),
+  itemAdvance: (id: string, actor?: string) =>
+    call<ItemView>("POST", `/items/${id}/advance`, { actor }),
   itemDelete: (id: string) => call<unknown>("DELETE", `/items/${id}`),
   itemStart: (id: string) => call<ItemView>("POST", `/items/${id}/start`, {}),
   stateStart: (id: string, visitId: string, actor?: string) =>
-    call<ItemView>("POST", `/items/${id}/states/start`, { visit_id: visitId, actor }),
-  stateClose: (id: string, visitId: string, outcomes: string[], actor?: string, note?: string, variables?: Variables) =>
-    call<ItemView>("POST", `/items/${id}/states/close`, { visit_id: visitId, outcomes, actor, note, variables }),
+    call<ItemView>("POST", `/items/${id}/states/start`, {
+      visit_id: visitId,
+      actor,
+    }),
+  stateClose: (
+    id: string,
+    visitId: string,
+    outcomes: string[],
+    actor?: string,
+    note?: string,
+    variables?: Variables,
+  ) =>
+    call<ItemView>("POST", `/items/${id}/states/close`, {
+      visit_id: visitId,
+      outcomes,
+      actor,
+      note,
+      variables,
+    }),
   /** Fires a boundary event of an open state by hand: the item takes that event's path. */
-  boundaryTake: (id: string, visitId: string, boundaryId: string, actor?: string, note?: string) =>
-    call<ItemView>("POST", `/items/${id}/states/close`, { visit_id: visitId, outcome: boundaryId, actor, note }),
+  boundaryTake: (
+    id: string,
+    visitId: string,
+    boundaryId: string,
+    actor?: string,
+    note?: string,
+  ) =>
+    call<ItemView>("POST", `/items/${id}/states/close`, {
+      visit_id: visitId,
+      outcome: boundaryId,
+      actor,
+      note,
+    }),
   /** Starts one inner step of an open ad-hoc sub-process. */
   stepStart: (id: string, visitId: string, step: string, actor?: string) =>
-    call<ItemView>("POST", `/items/${id}/steps/start`, { step, visit_id: visitId, actor }),
-  decisions: () => call<{ decisions: DecisionFile[] }>("GET", "/decisions").then((r) => r.decisions),
+    call<ItemView>("POST", `/items/${id}/steps/start`, {
+      step,
+      visit_id: visitId,
+      actor,
+    }),
+  decisions: () =>
+    call<{ decisions: DecisionFile[] }>("GET", "/decisions").then(
+      (r) => r.decisions,
+    ),
   decision: (id: string) => call<DecisionFileFull>("GET", `/decisions/${id}`),
-  decisionImport: (source: string, name?: string) => call<DecisionFile>("POST", "/decisions", { source, name }),
+  decisionImport: (source: string, name?: string) =>
+    call<DecisionFile>("POST", "/decisions", { source, name }),
   decisionEvaluate: (id: string, decision: string, variables: Variables) =>
-    call<{ decision: { id: string; name: string }; result: unknown }>("POST", `/decisions/${id}/evaluate`, { decision, variables }),
+    call<{ decision: { id: string; name: string }; result: unknown }>(
+      "POST",
+      `/decisions/${id}/evaluate`,
+      { decision, variables },
+    ),
   decisionDelete: (id: string) => call<unknown>("DELETE", `/decisions/${id}`),
   /** Starts an event sub-process by hand, as if its start event had happened. */
-  eventSubStart: (id: string, eventSub: string, visitId: string | null, actor?: string) =>
-    call<ItemView>("POST", `/items/${id}/event-subs/start`, { event_sub: eventSub, visit_id: visitId ?? undefined, actor }),
-  messagePublish: (body: { name: string; key?: string; item_id?: string; variables?: Variables; item_name?: string; ttl?: string; actor?: string }) =>
-    call<Delivery>("POST", "/messages", body),
+  eventSubStart: (
+    id: string,
+    eventSub: string,
+    visitId: string | null,
+    actor?: string,
+  ) =>
+    call<ItemView>("POST", `/items/${id}/event-subs/start`, {
+      event_sub: eventSub,
+      visit_id: visitId ?? undefined,
+      actor,
+    }),
+  messagePublish: (body: {
+    name: string;
+    key?: string;
+    item_id?: string;
+    variables?: Variables;
+    item_name?: string;
+    ttl?: string;
+    actor?: string;
+  }) => call<Delivery>("POST", "/messages", body),
   /** Offers variables to the processes that start on a condition. */
-  conditionPublish: (body: { variables: Variables; item_name?: string; actor?: string }) =>
-    call<{ started: Delivery["started"] }>("POST", "/conditions", body),
-  signalPublish: (body: { name: string; variables?: Variables; actor?: string }) => call<Delivery>("POST", "/signals", body),
+  conditionPublish: (body: {
+    variables: Variables;
+    item_name?: string;
+    actor?: string;
+  }) => call<{ started: Delivery["started"] }>("POST", "/conditions", body),
+  signalPublish: (body: {
+    name: string;
+    variables?: Variables;
+    actor?: string;
+  }) => call<Delivery>("POST", "/signals", body),
   subscriptions: (itemId?: string) =>
-    call<{ subscriptions: Subscription[] }>("GET", "/subscriptions", undefined, { item_id: itemId }).then((r) => r.subscriptions),
+    call<{ subscriptions: Subscription[] }>(
+      "GET",
+      "/subscriptions",
+      undefined,
+      { item_id: itemId },
+    ).then((r) => r.subscriptions),
   itemHistory: (id: string) =>
-    call<{ visits: Visit[]; events: HistoryEvent[]; jobs: Job[]; subscriptions?: Subscription[]; children?: ChildItem[] }>("GET", `/items/${id}/history`),
+    call<{
+      visits: Visit[];
+      events: HistoryEvent[];
+      jobs: Job[];
+      subscriptions?: Subscription[];
+      children?: ChildItem[];
+    }>("GET", `/items/${id}/history`),
 
   job: (id: string) => call<JobDetail>("GET", `/jobs/${id}`),
-  jobReconcile: (id: string, body: ReconcileBody) => call<JobDetail>("POST", `/jobs/${id}/reconcile`, body),
-  externalRequest: (id: string) => call<ExternalRequestDetail>("GET", `/external-requests/${id}`),
+  jobReconcile: (id: string, body: ReconcileBody) =>
+    call<JobDetail>("POST", `/jobs/${id}/reconcile`, body),
+  externalRequest: (id: string) =>
+    call<ExternalRequestDetail>("GET", `/external-requests/${id}`),
   externalCancel: (id: string, actor: string, reason: string) =>
-    call<ExternalRequestDetail>("POST", `/external-requests/${id}/cancel`, { actor, reason }),
+    call<ExternalRequestDetail>("POST", `/external-requests/${id}/cancel`, {
+      actor,
+      reason,
+    }),
   externalReconcile: (id: string, body: ReconcileBody) =>
-    call<ExternalRequestDetail>("POST", `/external-requests/${id}/reconcile`, body),
-  jobRetry: (id: string, actor?: string) => call<{ job: Job }>("POST", `/jobs/${id}/retry`, { actor }),
-  jobCancel: (id: string, actor?: string) => call<{ job: Job }>("POST", `/jobs/${id}/cancel`, { actor }),
-  jobLogUrl: (job: Job) => (job.log_document_id ? `/api/documents/${job.log_document_id}/content` : null),
+    call<ExternalRequestDetail>(
+      "POST",
+      `/external-requests/${id}/reconcile`,
+      body,
+    ),
+  jobRetry: (id: string, actor?: string) =>
+    call<{ job: Job }>("POST", `/jobs/${id}/retry`, { actor }),
+  jobCancel: (id: string, actor?: string) =>
+    call<{ job: Job }>("POST", `/jobs/${id}/cancel`, { actor }),
+  jobLogUrl: (job: Job) =>
+    job.log_document_id
+      ? `/api/documents/${job.log_document_id}/content`
+      : null,
   workers: () => call<Workers>("GET", "/workers"),
   /** Exchanges the server's access token for a session cookie. */
-  session: (token: string) => call<{ ok: boolean }>("POST", "/session", { token }),
+  session: (token: string) =>
+    call<{ ok: boolean }>("POST", "/session", { token }),
 
-  notes: (t: Target) => call<{ notes: Note[] }>("GET", "/notes", undefined, { ...t }).then((r) => r.notes),
-  noteAdd: (t: Target, body: string, author?: string) => call<Note>("POST", "/notes", { ...t, body, author }),
+  notes: (t: Target) =>
+    call<{ notes: Note[] }>("GET", "/notes", undefined, { ...t }).then(
+      (r) => r.notes,
+    ),
+  noteAdd: (t: Target, body: string, author?: string) =>
+    call<Note>("POST", "/notes", { ...t, body, author }),
   noteDelete: (id: string) => call<unknown>("DELETE", `/notes/${id}`),
   documents: (t: Target) =>
-    call<{ documents: Doc[] }>("GET", "/documents", undefined, { ...t }).then((r) => r.documents),
+    call<{ documents: Doc[] }>("GET", "/documents", undefined, { ...t }).then(
+      (r) => r.documents,
+    ),
   documentAddLink: (t: Target, url: string, name?: string, author?: string) =>
-    call<Doc>("POST", "/documents", { ...t, url, name: name || undefined, author }),
+    call<Doc>("POST", "/documents", {
+      ...t,
+      url,
+      name: name || undefined,
+      author,
+    }),
   documentUpload: async (t: Target, file: File, author?: string) => {
     const form = new FormData();
     for (const [k, v] of Object.entries({ ...t, author })) {
       if (v) form.set(k, v);
     }
     form.set("file", file);
-    return parse<Doc>(await fetch("/api/documents/upload", { method: "POST", body: form }));
+    return parse<Doc>(
+      await fetch("/api/documents/upload", { method: "POST", body: form }),
+    );
   },
   documentDelete: (id: string) => call<unknown>("DELETE", `/documents/${id}`),
-  documentUrl: (doc: Doc) => (doc.kind === "link" ? (doc.url ?? "#") : `/api/documents/${doc.id}/content`),
+  documentUrl: (doc: Doc) =>
+    doc.kind === "link" ? (doc.url ?? "#") : `/api/documents/${doc.id}/content`,
 
   dependencies: (projectId?: string | null) =>
-    call<{ checked_at: string; unavailable: number; dependencies: Dependency[] }>("GET", "/reports/dependencies", undefined, {
+    call<{
+      checked_at: string;
+      unavailable: number;
+      dependencies: Dependency[];
+    }>("GET", "/reports/dependencies", undefined, {
       project_id: projectId ?? undefined,
     }),
   overview: (processId?: string, projectId?: string | null) =>
-    call<Overview>("GET", "/reports/overview", undefined, { process_id: processId, project_id: projectId ?? undefined }),
+    call<Overview>("GET", "/reports/overview", undefined, {
+      process_id: processId,
+      project_id: projectId ?? undefined,
+    }),
 };

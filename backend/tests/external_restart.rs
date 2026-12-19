@@ -23,7 +23,7 @@ impl Server {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app_router = router(app, HttpOptions { static_dir: None, token: TOKEN.into() });
+        let app_router = router(app, HttpOptions { static_dir: None, token: TOKEN.into(), mounted: vec![] });
         runtime.spawn(async move { axum::serve(listener, app_router).await });
         Server { runtime, base }
     }

@@ -19,7 +19,8 @@ use serde_json::Value;
 use crate::db::App;
 use crate::ops::{self, Runner};
 
-const INSTRUCTIONS: &str = "Tracegate maps processes and tracks items through them. \
+/// What an MCP client is told about Tracegate; the desktop's chats tell their models the same.
+pub const INSTRUCTIONS: &str = "Tracegate maps processes and tracks items through them. \
 A process is a diagram of nodes (actions, gates, events; BPMN 2.0 and VSM kinds can be mixed) joined by edges. \
 A template is a process definition used as a starting point. An item is the thing being tracked, e.g. one codebase being ported. \
 An item's stay in a node is a state: pending (waiting for a manual start), active, or closed. \

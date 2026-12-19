@@ -139,7 +139,13 @@ impl Value {
             Json::Number(n) => num(Number::from_json(n)),
             Json::String(s) => Value::Str(s.clone()),
             Json::Array(a) => Value::List(a.iter().map(Value::from_json).collect()),
-            Json::Object(m) => Value::Ctx(m.iter().map(|(k, v)| (k.clone(), Value::from_json(v))).collect()),
+            // Entries in the order of their names, whether or not serde_json keeps insertion
+            // order in this build (a dependency of the desktop turns its `preserve_order` on).
+            Json::Object(m) => {
+                let mut entries: Vec<(String, Value)> = m.iter().map(|(k, v)| (k.clone(), Value::from_json(v))).collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Value::Ctx(entries)
+            }
         }
     }
 

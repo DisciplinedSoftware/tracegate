@@ -24,7 +24,8 @@ BIN="$ROOT/backend/target/debug/tracegate"
 (cd "$ROOT/frontend" && { [ -d node_modules ] || npm install --no-fund --no-audit; } && npm run build --silent)
 (cd "$ROOT/e2e" && { [ -d node_modules/bpmn-js ] || npm install --no-fund --no-audit; })
 
-ARGS=(--data-dir "$WORK/data" --addr "127.0.0.1:$PORT" --ui "$ROOT/frontend/dist" --workers 1 --no-open)
+ARGS=(--data-dir "$WORK/data" --addr "127.0.0.1:$PORT" --ui "$ROOT/frontend/dist" --workers 1 --no-open
+      --copilot "$ROOT/e2e/fake-copilot.mjs")
 # How a check that crashes the desktop starts it again (desktop.mjs): the same program and arguments.
 export E2E_BIN="$BIN" E2E_DATA_DIR="$WORK/data"
 E2E_DESKTOP_ARGS=$(node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "${ARGS[@]}")
@@ -54,6 +55,7 @@ echo "== FEEL";  node feel/run.mjs "$ROOT/backend/target/debug/examples/feel_cli
 echo "== UI";    check ui.mjs
 echo "== MODELER"; check modeler.mjs
 echo "== PROJECTS"; check projects.mjs
+echo "== CHAT"; check chat.mjs
 echo "== TRAY"
 # On a session bus of its own: nothing shows up on the panel of whoever runs this.
 if command -v dbus-run-session >/dev/null && python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2>/dev/null; then

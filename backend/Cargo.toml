@@ -1,7 +1,7 @@
 [workspace]
-members = [".", "types", "desktop", "share"]
+members = [".", "types", "desktop", "share", "chat"]
 # A plain `cargo build` or `cargo test` covers every crate, the desktop program included.
-default-members = [".", "types", "desktop", "share"]
+default-members = [".", "types", "desktop", "share", "chat"]
 resolver = "3"
 
 [workspace.package]
@@ -13,6 +13,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 tracegate = { path = "." }
 tracegate-types = { path = "types" }
+tracegate-chat = { path = "chat" }
 
 [package]
 name = "tracegate"

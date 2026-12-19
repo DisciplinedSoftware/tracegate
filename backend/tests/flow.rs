@@ -59,7 +59,8 @@ fn every_operation_is_exposed_as_rest_route_and_mcp_tool() {
     assert_eq!(tools.len(), registry.len());
     // Building the router panics on conflicting or malformed routes.
     let app = std::sync::Arc::new(App::temporary().unwrap());
-    let _ = tracegate::http::router(app, tracegate::http::HttpOptions { static_dir: None, token: "t".repeat(32) });
+    let _ =
+        tracegate::http::router(app, tracegate::http::HttpOptions { static_dir: None, token: "t".repeat(32), mounted: vec![] });
 }
 
 #[test]

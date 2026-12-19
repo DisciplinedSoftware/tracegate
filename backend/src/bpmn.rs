@@ -1432,7 +1432,7 @@ fn tg_attrs(n: &Node, native: bool) -> String {
         let _ = write!(out, " tracegate:autoComplete=\"{a}\"");
     }
     if !n.data.is_empty() {
-        let _ = write!(out, " tracegate:data=\"{}\"", esc(&Value::Object(n.data.clone()).to_string()));
+        let _ = write!(out, " tracegate:data=\"{}\"", esc(&crate::snapshot::canonical(&Value::Object(n.data.clone()))));
     }
     if let Some(run) = &n.run {
         let _ = write!(out, " tracegate:run=\"{}\"", esc(&serde_json::to_string(run).unwrap_or_default()));
@@ -1683,12 +1683,10 @@ impl Export<'_> {
             let _ = write!(attrs, " messageRef=\"{id}\"");
         }
         let assignments = match n.data.get("set") {
-            Some(Value::Object(set)) if tag == "scriptTask" && !set.is_empty() => Some(
-                set.iter()
-                    .map(|(k, v)| format!("{k} = {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
+            // In the order the engine makes them (`Node::assignments`).
+            Some(Value::Object(set)) if tag == "scriptTask" && !set.is_empty() => {
+                Some(crate::model::by_name(set).iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join("\n"))
+            }
             _ => None,
         };
         // A script in another language is handed back as it came.
@@ -1848,7 +1846,7 @@ impl Export<'_> {
             let _ = write!(attrs, " tracegate:kind=\"{}\"", esc(&e.kind));
         }
         if !e.data.is_empty() {
-            let _ = write!(attrs, " tracegate:data=\"{}\"", esc(&Value::Object(e.data.clone()).to_string()));
+            let _ = write!(attrs, " tracegate:data=\"{}\"", esc(&crate::snapshot::canonical(&Value::Object(e.data.clone()))));
         }
         // `name` is not a BPMN attribute of associations, so their label travels in the extension namespace.
         let name_attr = match (e.name.is_empty(), tag) {
@@ -1969,7 +1967,7 @@ pub fn export(p: &Process) -> String {
         for e in g.edges.iter().filter(|e| is_message(e)) {
             let data = match e.data.is_empty() {
                 true => String::new(),
-                false => format!(" tracegate:data=\"{}\"", esc(&Value::Object(e.data.clone()).to_string())),
+                false => format!(" tracegate:data=\"{}\"", esc(&crate::snapshot::canonical(&Value::Object(e.data.clone())))),
             };
             let _ = writeln!(
                 out.x,

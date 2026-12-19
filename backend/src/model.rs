@@ -999,12 +999,11 @@ impl Node {
     pub fn for_compensation(&self) -> bool {
         self.data.get("for_compensation") == Some(&Value::Bool(true))
     }
-    /// Variables the engine sets itself when the state starts (a BPMN script task): name and expression.
+    /// Variables the engine sets itself when the state starts (a BPMN script task): name and
+    /// expression, in the order of their names.
     pub fn assignments(&self) -> Vec<(String, String)> {
         match self.data.get("set").filter(|_| self.role() == Role::Action && self.run().is_none()) {
-            Some(Value::Object(map)) => {
-                map.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect()
-            }
+            Some(Value::Object(map)) => by_name(map),
             _ => Vec::new(),
         }
     }
@@ -1020,9 +1019,7 @@ impl Node {
     }
     fn mapping(&self, key: &str) -> Vec<(String, String)> {
         match self.data.get(key).filter(|_| self.role() == Role::Action) {
-            Some(Value::Object(map)) => {
-                map.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect()
-            }
+            Some(Value::Object(map)) => by_name(map),
             _ => Vec::new(),
         }
     }
@@ -1988,4 +1985,15 @@ pub fn parse_duration_seconds(v: &Value) -> Option<f64> {
 /// Months and years have no fixed length: timers take them (`calendar::Span`), other durations do not.
 fn iso_duration_seconds(iso: &str) -> Option<f64> {
     Span::parse_iso(iso).filter(|s| s.months == 0).map(|s| s.seconds)
+}
+
+/// The entries of a JSON object as (name, text), in the order of their names. The order is part of
+/// what the engine does (assignments are made in it), so it is stated here rather than left to the
+/// map: a build in which serde_json keeps insertion order (its `preserve_order` feature, which a
+/// dependency of the desktop turns on) must behave as one that sorts.
+pub(crate) fn by_name(map: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> =
+        map.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
 }

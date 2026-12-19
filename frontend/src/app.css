@@ -92,7 +92,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 .actor input { width: 130px; }
 .project-switch { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); }
 .project-switch select { max-width: 200px; color: var(--text); }
-main { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+.body { flex: 1; min-height: 0; display: flex; }
+main { flex: 1; min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 
 /* ---------------------------------------------------------------- forms */
 input, select, textarea, button { font: inherit; color: inherit; }
@@ -621,3 +622,27 @@ ol.visits li { display: flex; gap: 8px; }
 .evidence-row > * { flex: 1 1 120px; min-width: 0; }
 .in-doubt-list { margin-top: 10px; }
 .in-doubt-list h4 { color: var(--danger); margin: 4px 0; }
+
+/* ----------------------------------------------------------------- chat */
+.chat-toggle { border: 1px solid var(--border-strong); background: var(--surface); border-radius: 7px; padding: 5px 11px; cursor: pointer; font-weight: 500; color: var(--muted); }
+.chat-toggle.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.chat-panel { flex: 0 0 380px; display: flex; flex-direction: column; min-height: 0; background: var(--surface); border-left: 1px solid var(--border); }
+.chat-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+.chat-start { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.chat-start label { display: flex; flex-direction: column; gap: 4px; font-weight: 500; font-size: 13px; }
+.chat-log { flex: 1; min-height: 0; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; }
+.chat-msg { white-space: pre-wrap; overflow-wrap: anywhere; padding: 7px 10px; border-radius: 9px; max-width: 92%; }
+.chat-msg.user { align-self: flex-end; background: var(--accent-soft); }
+.chat-msg.answer { align-self: flex-start; background: var(--surface-2); border: 1px solid var(--border); }
+.chat-call { font-size: 12.5px; border: 1px solid var(--border); border-radius: 7px; padding: 4px 8px; }
+.chat-call summary { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+.chat-call.failed { border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+.chat-call pre, .chat-approval pre { margin: 6px 0 2px; max-height: 180px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-approval { border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.chat-notice { font-size: 12.5px; color: var(--muted); font-style: italic; }
+.chat-error { background: var(--danger-soft); color: var(--danger); border-radius: 7px; padding: 6px 9px; font-size: 12.5px; margin: 0 12px; }
+.chat-log .chat-error { margin: 0; }
+.chat-compose { border-top: 1px solid var(--border); padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
+.chat-compose textarea { min-height: 64px; resize: vertical; }
+.chat-row { display: flex; align-items: center; gap: 7px; }
+.chat-check { display: flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted); }

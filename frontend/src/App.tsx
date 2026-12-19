@@ -8,6 +8,7 @@ import { Overview } from "./pages/Overview";
 import { ProcessPage } from "./pages/ProcessPage";
 import { Processes } from "./pages/Processes";
 import { ProjectProvider, ProjectSwitcher } from "./project";
+import { ChatPanel } from "./chat";
 import { ErrorBox, useActor } from "./util";
 
 /** Shown when this browser has no session of the running desktop: it was opened without the
@@ -42,13 +43,21 @@ function TokenPrompt({ onDone }: { onDone: () => void }) {
           }}
         >
           <p className="muted">
-            Tracegate answers only the browser it signed in. Open Tracegate again from its launcher (or run <code>tracegate</code>):
-            it opens this page signed in. Programs on this machine can use the access token of the current run, which is in{" "}
-            <code>owner.json</code> in the workspace folder.
+            Tracegate answers only the browser it signed in. Open Tracegate
+            again from its launcher (or run <code>tracegate</code>): it opens
+            this page signed in. Programs on this machine can use the access
+            token of the current run, which is in <code>owner.json</code> in the
+            workspace folder.
           </p>
           <label>
             Token
-            <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoFocus autoComplete="current-password" />
+            <input
+              type="password"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              autoFocus
+              autoComplete="current-password"
+            />
           </label>
           <ErrorBox error={error} />
           <footer>
@@ -66,7 +75,13 @@ export function App() {
   const [actor, setActor] = useActor();
   const client = useQueryClient();
   const [locked, setLocked] = useState(false);
+  const [chatShown, setChatShown] = useState(
+    () => localStorage.getItem("tracegate.chat.shown") === "yes",
+  );
   useEffect(() => onUnauthorized(() => setLocked(true)), []);
+  useEffect(() => {
+    localStorage.setItem("tracegate.chat.shown", chatShown ? "yes" : "no");
+  }, [chatShown]);
   return (
     <ProjectProvider>
       <div className="shell">
@@ -74,8 +89,19 @@ export function App() {
           <NavLink to="/" className="brand" aria-label="Tracegate home">
             <svg viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
               <rect width="32" height="32" rx="7" fill="var(--accent)" />
-              <path d="M5 16h7m8 0h7" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
-              <path d="M16 9l7 7-7 7-7-7z" fill="none" stroke="#fff" strokeWidth="2.6" strokeLinejoin="round" />
+              <path
+                d="M5 16h7m8 0h7"
+                stroke="#fff"
+                strokeWidth="2.6"
+                strokeLinecap="round"
+              />
+              <path
+                d="M16 9l7 7-7 7-7-7z"
+                fill="none"
+                stroke="#fff"
+                strokeWidth="2.6"
+                strokeLinejoin="round"
+              />
             </svg>
             Tracegate
           </NavLink>
@@ -88,22 +114,50 @@ export function App() {
             <NavLink to="/templates">Templates</NavLink>
             <NavLink to="/decisions">Decisions</NavLink>
           </nav>
-          <label className="actor" title="Recorded as the actor on the states you start or close and the notes and documents you add">
+          <button
+            className={chatShown ? "chat-toggle active" : "chat-toggle"}
+            aria-pressed={chatShown}
+            onClick={() => setChatShown(!chatShown)}
+            title="Author processes with Claude or GitHub Copilot"
+          >
+            Chat
+          </button>
+          <label
+            className="actor"
+            title="Recorded as the actor on the states you start or close and the notes and documents you add"
+          >
             <span>Acting as</span>
-            <input value={actor} onChange={(e) => setActor(e.target.value)} placeholder="your name" />
+            <input
+              value={actor}
+              onChange={(e) => setActor(e.target.value)}
+              placeholder="your name"
+            />
           </label>
         </header>
-        <main>
-          <Routes>
-            <Route path="/" element={<Overview />} />
-            <Route path="/processes" element={<Processes kind="process" />} />
-            <Route path="/templates" element={<Processes kind="template" />} />
-            <Route path="/processes/:processId" element={<ProcessPage />} />
-            <Route path="/decisions" element={<Decisions />} />
-            <Route path="/items/:itemId" element={<ItemPage />} />
-            <Route path="*" element={<div className="page"><h1>Page not found</h1></div>} />
-          </Routes>
-        </main>
+        <div className="body">
+          <main>
+            <Routes>
+              <Route path="/" element={<Overview />} />
+              <Route path="/processes" element={<Processes kind="process" />} />
+              <Route
+                path="/templates"
+                element={<Processes kind="template" />}
+              />
+              <Route path="/processes/:processId" element={<ProcessPage />} />
+              <Route path="/decisions" element={<Decisions />} />
+              <Route path="/items/:itemId" element={<ItemPage />} />
+              <Route
+                path="*"
+                element={
+                  <div className="page">
+                    <h1>Page not found</h1>
+                  </div>
+                }
+              />
+            </Routes>
+          </main>
+          {chatShown && <ChatPanel onHide={() => setChatShown(false)} />}
+        </div>
         {locked && (
           <TokenPrompt
             onDone={() => {
