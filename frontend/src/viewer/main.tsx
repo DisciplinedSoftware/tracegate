@@ -184,7 +184,7 @@ function needs(selected: Selection | null, index: IndexRecord | undefined): stri
   if (selected.kind !== "item") return [];
   const process = index.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id;
   // The states it went through are loaded when its history is opened, one scope at a time.
-  const item = ["state", "history", "gates", "progress", "documents", "notes", "jobs", "external", "attempts"].map((r) => `item:${selected.id}/${r}`);
+  const item = ["state", "history", "gates", "progress", "documents", "notes", "jobs", "external", "attempts", "locks"].map((r) => `item:${selected.id}/${r}`);
   return process ? [`process:${process}`, `process:${process}/drawing`, ...item] : item;
 }
 
@@ -536,6 +536,7 @@ function ProcessView({
   current,
   taken,
   marks,
+  onStep,
 }: {
   graph: unknown;
   drawing: unknown;
@@ -546,6 +547,8 @@ function ProcessView({
   taken?: Record<string, number>;
   /** What to say on a node, in words (also read out): mandatory, waiting, paused, a run, a request. */
   marks?: Record<string, string[]>;
+  /** Steps that open something when chosen (their runs and artifacts), with what they open. */
+  onStep?: { steps: Set<string>; open: (nodeId: string) => void };
 }) {
   const g = (graph as { graph?: { nodes: GNode[]; edges: GEdge[] }; name?: string } | undefined)?.graph;
   const lines = (drawing as { lines?: Record<string, [number, number][]> } | undefined)?.lines ?? {};
@@ -598,7 +601,7 @@ function ProcessView({
           const cls = `shape ${state}`;
           const label = n.name || n.id;
           const said = marks?.[n.id] ?? [];
-          return (
+          const shape = (
             <g key={n.id} aria-label={`${label}${state === "current" ? " (here now)" : state === "visited" ? " (passed)" : ""}`} aria-description={said.join("; ") || undefined}>
               {b.category === "event" ? (
                 <circle className={cls} cx={b.x + b.w / 2} cy={b.y + b.h / 2} r={Math.min(b.w, b.h) / 2} />
@@ -617,6 +620,26 @@ function ProcessView({
                 </text>
               ))}
             </g>
+          );
+          // A step with runs opens them (and what they produced) below the diagram.
+          if (!onStep?.steps.has(n.id)) return shape;
+          return (
+            <a
+              key={n.id}
+              className="step-link"
+              role="link"
+              tabIndex={0}
+              aria-label={`Runs of ${label}`}
+              onClick={() => onStep.open(n.id)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onStep.open(n.id);
+                }
+              }}
+            >
+              {shape}
+            </a>
           );
         })}
       </svg>
@@ -700,9 +723,11 @@ function ItemView(props: {
   const notes = record<{ notes?: Record<string, unknown>[] }>(`item:${id}/notes`)?.notes;
   const jobs = record<{ jobs?: Record<string, unknown>[] }>(`item:${id}/jobs`)?.jobs;
   const external = record<{ requests?: Record<string, unknown>[] }>(`item:${id}/external`)?.requests;
-  const attempts = record<{ attempts?: Record<string, unknown>[]; evidence?: Record<string, unknown>[]; receipts?: Record<string, unknown>[] }>(
+  const attempts = record<{ attempts?: AttemptRow[]; evidence?: (EvidenceRow & Record<string, unknown>)[]; receipts?: ReceiptRow[] }>(
     `item:${id}/attempts`,
   );
+  const locks = record<LocksRecord>(`item:${id}/locks`);
+  const note = record<PublicationNote>("publication");
   const visited = new Set(Object.entries(state?.tracking.nodes ?? {}).filter(([, t]) => t.visits > 0).map(([n]) => n));
   const current = new Set((state?.tracking.current ?? []).map((v) => v.node_id));
   // What each step says, in words: the same rule as the desktop's (stepMarks).
@@ -713,8 +738,11 @@ function ItemView(props: {
       loops: progress?.loops,
       jobs: state?.tracking.jobs,
       external: (external ?? []) as { node_id?: string; status?: string }[],
+      locks,
     }),
   );
+  const runs = attempts?.attempts ?? [];
+  const openRuns = (nodeId: string) => focusById(`attempts-${nodeId}`);
   if (!state) return <p className="muted">Loading…</p>;
   return (
     <div>
@@ -743,6 +771,7 @@ function ItemView(props: {
         current={current}
         taken={state.tracking.edges ?? {}}
         marks={marks}
+        onStep={{ steps: new Set(runs.map((a) => a.node_id)), open: openRuns }}
       />
       {(gates?.gates?.length ?? 0) > 0 && (
         <>
@@ -794,21 +823,20 @@ function ItemView(props: {
         rows={jobs}
         columns={[["node_name", "Step"], ["status", "Status"], ["attempt", "Attempt"], ["exit_code", "Exit code"], ["finished_at", "Finished"], ["error", "Error"]]}
       />
-      <Rows
-        label="Attempts"
-        rows={attempts?.attempts}
-        columns={[["job_id", "Run"], ["attempt", "Attempt"], ["status", "Status"], ["outcome", "Outcome"], ["exit_code", "Exit code"], ["started_at", "Started"], ["finished_at", "Finished"], ["diagnostic", "Diagnostic"]]}
+      <AttemptsByStep
+        attempts={runs}
+        evidence={attempts?.evidence ?? []}
+        entries={entries}
+        base={base}
+        note={note}
       />
+      <Locks locks={locks} />
       <Rows
         label="External requests"
         rows={external}
         columns={[["node_name", "Step"], ["type", "Type"], ["status", "Status"], ["outcome", "Outcome"], ["created_at", "Made"]]}
       />
-      <Rows
-        label="Receipts"
-        rows={attempts?.receipts}
-        columns={[["node_id", "Step"], ["outcome", "Outcome"], ["status", "Status"], ["accepted", "Accepted"], ["cause", "Cause"], ["created_at", "Made"]]}
-      />
+      <Receipts receipts={attempts?.receipts ?? []} attempts={runs} />
       {(attempts?.evidence?.length ?? 0) > 0 && (
         <>
           <h3>Result evidence</h3>
@@ -848,7 +876,9 @@ function ItemView(props: {
                   {d.name}
                 </a>
               ) : (
-                <span>{d.name} (not published)</span>
+                <span>
+                  {d.name} ({note?.too_large?.some((t) => t.sha256 === d.sha256) ? `over the ${size(note.max_file_bytes ?? 0)} limit, not published` : "not published"})
+                </span>
               )}{" "}
               {d.size != null && <span className="muted">{size(d.size)}</span>}
             </li>
@@ -856,6 +886,261 @@ function ItemView(props: {
         })}
       </ul>
     </div>
+  );
+}
+
+interface LocksRecord {
+  holds?: { node_id?: string; node_name: string; key: string; mode: string; amount: number; since: string; in_doubt: string }[];
+  waiting?: { node_id?: string; node_name: string; waits_for: string[]; since: string; position: number }[];
+  released?: { node_id?: string; node_name: string; key: string; mode: string; acquired_at: string; released_at: string; released_why: string }[];
+  as_of?: string;
+}
+
+interface PublicationNote {
+  taken_at: string;
+  withheld?: { name: string; sha256: string; reason?: string }[];
+  too_large?: { name: string; sha256: string; size: number }[];
+  max_file_bytes?: number;
+}
+
+interface AttemptRow {
+  attempt_id: string;
+  job_id: string;
+  attempt: number;
+  node_id: string;
+  node_name: string;
+  status: string;
+  outcome: string;
+  exit_code: number | null;
+  started_at: string;
+  finished_at: string | null;
+  diagnostic: string;
+}
+
+interface EvidenceRow {
+  id: string;
+  role: string;
+  name: string;
+  sha256: string | null;
+  size: number | null;
+  locator: string | null;
+  verified: string;
+  attempt_id: string | null;
+}
+
+interface ReceiptRow {
+  id: string;
+  node_id: string;
+  job_id: string | null;
+  outcome: string;
+  status: string;
+  accepted: number | boolean;
+  cause: string;
+  created_at: string;
+}
+
+/** Brings an element into view and gives it the focus (links inside the page: the address keeps its place). */
+function focusById(id: string) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.scrollIntoView({ block: "start" });
+  el.focus({ preventScroll: true });
+}
+
+/** A file a run produced: its bytes when published, else why not. */
+function Artifact({ e, entries, base, note }: { e: EvidenceRow; entries: Record<string, Entry>; base: string; note?: PublicationNote }) {
+  const sha = e.sha256 ?? "";
+  const label = e.name || e.locator || sha.slice(0, 12);
+  if (sha && entries[`blob:${sha}`])
+    return (
+      <a href={`/api/view/projects/${base}/blobs/${sha}`} download rel="noreferrer">
+        {label}
+      </a>
+    );
+  const why = note?.too_large?.some((t) => t.sha256 === sha)
+    ? `over the ${size(note.max_file_bytes ?? 0)} limit`
+    : note?.withheld?.some((w) => w.sha256 === sha)
+      ? "withheld"
+      : e.verified === "citation"
+        ? "cited, bytes not held"
+        : "not published";
+  return (
+    <span>
+      {label} <span className="muted">({why}{e.size != null ? `, ${size(e.size)}` : ""})</span>
+    </span>
+  );
+}
+
+/** Each step's runs, with what each attempt produced; the diagram's steps open their own. */
+function AttemptsByStep(props: { attempts: AttemptRow[]; evidence: EvidenceRow[]; entries: Record<string, Entry>; base: string; note?: PublicationNote }) {
+  if (!props.attempts.length) return null;
+  const steps = [...new Map(props.attempts.map((a) => [a.node_id, a.node_name || a.node_id])).entries()];
+  return (
+    <>
+      <h3>Runs and what they produced</h3>
+      {steps.map(([node, name]) => (
+        <section key={node} id={`attempts-${node}`} className="attempts-of-step" tabIndex={-1} aria-label={`Runs of ${name}`}>
+          <h4>{name}</h4>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Attempt</th>
+                <th>Status</th>
+                <th>Outcome</th>
+                <th>Exit code</th>
+                <th>Started</th>
+                <th>Finished</th>
+                <th>Produced</th>
+                <th>Diagnostic</th>
+              </tr>
+            </thead>
+            <tbody>
+              {props.attempts
+                .filter((a) => a.node_id === node)
+                .map((a) => {
+                  const made = props.evidence.filter((e) => e.attempt_id === a.attempt_id);
+                  return (
+                    <tr key={a.attempt_id} id={`attempt-${a.attempt_id}`} tabIndex={-1}>
+                      <td>
+                        {a.job_id} #{a.attempt}
+                      </td>
+                      <td>{a.status}</td>
+                      <td>{a.outcome}</td>
+                      <td>{a.exit_code ?? ""}</td>
+                      <td>{a.started_at}</td>
+                      <td>{a.finished_at ?? ""}</td>
+                      <td>
+                        {made.length === 0 ? (
+                          <span className="muted">nothing</span>
+                        ) : (
+                          <ul className="plain" aria-label={`Produced by attempt ${a.attempt}`}>
+                            {made.map((e) => (
+                              <li key={e.id}>
+                                {e.role}: <Artifact e={e} entries={props.entries} base={props.base} note={props.note} />
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </td>
+                      <td>{a.diagnostic}</td>
+                    </tr>
+                  );
+                })}
+            </tbody>
+          </table>
+        </section>
+      ))}
+    </>
+  );
+}
+
+/** Results kept for mandatory checks; each opens the run that made it. */
+function Receipts({ receipts, attempts }: { receipts: ReceiptRow[]; attempts: AttemptRow[] }) {
+  if (!receipts.length) return null;
+  return (
+    <>
+      <h3>Receipts</h3>
+      <table className="table" aria-label="Receipts">
+        <thead>
+          <tr>
+            <th>Step</th>
+            <th>Outcome</th>
+            <th>Status</th>
+            <th>Accepted</th>
+            <th>Cause</th>
+            <th>Made</th>
+            <th>Run</th>
+          </tr>
+        </thead>
+        <tbody>
+          {receipts.map((r) => {
+            // The last attempt of its run made it.
+            const made = attempts.filter((a) => a.job_id === r.job_id).at(-1);
+            return (
+              <tr key={r.id} className={r.status === "stale" ? "stale" : undefined}>
+                <td>{made?.node_name || r.node_id}</td>
+                <td>{r.outcome}</td>
+                <td>{r.status === "stale" ? "↻ stale" : r.status}</td>
+                <td>{r.accepted ? "yes" : "no"}</td>
+                <td>{r.cause}</td>
+                <td>{r.created_at}</td>
+                <td>
+                  {made ? (
+                    <button className="btn link" onClick={() => focusById(`attempt-${made.attempt_id}`)}>
+                      attempt {made.attempt}
+                    </button>
+                  ) : (
+                    <span className="muted">{r.job_id ?? "by hand"}</span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+/** The locks and capacity the item's work held and waited for when the revision was taken. */
+function Locks({ locks }: { locks?: LocksRecord }) {
+  const holds = locks?.holds ?? [];
+  const waiting = locks?.waiting ?? [];
+  const released = locks?.released ?? [];
+  if (!holds.length && !waiting.length && !released.length) return null;
+  return (
+    <>
+      <h3>Locks</h3>
+      <table className="table" aria-label="Locks">
+        <thead>
+          <tr>
+            <th>Step</th>
+            <th>Lock</th>
+            <th>State</th>
+            <th>From</th>
+            <th>To</th>
+            <th>Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          {holds.map((h) => (
+            <tr key={`h-${h.key}-${h.since}`}>
+              <td>{h.node_name}</td>
+              <td>
+                {h.key} ({h.mode})
+              </td>
+              <td>🔒 held</td>
+              <td>{h.since}</td>
+              <td />
+              <td>{h.in_doubt}</td>
+            </tr>
+          ))}
+          {waiting.map((w) => (
+            <tr key={`w-${w.node_name}-${w.since}`}>
+              <td>{w.node_name}</td>
+              <td />
+              <td>⏳ waiting (#{w.position})</td>
+              <td>{w.since}</td>
+              <td />
+              <td>{w.waits_for.join("; ")}</td>
+            </tr>
+          ))}
+          {released.map((r) => (
+            <tr key={`r-${r.key}-${r.acquired_at}`}>
+              <td>{r.node_name}</td>
+              <td>
+                {r.key} ({r.mode})
+              </td>
+              <td>released</td>
+              <td>{r.acquired_at}</td>
+              <td>{r.released_at}</td>
+              <td>{r.released_why}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {locks?.as_of && <p className="muted small">As of {locks.as_of}, when this revision was taken.</p>}
+    </>
   );
 }
 

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use tracegate_types::publication::{Entry, FORMAT, MANIFEST_VERSION, Manifest, canonical, sha256_hex};
 
@@ -134,6 +134,9 @@ impl Collector<'_> {
 
 /// How many audit entries one `process:<id>/audit:<n>` record holds.
 pub const AUDIT_CHUNK: usize = 500;
+
+/// The largest file whose bytes are published when the project has not said (10 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// The whole audit log of a process, oldest first, in records of `AUDIT_CHUNK` entries:
 /// `process:<id>/audit:<n>`, listed by `process:<id>/audit`. Entries are only ever added, so every
@@ -287,13 +290,33 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
             c.read_model("history", format!("item:{id}/external"), &name, "external_list", json!({ "item_id": id }));
             c.read_model("history", format!("item:{id}/notes"), &name, "note_list", json!({ "item_id": id }));
             c.read_model("history", format!("item:{id}/documents"), &name, "document_list", json!({ "item_id": id }));
-            let attempts = rows(
+            // Each attempt as it went, with the step it was for; its lease token is the worker's
+            // key to report, and is never published.
+            let mut attempts = rows(
                 ctx,
-                "SELECT * FROM job_attempts WHERE job_id IN (SELECT id FROM jobs WHERE item_id = ?1) ORDER BY rowid",
+                "SELECT a.*, j.node_id AS node_id, j.node_name AS node_name FROM job_attempts a JOIN jobs j ON j.id = a.job_id
+                  WHERE j.item_id = ?1 ORDER BY a.rowid",
                 &[&id],
             )?;
+            for a in &mut attempts {
+                if let Some(a) = a.as_object_mut() {
+                    a.remove("token");
+                }
+            }
             let evidence = rows(ctx, "SELECT * FROM evidence WHERE item_id = ?1 ORDER BY created_at, id", &[&id])?;
             let receipts = rows(ctx, "SELECT * FROM receipts WHERE item_id = ?1 ORDER BY rowid", &[&id])?;
+            // The locks and capacity it holds and waits for, as when the revision was taken, and
+            // those it held before.
+            let mut locks = crate::locks::status(ctx, Some(&id)).unwrap_or_else(|e| json!({ "unavailable": e.to_string() }));
+            locks["as_of"] = json!(at);
+            locks["released"] = json!(rows(
+                ctx,
+                "SELECT h.key, h.mode, h.amount, h.holder, h.holder_kind, h.node_name, h.acquired_at, h.released_at, h.released_why,
+                        COALESCE((SELECT node_id FROM jobs WHERE id = h.holder), (SELECT node_id FROM external_requests WHERE id = h.holder), '') AS node_id
+                   FROM holds h WHERE h.item_id = ?1 AND h.released_at IS NOT NULL ORDER BY h.acquired_at, h.id",
+                &[&id],
+            )?);
+            c.record("states", format!("item:{id}/locks"), &name, locks);
             c.record(
                 "history",
                 format!("item:{id}/attempts"),
@@ -371,7 +394,13 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
         &[&project_id],
     )?;
     let mut seen = BTreeSet::new();
-    let (mut review, mut withheld) = (Vec::new(), Vec::new());
+    let (mut review, mut withheld, mut too_large) = (Vec::new(), Vec::new(), Vec::new());
+    // Bytes are published only up to the project's limit, and only once checked.
+    let max_file_bytes: u64 = ctx
+        .tx
+        .query_row("SELECT max_file_bytes FROM sharing WHERE project_id = ?1", [&project_id], |r| r.get::<_, i64>(0))
+        .optional()?
+        .map_or(DEFAULT_MAX_FILE_BYTES, |v| v.max(0) as u64);
     for b in blobs {
         let sha = b["sha256"].as_str().unwrap_or("").to_string();
         if !seen.insert(sha.clone()) {
@@ -391,6 +420,10 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
                 "detail": "its bytes are not in the store; restore them or withhold it" }));
             continue;
         };
+        if size > max_file_bytes {
+            too_large.push(json!({ "sha256": sha, "name": name, "size": size }));
+            continue;
+        }
         let id = format!("blob:{sha}");
         let mut checked = false;
         if size <= scan::MAX_SCANNED {
@@ -425,6 +458,7 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
     let note = json!({
         "project_id": project_id, "revision": revision, "parent_revision": parent, "taken_at": at,
         "runtime_version": env!("CARGO_PKG_VERSION"), "withheld": withheld,
+        "max_file_bytes": max_file_bytes, "too_large": too_large,
     });
     c.record("project", "publication".into(), "This revision", note);
 

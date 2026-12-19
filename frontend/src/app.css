@@ -760,3 +760,6 @@ ul.plain { padding-left: 18px; margin: 4px 0; }
 .swatch.not-taken { border: none; border-top: 2px dashed #b6bcc8; border-radius: 0; height: 0; margin-top: 6px; }
 .badge.mark { background: var(--warn-soft, #fff4e5); color: var(--ink, #1d2939); }
 .badge.mark-mandatory { background: color-mix(in srgb, var(--accent) 12%, white); }
+.badge.mark-stale { background: #fdecea; }
+/* The viewer: a step's runs, linked from the diagram. */
+.attempts-of-step:target { outline: 2px solid var(--accent); outline-offset: 2px; }

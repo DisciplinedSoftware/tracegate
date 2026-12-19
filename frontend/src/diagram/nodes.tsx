@@ -6,6 +6,9 @@ import { hang, nameStyle } from "./drawing";
 import { Icon, Spinner } from "../util";
 import { eventType, isMultiple, listensFor, scriptOf, severalText, subFlavour, throws, timerText } from "./performer";
 
+/** The sign each kind of step mark wears as a badge. */
+const BADGE_SIGN: Record<string, string> = { mandatory: "⚑", stale: "↻", lock: "🔒", paused: "⏸", request: "↗", waiting: "⏳", run: "⚙" };
+
 export type Mode = "edit" | "track";
 
 export type TgNodeData = {
@@ -717,13 +720,13 @@ export const TgNodeView = memo(function TgNodeView({ data, selected }: NodeProps
             <Icon name="stop" size={10} />
           </Badge>
         )}
-        {/* What the other badges do not say already: a mandatory check, a paused loop, a request outside. */}
+        {/* What the other badges do not say already: a mandatory check, a stale result, a lock, a paused loop, a request outside. */}
         {mode === "track" &&
           (data.marks ?? [])
-            .filter((m) => m.kind === "mandatory" || m.kind === "paused" || m.kind === "request")
+            .filter((m) => ["mandatory", "stale", "lock", "paused", "request"].includes(m.kind))
             .map((m) => (
               <Badge key={m.text} className={`mark mark-${m.kind}`} title={m.text}>
-                {m.kind === "mandatory" ? "⚑" : m.kind === "paused" ? "⏸" : "↗"} {m.short}
+                {BADGE_SIGN[m.kind]} {m.short}
               </Badge>
             ))}
         {state === "armed" && (

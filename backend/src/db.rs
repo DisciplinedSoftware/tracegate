@@ -527,6 +527,9 @@ CREATE TABLE IF NOT EXISTS sharing (
     auto            INTEGER NOT NULL DEFAULT 0,
     -- Nothing is sent while paused; what is queued stays queued.
     paused          INTEGER NOT NULL DEFAULT 0,
+    -- The largest file (document or evidence) whose bytes are published; a larger one is listed,
+    -- not sent.
+    max_file_bytes  INTEGER NOT NULL DEFAULT 10485760,
     -- What the service was last seen to show, and when a revision was last acknowledged.
     server_head     INTEGER,
     -- The highest revision the service ever showed: a new one always goes after it.
@@ -783,6 +786,7 @@ impl App {
             ("items", "archived_at", "TEXT"),
             ("processes", "archived_at", "TEXT"),
             ("external_requests", "claims", "TEXT NOT NULL DEFAULT '{}'"),
+            ("sharing", "max_file_bytes", "INTEGER NOT NULL DEFAULT 10485760"),
         ] {
             let has: bool = conn.query_row(
                 &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),

@@ -8,7 +8,7 @@ import { ErrorBox, Icon, ago, useActor } from "../util";
 export function ResourcesPanel() {
   const qc = useQueryClient();
   const [actor] = useActor();
-  const status = useQuery({ queryKey: ["resources"], queryFn: api.resourceStatus, refetchInterval: 5_000 });
+  const status = useQuery({ queryKey: ["resources"], queryFn: () => api.resourceStatus(), refetchInterval: 5_000 });
   const [releasing, setReleasing] = useState<ResourceHold | null>(null);
   const [reason, setReason] = useState("");
   const [pool, setPool] = useState({ name: "", slots: "" });

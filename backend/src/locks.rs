@@ -215,18 +215,20 @@ pub struct Candidate {
     pub node_name: String,
     pub created_at: String,
     pub operation_id: Option<String>,
+    /// The step the work is for.
+    pub node_id: String,
 }
 
 /// Everything waiting, oldest first: queued commands and pending external requests together.
 pub fn queue(ctx: &Ctx) -> Result<Vec<Candidate>> {
     let mut stmt = ctx.tx.prepare(
         "SELECT 'job', j.id, j.pool, j.requires, COALESCE(json_extract(j.spec, '$.claims'), '{}'), j.item_id, i.name, j.node_name,
-                j.created_at, j.operation_id, j.rowid
+                j.created_at, j.operation_id, j.rowid, j.node_id
            FROM jobs j JOIN items i ON i.id = j.item_id
           WHERE j.status = 'queued' AND j.kind = 'command'
          UNION ALL
          SELECT 'request', r.id, r.pool, json_array(r.type), r.claims, r.item_id, i.name, r.node_name, r.created_at, r.operation_id,
-                r.rowid
+                r.rowid, r.node_id
            FROM external_requests r JOIN items i ON i.id = r.item_id
           WHERE r.status = 'pending'
          ORDER BY 9, 11",
@@ -246,6 +248,7 @@ pub fn queue(ctx: &Ctx) -> Result<Vec<Candidate>> {
             node_name: r.get(7)?,
             created_at: r.get(8)?,
             operation_id: r.get(9)?,
+            node_id: r.get(11)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -645,14 +648,14 @@ pub fn status(ctx: &Ctx, item_id: Option<&str>) -> Result<Value> {
             continue;
         }
         waiting.push(json!({
-            "kind": c.kind, "id": c.id, "item_id": c.item_id, "item_name": c.item_name, "node_name": c.node_name,
+            "kind": c.kind, "id": c.id, "item_id": c.item_id, "item_name": c.item_name, "node_id": c.node_id, "node_name": c.node_name,
             "position": position, "since": c.created_at, "claims": c.claims,
             "waits_for": blockers.iter().map(|(why, _)| why.clone()).collect::<Vec<_>>(),
         }));
     }
     let mut stmt = ctx.tx.prepare(
         "SELECT h.id, h.holder, h.holder_kind, h.operation_id, h.generation, h.item_id, COALESCE(i.name, ''), h.node_name, h.key,
-                h.mode, h.amount, h.in_doubt, h.acquired_at
+                h.mode, h.amount, h.in_doubt, h.acquired_at, COALESCE((SELECT node_id FROM jobs WHERE id = h.holder), (SELECT node_id FROM external_requests WHERE id = h.holder), '')
            FROM holds h LEFT JOIN items i ON i.id = h.item_id
           WHERE h.released_at IS NULL AND (?1 IS NULL OR h.item_id = ?1) ORDER BY h.key, h.acquired_at",
     )?;
@@ -663,7 +666,7 @@ pub fn status(ctx: &Ctx, item_id: Option<&str>) -> Result<Value> {
                 "operation_id": r.get::<_, Option<String>>(3)?, "generation": r.get::<_, i64>(4)?,
                 "item_id": r.get::<_, String>(5)?, "item_name": r.get::<_, String>(6)?, "node_name": r.get::<_, String>(7)?,
                 "key": r.get::<_, String>(8)?, "mode": r.get::<_, String>(9)?, "amount": r.get::<_, i64>(10)?,
-                "in_doubt": r.get::<_, String>(11)?, "since": r.get::<_, String>(12)?,
+                "in_doubt": r.get::<_, String>(11)?, "since": r.get::<_, String>(12)?, "node_id": r.get::<_, String>(13)?,
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;

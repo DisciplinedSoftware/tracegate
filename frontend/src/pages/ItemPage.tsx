@@ -42,6 +42,14 @@ export function ItemPage() {
     queryFn: () => api.itemProgress(itemId),
     enabled: !!item.data,
   });
+  // The locks its work holds and waits for, for the marks on the diagram. Another item letting go
+  // of a lock does not change this one, so it is asked again now and then while it runs.
+  const locks = useQuery({
+    queryKey: ["resources", itemId, item.data?.updated_at],
+    queryFn: () => api.resourceStatus(itemId),
+    enabled: !!item.data,
+    refetchInterval: item.data?.status === "in_progress" ? 5000 : false,
+  });
   const [selection, setSelection] = useState<Selection | null>(null);
   // `?visit=` links to one state of the item: the path of states from the top level to it.
   const [params, setParams] = useSearchParams();
@@ -152,7 +160,14 @@ export function ItemPage() {
             attachments={it.attachments}
             selection={selection}
             onSelect={setSelection}
-            marks={stepMarks({ gates: it.gates?.gates, waiting: t.waiting, loops: progress.data?.loops, jobs: t.jobs, external: it.external_requests })}
+            marks={stepMarks({
+              gates: it.gates?.gates,
+              waiting: t.waiting,
+              loops: progress.data?.loops,
+              jobs: t.jobs,
+              external: it.external_requests,
+              locks: locks.data,
+            })}
           />
           <div className="legend" aria-label="Legend">
             <span><i className="swatch current" /> current state</span>
@@ -161,7 +176,7 @@ export function ItemPage() {
             <span><i className="swatch done" /> traversed path</span>
             <span><i className="swatch todo" /> not reached</span>
             <span><i className="swatch not-taken" /> flow not taken</span>
-            <span>⚑ mandatory check · ⏸ loop paused · ↗ request outside</span>
+            <span>⚑ mandatory check · ↻ stale result · 🔒 lock held or waited for · ⏸ loop paused · ↗ request outside</span>
             <span><Icon name="person" size={12} /> done by a person</span>
             <span><Icon name="gear" size={12} /> run by a worker</span>
             <span><Icon name="external" size={12} /> done outside</span>

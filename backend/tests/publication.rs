@@ -773,3 +773,57 @@ fn the_whole_audit_log_is_published_and_only_its_last_part_is_sent_again() {
     }
     assert!(sent.contains(&second[last]), "the changed audit record was sent");
 }
+
+#[test]
+fn a_revision_shows_locks_and_attempts_by_step_and_bytes_only_under_the_limit() {
+    let (svc, desk, credential, _) = setup("locks");
+    run(desk.app(), "share_configure", json!({ "project_id": desk.project, "service_url": svc.base, "credential": credential }));
+    let source = "name: Edit\nnodes:\n  - { id: start, kind: \"bpmn:startEvent\" }\n  - { id: work, kind: \"bpmn:task\", name: Edit it, run: { command: ./work, resources: [{ key: \"name:repo\", mode: write }] } }\n  - { id: end, kind: \"bpmn:endEvent\" }\nedges:\n  - { from: start, to: work }\n  - { from: work, to: end }\n";
+    let p = run(desk.app(), "process_create", json!({ "source": source, "project_id": desk.project }))["id"].as_str().unwrap().to_string();
+    let item = |name: &str| run(desk.app(), "item_create", json!({ "process_id": p, "name": name }))["id"].as_str().unwrap().to_string();
+    let (a, b) = (item("a"), item("b"));
+    // a holds the lock while it runs; b waits for it.
+    let job = run(desk.app(), "job_claim", json!({ "worker": "w" }))["job"].clone();
+    assert_eq!(job["item"]["name"], "a");
+    assert!(run(desk.app(), "job_claim", json!({ "worker": "w" }))["job"].is_null());
+    // Bytes are published up to the project's limit; a larger file is listed, not sent, and does
+    // not hold publication back.
+    let small = desk.document(&a, "small.txt", &content(1, 2_000));
+    let large = desk.document(&a, "large.txt", &content(2, 30_000));
+    assert_eq!(desk.status()["max_file_bytes"], json!(tracegate::publish::build::DEFAULT_MAX_FILE_BYTES));
+    fails(desk.app(), "share_file_limit", json!({ "project_id": desk.project, "max_bytes": 2u64 << 30 }));
+    run(desk.app(), "share_file_limit", json!({ "project_id": desk.project, "max_bytes": 10_000 }));
+    desk.publish_now();
+    assert_eq!(desk.step(send::now()).committed.len(), 1);
+    let link = run(desk.app(), "share_link_create", json!({ "project_id": desk.project, "label": "auditor" }));
+    let viewer = svc.viewer(link["address"].as_str().unwrap());
+    let project = desk.project.clone();
+
+    let locks = viewer.record(&project, 1, &format!("item:{a}/locks"));
+    assert_eq!(locks["holds"][0]["node_id"], "work", "{locks}");
+    assert_eq!(locks["holds"][0]["key"], "name:repo");
+    assert!(locks["as_of"].is_string());
+    let waits = viewer.record(&project, 1, &format!("item:{b}/locks"));
+    assert_eq!(waits["waiting"][0]["node_id"], "work", "{waits}");
+    assert!(waits["waiting"][0]["waits_for"][0].as_str().unwrap().contains("name:repo is held (write) by 'Edit it' of 'a'"), "{waits}");
+    let attempts = viewer.record(&project, 1, &format!("item:{a}/attempts"));
+    let attempt = &attempts["attempts"][0];
+    assert_eq!((attempt["node_id"].as_str(), attempt["status"].as_str()), (Some("work"), Some("running")), "{attempts}");
+    assert!(attempt.get("token").is_none(), "the worker's lease token is never published: {attempt}");
+
+    let note = viewer.record(&project, 1, "publication");
+    assert_eq!(note["max_file_bytes"], 10_000);
+    assert_eq!(note["too_large"][0]["sha256"], json!(large), "{note}");
+    assert_eq!(viewer.get(&format!("{project}/revisions/1/blobs/{small}")).0, 200);
+    assert_eq!(viewer.get(&format!("{project}/revisions/1/blobs/{large}")).0, 404);
+
+    // a is done: its lock is history, and b holds it now.
+    run(desk.app(), "job_complete", json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0 }));
+    assert_eq!(run(desk.app(), "job_claim", json!({ "worker": "w" }))["job"]["item"]["name"], "b");
+    desk.publish_now();
+    assert_eq!(desk.step(send::now()).committed.len(), 1);
+    let locks = viewer.record(&project, 2, &format!("item:{a}/locks"));
+    assert_eq!(locks["holds"], json!([]));
+    assert_eq!((locks["released"][0]["node_id"].as_str(), locks["released"][0]["key"].as_str()), (Some("work"), Some("name:repo")), "{locks}");
+    assert_eq!(viewer.record(&project, 2, &format!("item:{b}/locks"))["holds"][0]["node_id"], "work");
+}

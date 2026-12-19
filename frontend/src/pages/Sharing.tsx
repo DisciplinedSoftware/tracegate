@@ -105,6 +105,8 @@ function Shared({ projectId }: { projectId: string }) {
   const auto = useMutation({ mutationFn: (on: boolean) => api.shareAuto(projectId, on), onSuccess: refresh });
   const pause = useMutation({ mutationFn: (on: boolean) => api.sharePause(projectId, on), onSuccess: refresh });
   const stop = useMutation({ mutationFn: () => api.shareStop(projectId), onSuccess: refresh });
+  const limit = useMutation({ mutationFn: (mb: number) => api.shareFileLimit(projectId, Math.round(mb * 1024 * 1024)), onSuccess: () => (setLimitMb(null), refresh()) });
+  const [limitMb, setLimitMb] = useState<string | null>(null);
   const repair = useMutation({ mutationFn: () => api.shareRepair(projectId), onSuccess: refresh });
   const [editing, setEditing] = useState(false);
   const [preview, setPreview] = useState(false);
@@ -134,6 +136,32 @@ function Shared({ projectId }: { projectId: string }) {
         <dd>{s.last_success_at ? dateTime(s.last_success_at) : "never"}</dd>
         <dt>Waiting to be sent</dt>
         <dd>{s.pending ?? 0}</dd>
+        <dt>
+          <label htmlFor="file-limit">Largest file published (MB)</label>
+        </dt>
+        <dd>
+          <form
+            className="inline"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (limitMb !== null && limitMb.trim() !== "" && Number.isFinite(Number(limitMb))) limit.mutate(Number(limitMb));
+            }}
+          >
+            <input
+              id="file-limit"
+              type="number"
+              min={0}
+              max={1024}
+              step="any"
+              value={limitMb ?? String(Math.round(((s.max_file_bytes ?? 10 * 1024 * 1024) / 1048576) * 100) / 100)}
+              onChange={(e) => setLimitMb(e.target.value)}
+            />{" "}
+            <button className="btn small" type="submit" disabled={limitMb === null || limit.isPending}>
+              Save
+            </button>{" "}
+            <span className="muted small">A larger file is listed in the revision, not sent; 0 sends no files.</span>
+          </form>
+        </dd>
         {s.last_error ? (
           <>
             <dt>Last problem</dt>
@@ -167,7 +195,7 @@ function Shared({ projectId }: { projectId: string }) {
       {publish.data && latest?.revision === publish.data.revision && latest.state !== "committed" && (
         <p className={publish.data.state === "blocked" ? "error-text" : "muted"}>{publish.data.message}</p>
       )}
-      <ErrorBox error={publish.error ?? auto.error ?? pause.error ?? stop.error} />
+      <ErrorBox error={publish.error ?? auto.error ?? pause.error ?? stop.error ?? limit.error} />
 
       {conflict && (
         <div className="card warn" role="alert">

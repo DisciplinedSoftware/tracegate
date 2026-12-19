@@ -950,6 +950,8 @@ export interface ShareStatus {
   auto?: boolean;
   paused?: boolean;
   server_head?: number | null;
+  /** The largest file whose bytes are published; a larger one is listed, not sent. */
+  max_file_bytes?: number;
   credential?: { present: boolean; kept_in?: string; problem?: string };
   last_success_at?: string | null;
   last_attempt_at?: string | null;
@@ -1066,6 +1068,8 @@ export interface GateReport {
 
 export interface ResourceHold {
   id: string;
+  /** The step of the work that holds it. */
+  node_id: string;
   holder: string;
   holder_kind: "job" | "request";
   operation_id: string | null;
@@ -1088,6 +1092,7 @@ export interface ResourceStatus {
     id: string;
     item_id: string;
     item_name: string;
+    node_id: string;
     node_name: string;
     position: number;
     since: string;
@@ -1534,6 +1539,7 @@ export const api = {
     call<{ revision: number; state: string; message: string; findings: ShareFinding[]; review: ShareReviewItem[] }>("POST", `/projects/${p}/sharing/publish`, {}),
   shareAuto: (p: string, enabled: boolean) => call<unknown>("PUT", `/projects/${p}/sharing/auto`, { enabled }),
   sharePause: (p: string, paused: boolean) => call<unknown>("PUT", `/projects/${p}/sharing/pause`, { paused }),
+  shareFileLimit: (p: string, maxBytes: number) => call<unknown>("PUT", `/projects/${p}/sharing/file-limit`, { max_bytes: maxBytes }),
   shareStop: (p: string) => call<{ cancelled: number; note: string }>("POST", `/projects/${p}/sharing/stop`, {}),
   shareReview: (p: string, subject: string, decision: "publish" | "withhold" | "not_secret", reason: string, actor?: string) =>
     call<unknown>("POST", `/projects/${p}/sharing/reviews`, { subject, decision, reason, actor }),
@@ -1737,7 +1743,7 @@ export const api = {
     doc.kind === "link" ? (doc.url ?? "#") : `/api/documents/${doc.id}/content`,
 
   storageUsage: () => call<StorageUsage>("GET", "/storage"),
-  resourceStatus: () => call<ResourceStatus>("GET", "/resources"),
+  resourceStatus: (itemId?: string) => call<ResourceStatus>("GET", "/resources", undefined, { item_id: itemId }),
   capacitySet: (name: string, slots: number) => call<unknown>("PUT", `/capacity/${encodeURIComponent(name)}`, { slots }),
   holdRelease: (holdId: string, reason: string, actor?: string) =>
     call<unknown>("POST", `/holds/${holdId}/release`, { reason, actor }),

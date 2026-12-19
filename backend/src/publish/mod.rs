@@ -67,6 +67,14 @@ pub fn ops() -> Vec<Op> {
         )
         .person_only(),
         op(
+            "share_file_limit",
+            "PUT",
+            "/projects/{project_id}/sharing/file-limit",
+            "Set the largest file (document or result evidence) whose bytes are published (`max_bytes`, at most 1 GiB; 0 publishes no bytes). A larger file is listed in the revision as not published, with its size and digest; it does not hold publication back.",
+            share_file_limit,
+        )
+        .person_only(),
+        op(
             "share_pause",
             "PUT",
             "/projects/{project_id}/sharing/pause",
@@ -168,12 +176,14 @@ pub(crate) struct Sharing {
     pub paused: bool,
     pub server_head: Option<u64>,
     pub server_last: u64,
+    /// The largest file whose bytes are published.
+    pub max_file_bytes: u64,
 }
 
 pub(crate) fn sharing(tx: &rusqlite::Connection, project_id: &str) -> Result<Option<Sharing>> {
     Ok(tx
         .query_row(
-            "SELECT project_id, service_url, publisher_id, auto, paused, server_head, server_last FROM sharing WHERE project_id = ?1",
+            "SELECT project_id, service_url, publisher_id, auto, paused, server_head, server_last, max_file_bytes FROM sharing WHERE project_id = ?1",
             [project_id],
             |r| {
                 Ok(Sharing {
@@ -184,6 +194,7 @@ pub(crate) fn sharing(tx: &rusqlite::Connection, project_id: &str) -> Result<Opt
                     paused: r.get::<_, i64>(4)? != 0,
                     server_head: r.get::<_, Option<i64>>(5)?.map(|h| h as u64),
                     server_last: r.get::<_, i64>(6)? as u64,
+                    max_file_bytes: r.get::<_, i64>(7)?.max(0) as u64,
                 })
             },
         )
@@ -239,7 +250,7 @@ fn share_status(ctx: &Ctx, input: ProjectRef) -> Result<Value> {
     let credential = secrets::credential(&s.service_url);
     Ok(json!({
         "project_id": s.project_id, "shared": true, "service_url": s.service_url, "publisher_id": s.publisher_id,
-        "auto": s.auto, "paused": s.paused, "server_head": s.server_head,
+        "auto": s.auto, "paused": s.paused, "server_head": s.server_head, "max_file_bytes": s.max_file_bytes,
         "credential": match credential { Ok(Some((_, from))) => json!({ "present": true, "kept_in": from }), Ok(None) => json!({ "present": false }), Err(e) => json!({ "present": false, "problem": e }) },
         "last_success_at": row["last_success_at"], "last_attempt_at": row["last_attempt_at"], "last_error": row["last_error"],
         "shared_since": row["shared_since"],
@@ -468,6 +479,28 @@ fn share_auto(ctx: &Ctx, input: AutoInput) -> Result<Value> {
         params![input.project_id, input.enabled as i64, now()],
     )?;
     Ok(json!({ "project_id": input.project_id, "auto": input.enabled }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FileLimitInput {
+    project_id: String,
+    max_bytes: u64,
+}
+
+/// The most a project can set: one revision is held in memory while it is checked.
+const MAX_FILE_LIMIT: u64 = 1 << 30;
+
+fn share_file_limit(ctx: &Ctx, input: FileLimitInput) -> Result<Value> {
+    required(ctx, &input.project_id)?;
+    if input.max_bytes > MAX_FILE_LIMIT {
+        return Err(AppError::invalid(format!("at most {MAX_FILE_LIMIT} bytes (1 GiB)")));
+    }
+    ctx.tx.execute(
+        "UPDATE sharing SET max_file_bytes = ?2, updated_at = ?3 WHERE project_id = ?1",
+        params![input.project_id, input.max_bytes as i64, now()],
+    )?;
+    Ok(json!({ "project_id": input.project_id, "max_file_bytes": input.max_bytes }))
 }
 
 #[derive(Deserialize, JsonSchema)]

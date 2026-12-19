@@ -21,3 +21,8 @@
 .viewer .link-like:focus-visible { outline: 2px solid var(--accent); }
 
 .published-diagram text.mark { font-size: 10.5px; fill: #6941c6; }
+/* A step that opens its runs. */
+.step-link { cursor: pointer; }
+.step-link:focus-visible { outline: none; }
+.step-link:focus-visible .shape, .step-link:hover .shape { stroke-width: 3; }
+tr.stale td { color: #8a1c1c; }
