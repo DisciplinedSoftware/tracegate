@@ -81,6 +81,20 @@ pub fn ops() -> Vec<Op> {
             item_advance,
         ),
         op(
+            "item_gates",
+            "GET",
+            "/items/{item_id}/gates",
+            "In a strict process (one with mandatory actions): where each obligation of the item stands (accepted, rejected, stale, blocked, running, cancelled, closed without result), why, and every receipt with the manifest it was worked out from. Receipts are never deleted.",
+            item_gates,
+        ),
+        op(
+            "item_revalidate",
+            "POST",
+            "/items/{item_id}/revalidate",
+            "Run a mandatory action again on the item's current inputs, because its result is stale or was held back. Nothing is re-run by itself: this is the explicit way. The earlier receipts stay as history; when the new result is accepted, the states it held back move on. `reason` is kept with the run.",
+            item_revalidate,
+        ),
+        op(
             "item_history",
             "GET",
             "/items/{item_id}/history",
@@ -123,6 +137,10 @@ pub struct ItemView {
     /// The requests of its external actions, oldest first (without their tokens).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     external_requests: Vec<Value>,
+    /// In a strict process: where each obligation stands (accepted, rejected, stale, blocked,
+    /// running, cancelled, closed without result) and every receipt, current or not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gates: Option<Value>,
 }
 
 fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
@@ -145,6 +163,7 @@ fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
         None => None,
     };
     Ok(ItemView {
+        gates: if p.graph.is_strict() { Some(engine::gate_report(ctx, &item, &p.graph)?) } else { None },
         parent,
         snapshot,
         external_requests: super::external::requests_of_item(ctx.tx, &item_id_for_requests)?,
@@ -236,6 +255,16 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
             Some(_) => {}
         }
     }
+    // A strict process always runs its items on a snapshot of its definitions: a receipt says
+    // which definitions it was worked out under.
+    let strict = p.graph.is_strict();
+    if strict && input.pin == Some(false) {
+        return Err(AppError::invalid(format!(
+            "'{}' is a strict process (it has mandatory actions): its items always run on pinned definitions",
+            p.name
+        )));
+    }
+    let pin = strict || input.pin.unwrap_or(p.pin_items);
     let at = now();
     let mut item = Item {
         id: new_id("itm"),
@@ -253,7 +282,7 @@ fn item_create(ctx: &Ctx, input: CreateInput) -> Result<ItemView> {
         parent_item_id: None,
         parent_visit_id: None,
         outcome: String::new(),
-        snapshot_id: if input.pin.unwrap_or(p.pin_items) { Some(crate::snapshot::pin(ctx.tx, &p.id)?) } else { None },
+        snapshot_id: if pin { Some(crate::snapshot::pin(ctx.tx, &p.id)?) } else { None },
         campaign_id: input.campaign_id,
         archived_at: None,
     };
@@ -376,10 +405,10 @@ fn item_delete(ctx: &Ctx, input: IdInput) -> Result<Value> {
         )));
     }
     // Evidence is kept with what it is evidence of: such an item is archived, not deleted.
-    if super::storage::evidence_count(ctx, "item_id", &item.id)? > 0 {
+    if super::storage::kept_count(ctx, "item_id", &item.id)? > 0 {
         engine::archive_item(ctx, &item, "Archived instead of deleted: evidence refers to it.")?;
         ctx.touch(Some(&item.process_id), Some(&item.id));
-        return Ok(json!({ "archived": item.id, "why": "evidence refers to it; it is kept, left out of lists" }));
+        return Ok(json!({ "archived": item.id, "why": "evidence or receipts refer to it; it is kept, left out of lists" }));
     }
     engine::item_removed(ctx, &item)?;
     ctx.tx.execute("DELETE FROM items WHERE id = ?1", [&item.id])?;
@@ -443,6 +472,41 @@ fn pick_visit(ctx: &Ctx, item: &Item, visit_id: Option<&str>, node: Option<&str>
             many.iter().map(|v| format!("'{}'", v.node_name)).collect::<Vec<_>>().join(", ")
         ))),
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ItemRef {
+    item_id: String,
+}
+
+fn item_gates(ctx: &Ctx, input: ItemRef) -> Result<Value> {
+    let item = db::load_item(ctx.tx, &input.item_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
+    engine::gate_report(ctx, &item, &p.graph)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RevalidateInput {
+    item_id: String,
+    /// The mandatory action to run again: its node id.
+    node_id: String,
+    /// Why it is run again, kept with the run.
+    reason: String,
+    /// Who asks, kept with the run.
+    actor: Option<String>,
+}
+
+fn item_revalidate(ctx: &Ctx, input: RevalidateInput) -> Result<ItemView> {
+    if input.reason.trim().is_empty() {
+        return Err(AppError::invalid("say why the action is run again (reason)"));
+    }
+    let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
+    ctx.touch(Some(&p.id), None);
+    engine::revalidate(ctx, &mut item, &p.graph, &input.node_id, input.actor.as_deref().unwrap_or(""), input.reason.trim())?;
+    view(ctx, item)
 }
 
 #[derive(Deserialize, JsonSchema)]

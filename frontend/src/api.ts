@@ -842,6 +842,50 @@ export interface ItemView extends Item {
   /** For a pinned item: what it runs on. */
   snapshot?: Snapshot;
   external_requests?: ExternalRequest[];
+  /** In a strict process (one with mandatory actions): its obligations and receipts. */
+  gates?: GateReport;
+}
+
+export type GateState =
+  | "not_reached"
+  | "waiting"
+  | "running"
+  | "blocked"
+  | "accepted"
+  | "rejected"
+  | "stale"
+  | "superseded"
+  | "cancelled"
+  | "closed_without_result";
+
+export interface GateReport {
+  strict: boolean;
+  gates: {
+    node_id: string;
+    node_name: string;
+    mandatory: boolean;
+    requires: string[];
+    state: GateState;
+    receipt_id: string | null;
+    outcome: string | null;
+    cause: string | null;
+    blocked: string[] | null;
+  }[];
+  /** States held back now, with why. */
+  held: { visit_id: string; node_id: string; node_name: string; status: string; why: string[] }[];
+  /** Every result kept, oldest first; never deleted. */
+  receipts: {
+    id: string;
+    node_id: string;
+    visit_id: string;
+    outcome: string;
+    accepted: boolean;
+    status: "current" | "superseded" | "stale";
+    cause: string;
+    fingerprint: string;
+    manifest: unknown;
+    created_at: string;
+  }[];
 }
 
 export interface ItemRow extends Item {
@@ -1273,6 +1317,9 @@ export const api = {
   itemAdvance: (id: string, actor?: string) =>
     call<ItemView>("POST", `/items/${id}/advance`, { actor }),
   itemDelete: (id: string) => call<unknown>("DELETE", `/items/${id}`),
+  /** Runs a mandatory action again on the item's current inputs; the earlier receipts stay. */
+  itemRevalidate: (id: string, nodeId: string, reason: string, actor?: string) =>
+    call<ItemView>("POST", `/items/${id}/revalidate`, { node_id: nodeId, reason, actor }),
   itemStart: (id: string) => call<ItemView>("POST", `/items/${id}/start`, {}),
   stateStart: (id: string, visitId: string, actor?: string) =>
     call<ItemView>("POST", `/items/${id}/states/start`, {

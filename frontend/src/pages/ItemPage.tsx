@@ -5,6 +5,7 @@ import { api, type AvailableAction, type BoundaryOption, type EventSubOption, ty
 import { eventType, listensFor, scriptOf, timerDuration, timerText } from "../diagram/performer";
 import { Attachments } from "../components/Attachments";
 import { JobRecovery, RequestPanel } from "../components/Recovery";
+import { MandatoryChecks } from "../components/MandatoryChecks";
 import { Canvas, type Selection } from "../diagram/Canvas";
 import { ErrorBox, Icon, ItemPill, Spinner, StatusPill, ago, dateTime, duration, parseValue, showValue, until, useActor } from "../util";
 
@@ -223,6 +224,7 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
     refresh();
   };
   const called = item.tracking.children.length > 0 && <CalledItems item={item} />;
+  const checks = item.gates?.strict && <MandatoryChecks item={item} gates={item.gates} actor={actor} onDone={done} />;
   // Protected work in doubt and requests outside whose state is no longer open: still a person's to settle.
   const shownVisits = new Set(item.tracking.actions.map((a) => a.visit_id));
   const loose = Object.values(item.tracking.jobs).filter((j) => (j.recovery === "unresolved" || j.recovery === "blocked") && !shownVisits.has(j.visit_id));
@@ -259,6 +261,7 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
               ? `Ended ${dateTime(item.completed_at)} in an error end event (${item.outcome.slice(6) || "no code"}) that nothing caught.`
               : `Finished ${dateTime(item.completed_at)} after ${item.tracking.rework_count} rework loop(s).`}
         </p>
+        {checks}
         {settle}
         {called}
       </section>
@@ -295,6 +298,7 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
         <InsideList item={item} process={props.process} actor={actor} onDone={done} onSelectNode={onSelectNode} />
       )}
       <CanStart item={item} actor={actor} onDone={done} onSelectNode={onSelectNode} />
+      {checks}
       {settle}
       {called}
     </section>

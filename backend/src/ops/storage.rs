@@ -104,6 +104,21 @@ pub fn evidence_count(ctx: &Ctx, column: &str, id: &str) -> Result<i64> {
     Ok(ctx.tx.query_row(&format!("SELECT COUNT(*) FROM evidence WHERE {column} = ?1"), [id], |r| r.get(0))?)
 }
 
+/// Records that are kept whatever happens to what they are about: evidence and receipts. An item
+/// or process with any is archived instead of deleted.
+pub fn kept_count(ctx: &Ctx, column: &str, id: &str) -> Result<i64> {
+    let receipts: i64 = match column {
+        "item_id" => ctx.tx.query_row("SELECT COUNT(*) FROM receipts WHERE item_id = ?1", [id], |r| r.get(0))?,
+        "process_id" => ctx.tx.query_row(
+            "SELECT COUNT(*) FROM receipts WHERE item_id IN (SELECT id FROM items WHERE process_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?,
+        _ => 0,
+    };
+    Ok(evidence_count(ctx, column, id)? + receipts)
+}
+
 /// Refuses to delete a document evidence refers to.
 pub fn refuse_if_evidence(ctx: &Ctx, column: &str, id: &str, what: &str) -> Result<()> {
     let n = evidence_count(ctx, column, id)?;

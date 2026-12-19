@@ -57,6 +57,7 @@ echo "== MODELER"; check modeler.mjs
 echo "== PROJECTS"; check projects.mjs
 echo "== CHAT"; check chat.mjs
 echo "== STORAGE"; check storage.mjs
+echo "== GATES"; check gates.mjs
 echo "== TRAY"
 # On a session bus of its own: nothing shows up on the panel of whoever runs this.
 if command -v dbus-run-session >/dev/null && python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2>/dev/null; then

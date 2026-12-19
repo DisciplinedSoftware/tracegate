@@ -22,7 +22,9 @@
 //! job, a subscription, a child item) and what happened. Every move is
 //! appended to the visit log.
 
+mod gates;
 mod track;
+pub use gates::{Receipt, check_manual, inputs_changed, report as gate_report, revalidate, unmet};
 pub use track::*;
 
 use std::collections::{HashSet, VecDeque};
@@ -413,7 +415,7 @@ impl<'a> Run<'a> {
                 }
             })?;
         }
-        merge_into(self.ctx, self.item, &for_item)
+        merge_into(self.ctx, self.item, Some(self.graph), &for_item)
     }
 
     fn insert_visit(
@@ -548,6 +550,12 @@ impl<'a> Run<'a> {
                 }
                 _ => {}
             }
+        }
+        let mut meta = meta;
+        if self.gate_entry(node, &mut meta)? {
+            // Held back until its obligations are met (`release`), or a person revalidates.
+            self.insert_visit(node, via, from, "pending", scope, meta)?;
+            return Ok(());
         }
         let manual = node.trigger() == Trigger::Manual && node.role() != Role::Start;
         let id = self.insert_visit(node, via, from, if manual { "pending" } else { "active" }, scope, meta)?;
@@ -702,7 +710,9 @@ impl<'a> Run<'a> {
         let visit = self.visit(visit_id)?;
         if node.role() == Role::Action && !visit.is_instance() {
             self.arm_boundaries(&visit, node)?;
+            self.gate_manifest(&visit.id, node)?;
         }
+        let visit = self.visit(visit_id)?;
         self.begin_work(&visit, node)
     }
 
@@ -1160,6 +1170,9 @@ impl<'a> Run<'a> {
     /// loop action ends inside its action. A state with several ways out and nothing to choose
     /// between them stays open for a person.
     fn finish_work(&mut self, visit: &Visit, node: &Node) -> Result<()> {
+        if !visit.is_instance() && self.gate_finish(&visit.id)? {
+            return Ok(());
+        }
         if let Err(problem) = self.hand_on(visit, node, None, true) {
             set_meta(self.ctx, &visit.id, |m| {
                 m.insert("work_done".into(), json!(true));
@@ -1516,6 +1529,9 @@ impl<'a> Run<'a> {
     /// Keeps a result where conditions can read it: under the node's id, or, for one run of a
     /// multi-instance action, with that run (the action gathers them when it completes).
     fn store_result(&mut self, visit: &Visit, node: &Node, result: Value) -> Result<()> {
+        if !visit.is_instance() {
+            self.gate_result(visit, node, &result)?;
+        }
         if visit.meta["instance"]["of"] == json!("multi") {
             return set_meta(self.ctx, &visit.id, |m| {
                 m.insert("result".into(), result);
@@ -2629,6 +2645,7 @@ impl<'a> Run<'a> {
     /// Brings the item to rest after a move: completes scopes with nothing left inside, fires
     /// inclusive joins nothing can reach any more, and completes the item when nothing is open.
     fn settle(&mut self) -> Result<()> {
+        self.release()?;
         let g = self.graph;
         for _ in 0..MAX_AUTOMATIC_STEPS * 4 {
             let open = db::open_visits(self.ctx.tx, &self.item.id)?;
@@ -3146,7 +3163,7 @@ fn on_item<T>(ctx: &Ctx, item: &mut Item, graph: &Graph, work: impl FnOnce(&mut 
     Ok(out)
 }
 
-fn merge_into(ctx: &Ctx, item: &mut Item, variables: &Vars) -> Result<()> {
+fn merge_into(ctx: &Ctx, item: &mut Item, graph: Option<&Graph>, variables: &Vars) -> Result<()> {
     if variables.is_empty() {
         return Ok(());
     }
@@ -3158,7 +3175,11 @@ fn merge_into(ctx: &Ctx, item: &mut Item, variables: &Vars) -> Result<()> {
             vars.insert(k.clone(), v.clone());
         }
     }
-    db::save_variables(ctx.tx, item)
+    db::save_variables(ctx.tx, item)?;
+    match graph {
+        Some(graph) => gates::inputs_changed(ctx, item, graph),
+        None => gates::inputs_changed(ctx, item, &crate::snapshot::graph_of_item(ctx.tx, item)?),
+    }
 }
 
 // ------------------------------------------------------------ entry points
@@ -3184,6 +3205,7 @@ pub fn start_state(ctx: &Ctx, item: &mut Item, graph: &Graph, visit: &Visit, act
         }
         _ => return Err(AppError::conflict(format!("'{}' is already closed", visit.node_name))),
     }
+    gates::check_manual(ctx, item, graph, visit, false)?;
     ctx.tx.execute(
         "UPDATE visits SET status = 'active', started_at = ?2, started_by = 'manual', start_actor = ?3 WHERE id = ?1",
         params![visit.id, now(), actor],
@@ -3218,7 +3240,7 @@ fn resolve<'g>(graph: &'g Graph, outs: &[&'g Edge], wanted: &str) -> Result<&'g 
 
 /// Sets item variables. A `null` value removes the variable.
 pub fn merge_variables(ctx: &Ctx, item: &mut Item, variables: &Vars) -> Result<()> {
-    merge_into(ctx, item, variables)
+    merge_into(ctx, item, None, variables)
 }
 
 /// Closes an active state by hand. `outcomes` names the outgoing flow(s) to take: an edge id, an
@@ -3241,6 +3263,8 @@ pub fn close_state(
         }
         _ => return Err(AppError::conflict(format!("'{}' is already closed", visit.node_name))),
     }
+    gates::check_manual(ctx, item, graph, visit, true)?;
+    gates::closing_by_hand(ctx, graph, visit)?;
     let outs = graph.flow_out(&visit.node_id);
     let node = graph.node(&visit.node_id);
     let role = node.map(|n| n.role()).unwrap_or(Role::Action);
@@ -3575,7 +3599,8 @@ fn create_started(
 ) -> Result<Value> {
     let id = new_id("itm");
     let at = now();
-    let snapshot = if process.pin_items { Some(crate::snapshot::pin(ctx.tx, &process.id)?) } else { None };
+    let snapshot =
+        if process.pin_items || process.graph.is_strict() { Some(crate::snapshot::pin(ctx.tx, &process.id)?) } else { None };
     ctx.tx.execute(
         "INSERT INTO items (id, process_id, name, description, status, created_at, updated_at, variables, snapshot_id)
          VALUES (?1, ?2, ?3, ?4, 'not_started', ?5, ?5, ?6, ?7)",

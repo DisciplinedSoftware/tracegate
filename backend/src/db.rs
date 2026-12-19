@@ -416,6 +416,45 @@ BEGIN SELECT RAISE(ABORT, 'evidence is never changed'); END;
 CREATE TRIGGER IF NOT EXISTS evidence_kept BEFORE DELETE ON evidence
 BEGIN SELECT RAISE(ABORT, 'evidence is never deleted'); END;
 CREATE INDEX IF NOT EXISTS documents_sha ON documents(sha256);
+-- Strict processes: each result of a mandatory action (or of an action that requires one) as a
+-- receipt, with the manifest of what it was worked out from: the versions of its declared inputs,
+-- the receipts it depended on, the definitions it ran under. Receipts are never deleted; only
+-- their status moves on, once: current → superseded (a newer run) or stale (an input replaced).
+CREATE TABLE IF NOT EXISTS receipts (
+    id           TEXT PRIMARY KEY,
+    item_id      TEXT NOT NULL REFERENCES items(id),
+    node_id      TEXT NOT NULL,
+    visit_id     TEXT NOT NULL,
+    job_id       TEXT,
+    operation_id TEXT,
+    outcome      TEXT NOT NULL DEFAULT '',
+    accepted     INTEGER NOT NULL,
+    manifest     TEXT NOT NULL,
+    fingerprint  TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('current', 'superseded', 'stale')),
+    cause        TEXT NOT NULL DEFAULT '',
+    changed_at   TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS receipts_item ON receipts(item_id, node_id);
+CREATE TRIGGER IF NOT EXISTS receipts_kept BEFORE DELETE ON receipts
+BEGIN SELECT RAISE(ABORT, 'receipts are never deleted'); END;
+CREATE TRIGGER IF NOT EXISTS receipts_fixed BEFORE UPDATE ON receipts
+WHEN OLD.status != 'current' OR NEW.status = 'current'
+  OR NEW.id IS NOT OLD.id OR NEW.item_id IS NOT OLD.item_id OR NEW.node_id IS NOT OLD.node_id
+  OR NEW.visit_id IS NOT OLD.visit_id OR NEW.outcome IS NOT OLD.outcome OR NEW.accepted IS NOT OLD.accepted
+  OR NEW.manifest IS NOT OLD.manifest OR NEW.fingerprint IS NOT OLD.fingerprint OR NEW.created_at IS NOT OLD.created_at
+BEGIN SELECT RAISE(ABORT, 'a receipt only moves on from current, once'); END;
+-- The versions of the declared inputs of each item of a strict process: a new version each time
+-- the value changes.
+CREATE TABLE IF NOT EXISTS input_versions (
+    item_id  TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL,
+    version  INTEGER NOT NULL,
+    digest   TEXT NOT NULL,
+    set_at   TEXT NOT NULL,
+    PRIMARY KEY (item_id, name, version)
+);
 "#;
 
 /// What `workspace.json` says a store is. A data directory without it, or with another format or

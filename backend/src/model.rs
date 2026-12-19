@@ -178,6 +178,18 @@ pub struct ResultContract {
     pub outcomes: std::collections::BTreeMap<String, OutcomeSpec>,
 }
 
+/// What makes an action mandatory in a strict process.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Mandatory {
+    /// The outcomes of its result contract that count as success.
+    pub accept: Vec<String>,
+    /// The item variables its result is worked out from. When one is replaced, the result and
+    /// everything that depends on it become stale.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+}
+
 /// One outcome of a result contract.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -833,6 +845,19 @@ impl Node {
     pub fn is_ad_hoc(&self) -> bool {
         self.kind == "bpmn:subProcess" && (self.flag("ad_hoc") || self.data_str("not_executed") == LEGACY_AD_HOC)
     }
+    /// A mandatory action of a strict process (`data.mandatory`).
+    pub fn mandatory(&self) -> Option<Mandatory> {
+        serde_json::from_value(self.data.get("mandatory")?.clone()).ok()
+    }
+    /// The mandatory actions whose current, accepted result this node needs before it starts
+    /// (`data.requires`).
+    pub fn requires(&self) -> Vec<String> {
+        match self.data.get("requires") {
+            Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Some(Value::String(one)) if !one.is_empty() => vec![one.clone()],
+            _ => Vec::new(),
+        }
+    }
     pub fn data_str(&self, key: &str) -> &str {
         self.data.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default()
     }
@@ -1454,6 +1479,128 @@ impl Graph {
         Some(depth)
     }
 
+    /// A strict process: one with mandatory actions. Its items' results are kept as receipts, with
+    /// what they were worked out from, and nothing moves on past an obligation that is not met.
+    pub fn is_strict(&self) -> bool {
+        self.nodes.iter().any(|n| n.data.contains_key("mandatory"))
+    }
+
+    /// The declarations of a strict process, complete or refused: mandatory actions are automated,
+    /// with a result contract, and name the outcomes that count as success; `requires` names
+    /// mandatory actions.
+    fn check_gates(&self) -> Result<()> {
+        for n in &self.nodes {
+            if let Some(raw) = n.data.get("mandatory") {
+                let m: Mandatory = serde_json::from_value(raw.clone()).map_err(|e| {
+                    AppError::invalid(format!(
+                        "the mandatory declaration of '{}' cannot be read ({e}): give {{ accept: [outcomes], inputs: [variables] }}",
+                        n.label()
+                    ))
+                })?;
+                let outcomes: Vec<String> = match (n.run(), n.external()) {
+                    (Some(run), _) => match &run.result {
+                        Some(contract) => contract.outcomes.keys().cloned().collect(),
+                        None => {
+                            return Err(AppError::invalid(format!(
+                                "'{}' is mandatory, so its command needs a result contract (run.result): an exit code alone proves nothing",
+                                n.label()
+                            )));
+                        }
+                    },
+                    (None, Some(external)) => external.result.outcomes.keys().cloned().collect(),
+                    (None, None) => {
+                        return Err(AppError::invalid(format!(
+                            "'{}' is mandatory, but it runs no command and no external action: only those, with a result contract, can be mandatory (a step done by hand, or a call, stays an ordinary step)",
+                            n.label()
+                        )));
+                    }
+                };
+                if n.multi_instance().is_some() || n.loop_spec().is_some() {
+                    return Err(AppError::invalid(format!(
+                        "'{}' is mandatory and runs several times (multi-instance or loop): give each run its own mandatory action instead",
+                        n.label()
+                    )));
+                }
+                if m.accept.is_empty() {
+                    return Err(AppError::invalid(format!(
+                        "the mandatory action '{}' names no accepted outcome (mandatory.accept)",
+                        n.label()
+                    )));
+                }
+                if let Some(unknown) = m.accept.iter().find(|o| !outcomes.contains(o)) {
+                    return Err(AppError::invalid(format!(
+                        "the mandatory action '{}' accepts the outcome '{unknown}', which its result contract does not declare",
+                        n.label()
+                    )));
+                }
+                if let Some(bad) = m.inputs.iter().find(|i| !valid_id(i)) {
+                    return Err(AppError::invalid(format!("'{bad}' is not a variable name (in the inputs of '{}')", n.label())));
+                }
+            }
+            for wanted in n.requires() {
+                match self.node(&wanted) {
+                    Some(m) if m.data.contains_key("mandatory") => {}
+                    Some(m) => {
+                        return Err(AppError::invalid(format!(
+                            "'{}' requires '{}', which is not mandatory: only a mandatory action leaves a receipt to require",
+                            n.label(),
+                            m.label()
+                        )));
+                    }
+                    None => {
+                        return Err(AppError::invalid(format!("'{}' requires '{wanted}', which does not exist", n.label())));
+                    }
+                }
+                if wanted == n.id {
+                    return Err(AppError::invalid(format!("'{}' requires itself", n.label())));
+                }
+            }
+            if !n.requires().is_empty()
+                && matches!(n.role(), Role::GateParallel | Role::GateComplex | Role::GateInclusive)
+                && self.flow_in(&n.id).len() > 1
+            {
+                return Err(AppError::invalid(format!(
+                    "'{}' is a join: put its requires on the step after it, which the join enters",
+                    n.label()
+                )));
+            }
+        }
+        // Results depend on the results they require: that order has no cycle.
+        let mut done: HashSet<&str> = HashSet::new();
+        for start in &self.nodes {
+            let mut path: Vec<(&str, Vec<String>)> = vec![(start.id.as_str(), start.requires())];
+            let mut on_path: HashSet<&str> = HashSet::from([start.id.as_str()]);
+            if done.contains(start.id.as_str()) {
+                continue;
+            }
+            while let Some((at, left)) = path.last_mut() {
+                let at = *at;
+                match left.pop() {
+                    Some(next) => {
+                        let Some(next) = self.node(&next) else { continue };
+                        if on_path.contains(next.id.as_str()) {
+                            return Err(AppError::invalid(format!(
+                                "'{}' and '{}' require each other (through requires): a result cannot depend on itself",
+                                self.node(at).map(Node::label).unwrap_or_default(),
+                                next.label()
+                            )));
+                        }
+                        if !done.contains(next.id.as_str()) {
+                            on_path.insert(next.id.as_str());
+                            path.push((next.id.as_str(), next.requires()));
+                        }
+                    }
+                    None => {
+                        on_path.remove(at);
+                        done.insert(at);
+                        path.pop();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks structure and fills everything a client may omit: edge ids,
     /// positions (auto layout) and edge handles.
     pub fn normalize(&mut self) -> Result<()> {
@@ -1613,6 +1760,7 @@ impl Graph {
         for e in self.edges.iter_mut() {
             e.condition = e.condition.trim().to_string();
         }
+        self.check_gates()?;
         crate::layout::place_missing(self);
         crate::layout::assign_handles(self, false);
         Ok(())

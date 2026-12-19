@@ -654,3 +654,18 @@ ol.visits li { display: flex; gap: 8px; }
 .storage-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
 .storage-plan { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin-top: 8px; }
 .storage-plan ul { margin: 4px 0 8px; padding-left: 18px; }
+
+/* Mandatory checks of a strict process */
+.mandatory-checks { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.mandatory-checks h4 { margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
+.mandatory-checks table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.mandatory-checks td { padding: 4px 6px; border-top: 1px solid var(--border); vertical-align: top; }
+.mandatory-checks .held { margin: 0 0 6px; padding: 6px 8px; border-radius: 6px; background: #fff4e5; color: #7a4300; font-size: 13px; }
+.mandatory-checks .revalidate { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px; margin-top: 8px; }
+.mandatory-checks .revalidate label { display: flex; flex-direction: column; gap: 2px; flex: 1 1 240px; font-size: 12.5px; }
+.mandatory-checks .receipts { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; }
+.gate-state { display: inline-block; padding: 0 6px; border-radius: 9px; font-size: 11px; font-weight: 700; border: 1px solid var(--border-strong); }
+.gate-accepted, .gate-current { background: #e3f6e8; border-color: #3a9a55; color: #1d5c30; }
+.gate-stale, .gate-blocked, .gate-rejected, .gate-closed_without_result { background: #fde8e8; border-color: #c94a4a; color: #7a1f1f; }
+.gate-superseded, .gate-cancelled, .gate-not_reached { color: var(--text-muted, #666); }
+.gate-running, .gate-waiting { background: #e8f0fd; border-color: #4a73c9; color: #1f3d7a; }

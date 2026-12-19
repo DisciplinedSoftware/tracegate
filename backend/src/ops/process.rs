@@ -649,7 +649,7 @@ fn process_delete(ctx: &Ctx, input: DeleteInput) -> Result<Value> {
     }
     // Evidence is kept with what it is evidence of: such a process is archived, with its items,
     // instead of deleted. Nothing starts in it any more and nothing calls it.
-    if super::storage::evidence_count(ctx, "process_id", &p.id)? > 0 {
+    if super::storage::kept_count(ctx, "process_id", &p.id)? > 0 {
         for item in db::list_items_archived(ctx.tx, Some(&p.id), None, true)? {
             crate::engine::archive_item(ctx, &item, "Archived with its process instead of deleted: evidence refers to it.")?;
         }
