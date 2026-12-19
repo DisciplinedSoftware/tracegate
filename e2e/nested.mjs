@@ -178,6 +178,19 @@ await page.getByRole("status").filter({ hasText: /^Saved$/ }).waitFor();
 assert.equal((await json("GET", `/processes/${train.id}`)).graph.nodes.find((n) => n.id === "notes").parent, "group", "redo is saved");
 await page.screenshot({ path: `${shots}/nested-editor.png` });
 
+// A called process opened from the outline (a link, no reload) starts with its own view: nothing
+// focused or chosen from the caller comes with it.
+await page.getByLabel("Choose Prepare").check();
+await row("review").locator(":scope > .outline-line .outline-name").click();
+await page.getByRole("button", { name: "Focus on Full review" }).click();
+await page.waitForSelector(".react-flow__node.out-of-focus");
+await row("units").locator(":scope > .outline-line .outline-twisty").click();
+await outline.getByRole("link", { name: "Unit check" }).click();
+await page.getByRole("tree", { name: "Unit check" }).waitFor();
+await node("test").waitFor();
+assert.equal(await page.locator(".react-flow__node.out-of-focus").count(), 0, "nothing is dimmed in the called process");
+assert.equal(await page.getByRole("button", { name: /Group .*into a sub-process/ }).isDisabled(), true, "nothing is chosen in it");
+
 // A process that calls itself: the outline says so instead of opening it again and again.
 const again = (await json("GET", `/processes?kind=process&project_id=${project.id}`)).processes.find((p) => p.name === "Again");
 await page.goto(`${base}/processes/${again.id}`);
@@ -212,6 +225,9 @@ await viewer.goto(link.address);
 await viewer.getByRole("button", { name: "4.2 (in_progress)" }).click();
 await viewer.getByRole("note").filter({ hasText: "as it was when the item started (the process has changed since)" }).waitFor();
 await viewer.getByLabel("Write notes (passed)").waitFor();
+// The pinned version: the 'Release notes' frame the live process has since is not there.
+assert.equal(await viewer.locator('g[aria-label^="Release notes"]').count(), 0, "the viewer draws the pinned version");
+assert.equal(await viewer.getByLabel("Write notes (passed)").count(), 1);
 assert.ok((await viewer.locator("polyline title").filter({ hasText: "Not taken" }).count()) >= 1, "the flow not taken is marked");
 const history = viewer.getByRole("table", { name: "History" });
 await history.getByRole("button", { name: "Open Check each unit (3 inside)" }).waitFor();

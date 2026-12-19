@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, type GNode, type Graph } from "../api";
@@ -130,6 +130,12 @@ export function Outline(props: {
           </li>
         );
       });
+
+  // One row can always be reached with Tab: the selected one, or else the first shown.
+  useEffect(() => {
+    const items = Array.from(tree.current?.querySelectorAll<HTMLLIElement>("li[role=treeitem][data-id]") ?? []);
+    if (items.length && !items.some((i) => i.tabIndex === 0)) items[0].tabIndex = 0;
+  });
 
   /** Arrow keys move through the visible rows; right opens, left closes or goes up; Enter selects, Space chooses. */
   const onKey = (e: KeyboardEvent<HTMLUListElement>) => {

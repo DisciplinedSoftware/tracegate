@@ -130,6 +130,25 @@ fn refuse_if_occupied(ctx: &Ctx, p: &Process, nodes: &BTreeSet<String>) -> Resul
     Ok(())
 }
 
+/// Compensation is scoped: a compensation throw undoes what completed in its own sub-process. Moving
+/// an action that can be compensated, a compensation handler or a throw across a border, or
+/// regrouping a scope that throws compensation, would change what gets undone.
+/// `scopes`: the scopes steps leave or enter (`None`: the top level).
+fn refuse_if_compensation(g: &Graph, moving: &BTreeSet<String>, scopes: &[Option<String>]) -> Result<()> {
+    let compensates = |n: &Node| n.for_compensation() || n.data_str("event_type") == "compensation";
+    if let Some(n) = g.nodes.iter().find(|n| moving.contains(&n.id) && compensates(n)) {
+        return Err(refuse(format!("'{}' takes part in compensation: what it undoes depends on its sub-process", n.label())));
+    }
+    let throws = |n: &Node| n.role() != Role::Boundary && n.data_str("event_type") == "compensation";
+    if let Some(n) = g.nodes.iter().find(|n| throws(n) && scopes.contains(&n.parent)) {
+        return Err(refuse(format!(
+            "'{}' compensates what completed in its scope: moving steps in or out of it would change what is undone",
+            n.label()
+        )));
+    }
+    Ok(())
+}
+
 /// Warnings the change would add (flows across a border, mostly): the change is refused then.
 fn refuse_new_warnings(before: &Graph, after: &Graph) -> Result<()> {
     let old: BTreeSet<String> = before.warnings().into_iter().collect();
@@ -275,6 +294,7 @@ fn node_group(ctx: &Ctx, input: GroupInput) -> Result<Value> {
             label(g, &exit.source)
         )));
     }
+    refuse_if_compensation(g, &all, std::slice::from_ref(&scope))?;
     refuse_if_occupied(ctx, &p, &all)?;
 
     // The new sub-process, framed around the steps with room for its start and end events.
@@ -345,11 +365,20 @@ fn node_ungroup(ctx: &Ctx, input: UngroupInput) -> Result<Value> {
     let frame_means = [
         (sub.is_event_sub(), "it is an event sub-process"),
         (sub.is_transaction(), "it is a transaction: what it completed is undone when it is cancelled"),
-        (sub.data.get("ad_hoc") == Some(&json!(true)), "it is ad-hoc: its steps start in any order"),
-        (sub.data.contains_key("multi_instance"), "it runs once per element of a collection"),
-        (sub.data.contains_key("loop"), "it runs in a loop"),
+        (sub.is_ad_hoc(), "it is ad-hoc: its steps start in any order"),
+        (sub.multi_instance().is_some() || sub.data.contains_key("multi_instance"), "it runs once per element of a collection"),
+        (sub.loop_spec().is_some() || sub.data.contains_key("loop"), "it runs in a loop"),
         (sub.keeps_variables(), "it keeps its own variables"),
-        (sub.data.contains_key("input") || sub.data.contains_key("output"), "it maps variables in or out"),
+        (
+            !sub.input_mapping().is_empty()
+                || !sub.output_mapping().is_empty()
+                || ["input", "output", "input_all", "output_all"].iter().any(|k| sub.data.contains_key(*k)),
+            "it maps variables in or out",
+        ),
+        (sub.for_compensation(), "it undoes another action (compensation)"),
+        (sub.data.contains_key("mandatory"), "it is a mandatory action: its results would have nothing to belong to"),
+        (sub.data.contains_key("progress"), "it carries a progress check for its loop"),
+        (sub.data.contains_key("requires"), "what it requires would no longer be checked"),
     ];
     if let Some((_, why)) = frame_means.iter().find(|(yes, _)| *yes) {
         return Err(refuse(format!("'{name}' cannot be ungrouped: {why}")));
@@ -397,6 +426,7 @@ fn node_ungroup(ctx: &Ctx, input: UngroupInput) -> Result<Value> {
         )));
     }
     let moved: BTreeSet<String> = with_dependents(g, &BTreeSet::from([sub.id.clone()]));
+    refuse_if_compensation(g, &moved, &[sub.parent.clone(), Some(sub.id.clone())])?;
     refuse_if_occupied(ctx, &p, &moved)?;
 
     let scope = sub.parent.clone();
@@ -460,6 +490,7 @@ fn node_move(ctx: &Ctx, input: MoveInput) -> Result<Value> {
     if n.parent == target {
         return Err(refuse(format!("'{}' is there already", n.label())));
     }
+    refuse_if_compensation(g, &moving, &[n.parent.clone(), target.clone()])?;
     refuse_if_occupied(ctx, &p, &moving)?;
     // Positions are absolute: what lands outside its new frame is put inside it, all of it together.
     let mut delta = (0.0, 0.0);

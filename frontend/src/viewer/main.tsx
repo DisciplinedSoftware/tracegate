@@ -638,8 +638,10 @@ function ItemView(props: {
   for (const g of gates?.gates ?? []) if (g.mandatory) mark(g.node_id, `⚑ mandatory: ${g.state}`);
   for (const w of state?.tracking.waiting ?? []) mark(w.node_id, "⏳ waiting");
   for (const l of progress?.loops ?? []) if (l.paused) mark(l.node_id, `⏸ paused: ${l.paused.detail}`);
-  for (const [node, j] of Object.entries(state?.tracking.jobs ?? {})) if (j.status !== "succeeded") mark(node, `⚙ run ${j.status}`);
-  for (const r of (external ?? []) as { node_id?: string; status?: string }[]) if (r.status && r.status !== "done") mark(r.node_id, `↗ request ${r.status}`);
+  // Runs and outside requests still under way, and runs that failed; finished ones say nothing.
+  for (const [node, j] of Object.entries(state?.tracking.jobs ?? {})) if (["queued", "running", "failed"].includes(j.status)) mark(node, `⚙ run ${j.status}`);
+  for (const r of (external ?? []) as { node_id?: string; status?: string }[])
+    if (r.status && ["pending", "claimed", "running"].includes(r.status)) mark(r.node_id, `↗ request ${r.status}`);
   if (!state) return <p className="muted">Loading…</p>;
   return (
     <div>

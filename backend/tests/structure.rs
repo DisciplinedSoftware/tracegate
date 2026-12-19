@@ -207,3 +207,135 @@ edges:
     assert!(fails(&app, "node_move", json!({ "process_id": p, "node_id": "late", "parent": "box2" })).contains("sits on"));
     let _ = version;
 }
+
+const MULTI: &str = r#"
+name: Multi
+nodes:
+  - { id: start, kind: "bpmn:startEvent", position: { x: 0, y: 100 } }
+  - { id: a, kind: "bpmn:task", name: A, data: { task_type: user }, position: { x: 100, y: 80 } }
+  - { id: warn, kind: "bpmn:boundaryEvent", name: Late, attached_to: a, data: { event_type: timer, duration: 1h, interrupting: false } }
+  - { id: fix, kind: "bpmn:task", name: Fix, data: { task_type: user }, position: { x: 100, y: 260 } }
+  - { id: inner, kind: "bpmn:subProcess", name: Inner, position: { x: 260, y: 40 }, size: { width: 300, height: 160 } }
+  - { id: i_s, kind: "bpmn:startEvent", parent: inner, position: { x: 280, y: 100 } }
+  - { id: x, kind: "bpmn:task", name: X, parent: inner, data: { task_type: user }, position: { x: 360, y: 80 } }
+  - { id: i_e, kind: "bpmn:endEvent", parent: inner, position: { x: 500, y: 100 } }
+  - { id: b, kind: "bpmn:task", name: B, data: { task_type: user }, position: { x: 620, y: 80 } }
+  - { id: c, kind: "bpmn:task", name: C, data: { task_type: user }, position: { x: 800, y: 80 } }
+  - { id: end, kind: "bpmn:endEvent", position: { x: 980, y: 100 } }
+edges:
+  - { id: f1, from: start, to: a }
+  - { id: f2, from: a, to: inner }
+  - { id: f3, from: i_s, to: x }
+  - { id: f4, from: x, to: i_e }
+  - { id: f5, from: inner, to: b }
+  - { id: f6, from: warn, to: fix }
+  - { id: f7, from: fix, to: b }
+  - { id: f8, from: b, to: c }
+  - { id: f9, from: c, to: end }
+"#;
+
+#[test]
+fn several_steps_with_a_boundary_path_and_a_sub_process_inside_group_run_and_ungroup() {
+    let app = App::temporary().unwrap();
+    let p = run(&app, "process_create", json!({ "source": MULTI }))["id"].as_str().unwrap().to_string();
+    let before = run(&app, "process_get", json!({ "process_id": p }));
+    let preview = run(
+        &app,
+        "node_group",
+        json!({ "process_id": p, "node_ids": ["a", "inner", "fix", "b"], "id": "work", "dry_run": true }),
+    );
+    assert_eq!(preview["preview"]["boundary_events"], json!(["warn"]), "{}", preview["preview"]);
+    assert_eq!(preview["preview"]["moved"], json!(["a", "b", "fix", "inner"]));
+    let grouped = run(&app, "node_group", json!({ "process_id": p, "node_ids": ["a", "inner", "fix", "b"], "id": "work" }));
+    let g = &grouped["process"]["graph"];
+    let parent = |id: &str| g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).unwrap()["parent"].clone();
+    for (id, want) in
+        [("a", "work"), ("warn", "work"), ("fix", "work"), ("inner", "work"), ("b", "work"), ("x", "inner"), ("c", "")]
+    {
+        assert_eq!(parent(id).as_str().unwrap_or(""), want, "{id}");
+    }
+    assert_eq!(grouped["process"]["warnings"], before["warnings"]);
+
+    // An item goes through it: into the new frame, through the nested one, out to the end.
+    let item = run(&app, "item_create", json!({ "process_id": p, "name": "one" }))["id"].as_str().unwrap().to_string();
+    for node in ["a", "x", "b", "c"] {
+        run(&app, "state_close", json!({ "item_id": item, "node_id": node }));
+    }
+    assert_eq!(run(&app, "item_get", json!({ "item_id": item }))["status"], "completed");
+    run(&app, "item_delete", json!({ "item_id": item }));
+
+    let ungrouped = run(&app, "node_ungroup", json!({ "process_id": p, "node_id": "work" }));
+    assert_eq!(meaning(&ungrouped["process"]["graph"]), meaning(&before["graph"]), "ungrouping gives the process back");
+}
+
+#[test]
+fn a_frame_that_means_something_is_not_ungrouped_and_compensation_stays_in_its_scope() {
+    let app = App::temporary().unwrap();
+    let frame = |data: &str| {
+        format!(
+            r#"
+name: Framed
+nodes:
+  - {{ id: s, kind: "bpmn:startEvent" }}
+  - {{ id: box, kind: "bpmn:subProcess", name: Box, data: {data} }}
+  - {{ id: bs, kind: "bpmn:startEvent", parent: box }}
+  - {{ id: t, kind: "bpmn:task", parent: box, data: {{ task_type: user }} }}
+  - {{ id: be, kind: "bpmn:endEvent", parent: box }}
+  - {{ id: e, kind: "bpmn:endEvent" }}
+edges:
+  - {{ from: s, to: box }}
+  - {{ from: bs, to: t }}
+  - {{ from: t, to: be }}
+  - {{ from: box, to: e }}
+"#
+        )
+    };
+    for (data, why) in [
+        ("{ loop: { condition: \"again = true\" } }", "in a loop"),
+        ("{ ad_hoc: true }", "ad-hoc"),
+        ("{ transaction: true }", "transaction"),
+        ("{ own_variables: true }", "its own variables"),
+        ("{ input: { a: b } }", "maps variables"),
+        ("{ output: { a: b } }", "maps variables"),
+        ("{ multi_instance: { collection: xs, element: x } }", "once per element"),
+    ] {
+        let id = run(&app, "process_create", json!({ "source": frame(data) }))["id"].as_str().unwrap().to_string();
+        let refused = fails(&app, "node_ungroup", json!({ "process_id": id, "node_id": "box" }));
+        assert!(refused.contains(why), "{data}: {refused}");
+        // And nothing changed.
+        assert_eq!(run(&app, "process_get", json!({ "process_id": id }))["version"], 1, "{data}");
+    }
+    // A plain one is ungrouped.
+    let plain = run(&app, "process_create", json!({ "source": frame("{}") }))["id"].as_str().unwrap().to_string();
+    run(&app, "node_ungroup", json!({ "process_id": plain, "node_id": "box" }));
+
+    // Compensation: an action that can be undone, its handler and the throw that undoes what completed in its scope.
+    let comp = run(
+        &app,
+        "process_create",
+        json!({ "source": r#"
+name: Compensated
+nodes:
+  - { id: s, kind: "bpmn:startEvent" }
+  - { id: book, kind: "bpmn:task", name: Book, data: { task_type: user } }
+  - { id: undo_on, kind: "bpmn:boundaryEvent", attached_to: book, data: { event_type: compensation } }
+  - { id: cancel, kind: "bpmn:task", name: Cancel booking, data: { task_type: user, for_compensation: true } }
+  - { id: check, kind: "bpmn:task", name: Check, data: { task_type: user } }
+  - { id: undo_all, kind: "bpmn:intermediateEvent", name: Undo all, data: { event_type: compensation, throw: true } }
+  - { id: e, kind: "bpmn:endEvent" }
+edges:
+  - { from: s, to: book }
+  - { from: book, to: check }
+  - { from: check, to: undo_all }
+  - { from: undo_all, to: e }
+  - { kind: "bpmn:association", from: undo_on, to: cancel }
+"# }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let book = fails(&app, "node_group", json!({ "process_id": comp, "node_ids": ["book"] }));
+    assert!(book.contains("compensation"), "{book}");
+    let check = fails(&app, "node_group", json!({ "process_id": comp, "node_ids": ["check"] }));
+    assert!(check.contains("compensates what completed in its scope"), "{check}");
+}

@@ -33,12 +33,14 @@ export function ProcessPage() {
   // Kept here so they survive that replacement: the open tab and the remarks of the last import.
   const [tab, setTab] = useState<Tab>("diagram");
   const [remarks, setRemarks] = useState<string[]>([]);
-  // What the editor shows and can undo, kept while the local copy is replaced by the server's.
-  const session = useRef<Session>(newSession());
+  // What the editor shows and can undo, per process, kept while the local copy is replaced by the
+  // server's. Picked while rendering, so an editor never starts with another process's view.
+  const sessions = useRef(new Map<string, Session>());
+  if (!sessions.current.has(processId)) sessions.current.set(processId, newSession());
+  const session = sessions.current.get(processId)!;
   useEffect(() => {
     setTab("diagram");
     setRemarks([]);
-    session.current = newSession();
   }, [processId]);
 
   if (process.error || meta.error) {
@@ -60,7 +62,7 @@ export function ProcessPage() {
       onTab={setTab}
       remarks={remarks}
       onRemarks={setRemarks}
-      session={session.current}
+      session={session}
     />
   );
 }
@@ -101,6 +103,15 @@ function Editor(props: {
   const [description, setDescription] = useState(process.description);
   const [pinItems, setPinItems] = useState(process.pin_items);
   const session = props.session;
+  // View state naming what is no longer there (ungrouped, undone, deleted elsewhere) is dropped.
+  {
+    const ids = new Set([...process.graph.nodes.map((n) => n.id), ...process.graph.edges.map((e) => e.id)]);
+    const keep = (set: Set<string>) => new Set([...set].filter((id) => ids.has(id)));
+    session.collapsed = keep(session.collapsed);
+    session.chosen = keep(session.chosen);
+    if (session.focus && !ids.has(session.focus)) session.focus = null;
+    if (session.selection && !ids.has(session.selection.id)) session.selection = null;
+  }
   const [selection, setSelectionState] = useState<Selection | null>(session.selection);
   const setSelection = useCallback(
     (sel: Selection | null) => {
@@ -134,6 +145,14 @@ function Editor(props: {
   const [, bump] = useState(0);
   const graphNow = useRef(graph);
   graphNow.current = graph;
+  // The same when the diagram changes under the view (undo, redo): nothing stays dimmed or chosen for a node that went.
+  useEffect(() => {
+    const ids = new Set(graph.nodes.map((n) => n.id));
+    if (focus && !ids.has(focus)) setFocus(null);
+    if ([...chosen].some((id) => !ids.has(id))) setChosen(new Set([...chosen].filter((id) => ids.has(id))));
+    if ([...collapsed].some((id) => !ids.has(id))) setCollapsed(new Set([...collapsed].filter((id) => ids.has(id))));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [graph]);
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [saveError, setSaveError] = useState("");
   const [dialog, setDialog] = useState<"template" | "instantiate" | null>(null);

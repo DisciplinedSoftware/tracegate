@@ -115,6 +115,7 @@ await viewer.getByRole("button", { name: /release 4\.2/ }).click();
 await viewer.getByRole("heading", { name: /release 4\.2/ }).waitFor();
 await viewer.getByRole("img", { name: "Process diagram" }).waitFor();
 await viewer.getByLabel("Review the release (here now)").waitFor();
+assert.equal(await viewer.getByLabel("Review the release (here now)").getAttribute("aria-description"), null, "a step with nothing holding it has no mark");
 const history = viewer.getByRole("table", { name: "History" });
 await history.getByRole("cell", { name: "Review the release" }).waitFor();
 const evidence = viewer.getByRole("link", { name: "checks.csv" });
@@ -131,6 +132,8 @@ await viewer.screenshot({ path: `${shots}/sharing-viewer.png`, fullPage: true })
 
 // The failed attempt, and everything else of the revision.
 await viewer.getByRole("button", { name: /nightly 17/ }).click();
+// What holds a step is said on it, in words: the failed run, and nothing on a step without one.
+assert.match((await viewer.locator('g[aria-label^="Run the checks"]').getAttribute("aria-description")) ?? "", /run failed/);
 const attempts = viewer.getByRole("table", { name: "Attempts" });
 await attempts.getByRole("cell", { name: "failed" }).first().waitFor();
 await attempts.getByRole("cell", { name: "3", exact: true }).first().waitFor();

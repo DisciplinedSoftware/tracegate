@@ -23,6 +23,13 @@ BIN="$ROOT/backend/target/debug/tracegate"
 (cd "$ROOT/e2e/feel" && { [ -d node_modules/feelin ] || npm ci --no-fund --no-audit; })
 (cd "$ROOT/frontend" && { [ -d node_modules ] || npm install --no-fund --no-audit; } && npm run build --silent)
 (cd "$ROOT/e2e" && { [ -d node_modules/bpmn-js ] || npm install --no-fund --no-audit; })
+# The viewer is read-only: the scripts it loads (its entry and what it imports) call nothing of the desktop.
+viewer_js=$(grep -o 'assets/[A-Za-z0-9_-]*\.js' "$ROOT/frontend/dist/viewer.html" | sort -u)
+for f in $viewer_js; do
+  if grep -qE 'states/close|/api/processes|/api/items|processUpdate|itemTrace|/sharing/publish' "$ROOT/frontend/dist/$f"; then
+    echo "the viewer's $f calls the desktop" >&2; exit 1
+  fi
+done
 
 # The publication service of the sharing check: its publisher is made before the desktop starts,
 # and its credential reaches the desktop through the environment, not the system's credential store.
