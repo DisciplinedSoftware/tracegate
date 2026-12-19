@@ -269,7 +269,8 @@ fn a_timeout_stops_the_whole_tree() {
 fn a_cancelled_job_has_its_whole_tree_stopped() {
     let f = Fixture::new();
     let app = Arc::new(App::temporary().unwrap());
-    let p = process_with(&app, &f, "1h");
+    // It holds a lock, which outlasts the cancellation until the worker has stopped the tree.
+    let p = process_with(&app, &f, "1h, resources: [{ key: \"name:tree\" }]");
     app.run("item_create", json!({ "process_id": p["id"], "name": "i", "variables": { "dir": f.dir.to_string_lossy() } }), "cli")
         .unwrap();
     let (stop, threads) = start_worker(&app, &f.dir.join("work"), 3.0);
@@ -277,6 +278,15 @@ fn a_cancelled_job_has_its_whole_tree_stopped() {
     let job = job_status(&app);
     app.run("job_cancel", json!({ "job_id": job["id"] }), "cli").unwrap();
     f.assert_all_stopped();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let held = app.run("resource_status", json!({}), "cli").unwrap()["holds"].clone();
+        if held.as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the worker did not say it stopped the command: {held}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
     stop.store(true, Ordering::Relaxed);
     for t in threads {
         t.join().unwrap();

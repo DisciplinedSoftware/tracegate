@@ -613,6 +613,24 @@ edges:
 "#,
     );
     assert!(fails(&app, "process_create", json!({ "source": cycle })).contains("require each other"));
+    // A path that ends without an end event would end the item where no check is looked at.
+    let dead_end = source(
+        r#"
+name: Dead end
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: check, kind: "bpmn:task", run: { command: ./c, result: CONTRACT }, data: { mandatory: { accept: [pass] } } }
+  - { id: choice, kind: "bpmn:exclusiveGateway" }
+  - { id: note, kind: "bpmn:task", name: Just a note, trigger: manual }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: choice }
+  - { from: choice, to: check }
+  - { from: choice, to: note }
+  - { from: check, to: end }
+"#,
+    );
+    assert!(fails(&app, "process_create", json!({ "source": dead_end })).contains("'Just a note' has no way out"));
 
     // A strict process always pins its items.
     let p = run(&app, "process_create", json!({ "source": source(RELEASE) }));

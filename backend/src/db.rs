@@ -285,7 +285,7 @@ CREATE TABLE IF NOT EXISTS job_attempts (
     worker        TEXT NOT NULL DEFAULT '',
     started_at    TEXT NOT NULL,
     finished_at   TEXT,
-    -- running, completed, failed, lost, withdrawn, uncertain
+    -- running, completed, failed, lost, withdrawn, stopped (by its worker after it was withdrawn), uncertain
     status        TEXT NOT NULL DEFAULT 'running',
     exit_code     INTEGER,
     outcome       TEXT NOT NULL DEFAULT '',

@@ -48,6 +48,15 @@ pub fn ops() -> Vec<Op> {
         .quiet()
         .internal(),
         op(
+            "job_stopped",
+            "POST",
+            "/jobs/{job_id}/stopped",
+            "For the desktop's own workers: the command of a job that was taken away from this worker (cancelled, closed, given to another) has stopped. What it held (resource locks, capacity slots) is let go.",
+            job_stopped,
+        )
+        .quiet()
+        .internal(),
+        op(
             "job_complete",
             "POST",
             "/jobs/{job_id}/complete",
@@ -306,6 +315,29 @@ struct HeartbeatInput {
     /// The token returned by job_claim.
     token: String,
     lease_seconds: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StoppedInput {
+    job_id: String,
+    /// The token the attempt was claimed with.
+    token: String,
+}
+
+fn job_stopped(ctx: &Ctx, input: StoppedInput) -> Result<Value> {
+    // The job lost its token when it was taken away; the attempt keeps it.
+    let attempt: Option<i64> = ctx
+        .tx
+        .query_row("SELECT attempt FROM job_attempts WHERE job_id = ?1 AND token = ?2", params![input.job_id, input.token], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(attempt) = attempt else {
+        // Its item was deleted, or this is not the worker's attempt: nothing it may let go of.
+        return Ok(json!({ "released": 0 }));
+    };
+    Ok(json!({ "released": crate::locks::stopped(ctx, &input.job_id, attempt)? }))
 }
 
 fn job_heartbeat(ctx: &Ctx, input: HeartbeatInput) -> Result<Value> {

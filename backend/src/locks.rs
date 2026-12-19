@@ -95,17 +95,18 @@ pub fn canonical(key: &str) -> std::result::Result<String, String> {
     if value.is_empty() {
         return Err(format!("the resource '{key}' names nothing (a variable it uses may be empty)"));
     }
-    let value = match kind {
-        "path" | "worktree" => normalize_path(value).ok_or_else(|| {
+    let (kind, value) = match kind {
+        // A worktree is a directory: the same lock as the path.
+        "path" | "worktree" => ("path", normalize_path(value).ok_or_else(|| {
             format!("the {kind} '{value}' is not an absolute path; a lock on a relative path would mean a different thing on each machine")
-        })?,
+        })?),
         "branch" => {
             let (repo, branch) =
                 value.split_once('#').ok_or_else(|| format!("the branch '{value}' needs its repository: <repository>#<branch>"))?;
             let repo = normalize_path(repo).unwrap_or_else(|| repo.trim().trim_end_matches('/').trim_end_matches(".git").to_string());
-            format!("{repo}#{}", branch.trim())
+            ("branch", format!("{repo}#{}", branch.trim()))
         }
-        "baseline" | "name" => value.split_whitespace().collect::<Vec<_>>().join(" "),
+        "baseline" | "name" => (kind, value.split_whitespace().collect::<Vec<_>>().join(" ")),
         other => return Err(format!("the resource kind '{other}' is unknown")),
     };
     Ok(format!("{kind}:{value}"))
@@ -128,7 +129,25 @@ fn normalize_path(text: &str) -> Option<String> {
             p => parts.push(p),
         }
     }
-    Some(format!("{prefix}/{}", parts.join("/")))
+    let path = format!("{prefix}/{}", parts.join("/"));
+    // Where file names do not tell case apart (Windows, and macOS as installed), neither do locks.
+    Some(if cfg!(any(windows, target_os = "macos")) || !prefix.is_empty() { path.to_lowercase() } else { path })
+}
+
+/// Whether two resource keys are one thing to lock: the same key, or two paths one of which
+/// is inside the other (a lock on a directory covers what is in it).
+pub fn overlaps(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.strip_prefix("path:"), b.strip_prefix("path:")) {
+        (Some(a), Some(b)) => inside(a, b) || inside(b, a),
+        _ => false,
+    }
+}
+
+fn inside(inner: &str, outer: &str) -> bool {
+    outer == "/" || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// What queued work needs, worked out from the item's variables and frozen with it:
@@ -287,7 +306,9 @@ impl Board {
         for r in c.claims["resources"].as_array().into_iter().flatten() {
             let key = r["key"].as_str().unwrap_or_default();
             let wants_write = r["mode"] == "write";
-            for h in self.holds.iter().filter(|h| h.key == key && h.holder != c.id) {
+            // What it holds already (kept from an attempt in doubt) no other claim can take from it.
+            let own = self.holds.iter().any(|h| h.holder == c.id && h.key == key);
+            for h in self.holds.iter().filter(|h| overlaps(&h.key, key) && h.holder != c.id && !h.key.starts_with("capacity:")) {
                 if wants_write || h.mode == "write" {
                     out.push((
                         format!(
@@ -301,10 +322,16 @@ impl Board {
                     ));
                 }
             }
-            if let Some((mode, by)) = self.reserved_keys.get(key)
-                && (wants_write || mode == "write")
-            {
-                out.push((format!("{key} is wanted first ({mode}) by '{by}', which has waited longer"), key.to_string()));
+            if own {
+                continue;
+            }
+            for (reserved, (mode, by)) in self.reserved_keys.iter().filter(|(k, _)| overlaps(k, key)) {
+                if wants_write || mode == "write" {
+                    out.push((
+                        format!("{reserved} is wanted first ({mode}) by '{by}', which has waited longer"),
+                        key.to_string(),
+                    ));
+                }
             }
         }
         for (pool, amount) in c.claims["capacity"].as_object().into_iter().flatten() {
@@ -328,25 +355,21 @@ impl Board {
         out
     }
 
-    /// Waiting work reserves what it waits for.
+    /// Waiting work reserves every resource it needs, so that younger work cannot take them from
+    /// it one by one; and the capacity pools it waits for.
     fn reserve(&mut self, c: &Candidate, waits_for: &[(String, String)]) {
         let by = format!("{} of {}", c.node_name, c.item_name);
         for (_, key) in waits_for {
             if let Some(pool) = key.strip_prefix("capacity:") {
                 self.reserved_pools.entry(pool.to_string()).or_insert_with(|| by.clone());
-            } else {
-                let mode = c.claims["resources"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|r| r["key"] == json!(key))
-                    .and_then(|r| r["mode"].as_str())
-                    .unwrap_or("write")
-                    .to_string();
-                let entry = self.reserved_keys.entry(key.clone()).or_insert_with(|| (mode.clone(), by.clone()));
-                if mode == "write" {
-                    entry.0 = mode;
-                }
+            }
+        }
+        for r in c.claims["resources"].as_array().into_iter().flatten() {
+            let (key, mode) =
+                (r["key"].as_str().unwrap_or_default().to_string(), r["mode"].as_str().unwrap_or("write").to_string());
+            let entry = self.reserved_keys.entry(key).or_insert_with(|| (mode.clone(), by.clone()));
+            if mode == "write" {
+                entry.0 = mode;
             }
         }
     }
@@ -400,8 +423,10 @@ fn take(ctx: &Ctx, c: &Candidate) -> Result<()> {
             |r| r.get(0),
         )?;
         if kept {
+            // Taken again, the work runs and reports under a worker: what it holds is no longer in
+            // doubt, and is released by the same rules as any other.
             ctx.tx.execute(
-                "UPDATE holds SET generation = ?3 WHERE holder = ?1 AND key = ?2 AND released_at IS NULL",
+                "UPDATE holds SET generation = ?3, in_doubt = '' WHERE holder = ?1 AND key = ?2 AND released_at IS NULL",
                 params![c.id, key, generation],
             )?;
             continue;
@@ -420,6 +445,24 @@ fn take(ctx: &Ctx, c: &Candidate) -> Result<()> {
 /// until it completes or is reconciled.
 pub fn release_settled(ctx: &Ctx) -> Result<()> {
     let at = now();
+    // Taken away while it ran (cancelled, its state closed, its item deleted): the command goes on
+    // until its worker stops it, and holds until the worker says so (`stopped`).
+    // A protected command whose outcome is not settled holds until it is.
+    ctx.tx.execute(
+        "UPDATE holds SET in_doubt = 'the outcome of its protected command is not settled'
+          WHERE released_at IS NULL AND holder_kind = 'job' AND in_doubt = '' AND mode != 'read'
+            AND holder IN (SELECT id FROM jobs WHERE status != 'running' AND recovery IN ('unresolved', 'blocked'))",
+        [],
+    )?;
+    ctx.tx.execute(
+        "UPDATE holds SET in_doubt = 'its command was taken away while it ran; waiting for its worker to confirm it stopped'
+          WHERE released_at IS NULL AND holder_kind = 'job' AND in_doubt = ''
+            AND (NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = holds.holder)
+                 OR EXISTS (SELECT 1 FROM jobs j JOIN job_attempts a ON a.job_id = j.id
+                             WHERE j.id = holds.holder AND j.status != 'running'
+                               AND a.attempt = holds.generation AND a.status IN ('running', 'withdrawn')))",
+        [],
+    )?;
     ctx.tx.execute(
         "UPDATE holds SET released_at = ?1, released_why = 'its attempt ended'
           WHERE released_at IS NULL AND holder_kind = 'job' AND in_doubt = ''
@@ -436,11 +479,27 @@ pub fn release_settled(ctx: &Ctx) -> Result<()> {
     ctx.tx.execute(
         "UPDATE holds SET released_at = ?1, released_why = 'the request ended'
           WHERE released_at IS NULL AND holder_kind = 'request'
-            AND holder IN (SELECT id FROM external_requests WHERE status IN ('completed', 'cancelled', 'withdrawn')
-                                                            AND recovery NOT IN ('unresolved', 'blocked'))",
+            AND (NOT EXISTS (SELECT 1 FROM external_requests r WHERE r.id = holds.holder)
+                 OR holder IN (SELECT id FROM external_requests
+                                WHERE status IN ('completed', 'cancelled', 'withdrawn', 'pending')
+                                  AND recovery NOT IN ('unresolved', 'blocked')))",
         [&at],
     )?;
     Ok(())
+}
+
+/// A worker stopped the command of a job that was taken away from it: what that attempt held goes.
+pub fn stopped(ctx: &Ctx, job_id: &str, attempt: i64) -> Result<usize> {
+    ctx.tx.execute(
+        "UPDATE job_attempts SET status = 'stopped' WHERE job_id = ?1 AND attempt = ?2 AND status IN ('running', 'withdrawn')",
+        params![job_id, attempt],
+    )?;
+    Ok(ctx.tx.execute(
+        "UPDATE holds SET released_at = ?3, released_why = 'its worker stopped the command'
+          WHERE holder = ?1 AND generation <= ?2 AND released_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND (status = 'running' OR recovery IN ('unresolved', 'blocked')))",
+        params![job_id, attempt, now()],
+    )?)
 }
 
 /// The outcome of a job's attempt is in doubt: its write locks and capacity slots stay held whatever
@@ -472,14 +531,21 @@ pub fn release_by_hand(ctx: &Ctx, hold_id: &str, actor: &str, reason: &str) -> R
     if !released.is_empty() {
         return Err(AppError::conflict(format!("the hold {hold_id} was already released")));
     }
+    // A holder that no longer exists (its item was deleted) runs nothing this workspace knows of.
     let running: bool = if kind == "job" {
-        ctx.tx.query_row("SELECT status = 'running' FROM jobs WHERE id = ?1", [&holder], |r| r.get(0))?
+        ctx.tx
+            .query_row("SELECT status = 'running' FROM jobs WHERE id = ?1", [&holder], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false)
     } else {
-        ctx.tx.query_row(
-            "SELECT status IN ('claimed', 'running', 'cancel_requested') FROM external_requests WHERE id = ?1",
-            [&holder],
-            |r| r.get(0),
-        )?
+        ctx.tx
+            .query_row(
+                "SELECT status IN ('claimed', 'running', 'cancel_requested') FROM external_requests WHERE id = ?1",
+                [&holder],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false)
     };
     if running && doubt.is_empty() {
         return Err(AppError::conflict(

@@ -278,3 +278,106 @@ fn needs_that_cannot_be_met_are_refused_early() {
 fn rand_name() -> String {
     tracegate::db::new_id("p")
 }
+
+fn hold_of(app: &App, holder: &Value) -> Value {
+    status(app)["holds"].as_array().unwrap().iter().find(|h| h["holder"] == *holder).cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn work_taken_away_while_it_runs_holds_until_its_worker_says_it_stopped() {
+    let app = App::temporary().unwrap();
+    let p = process(&app, "Writers", "Write", "resources: [{ key: \"name:target\" }]");
+    item(&app, &p, "first", json!({}));
+    item(&app, &p, "rival", json!({}));
+    let first = claim(&app);
+    run(&app, "job_cancel", json!({ "job_id": first["id"], "actor": "ann" }));
+    assert!(claim(&app).is_null(), "the cancelled command may still be running");
+    let hold = hold_of(&app, &first["id"]);
+    assert!(hold["in_doubt"].as_str().unwrap().contains("waiting for its worker"), "{hold}");
+    // Someone else's word is not the worker's.
+    assert_eq!(run(&app, "job_stopped", json!({ "job_id": first["id"], "token": "not-it" }))["released"], 0);
+    assert_eq!(run(&app, "job_stopped", json!({ "job_id": first["id"], "token": first["token"] }))["released"], 1);
+    let rival = claim(&app);
+    assert_eq!(claimed_item(&rival), "rival");
+
+    // The item of a running writer is deleted: nothing is left to say it stopped; a person decides.
+    item(&app, &p, "third", json!({}));
+    run(&app, "item_delete", json!({ "item_id": rival["item"]["id"] }));
+    assert!(claim(&app).is_null(), "the deleted item's command may still be running");
+    let hold = hold_of(&app, &rival["id"]);
+    assert!(!hold.is_null(), "{}", status(&app));
+    run(&app, "hold_release", json!({ "hold_id": hold["id"], "reason": "the worker host was checked", "actor": "ann" }));
+    assert_eq!(claimed_item(&claim(&app)), "third");
+}
+
+#[test]
+fn work_given_out_again_keeps_its_place_and_is_no_longer_in_doubt() {
+    let app = App::temporary().unwrap();
+    // B is older and waits for a pool nobody serves now; A runs, loses its worker and is given out again.
+    let b = process(&app, "Gpu", "On the gpu", "pool: gpu, resources: [{ key: \"name:model\" }]");
+    let a = process(&app, "Cpu", "On the cpu", "resources: [{ key: \"name:model\" }]");
+    item(&app, &b, "b", json!({}));
+    let a_id = item(&app, &a, "a", json!({}));
+    let lost = run(&app, "job_claim", json!({ "worker": "w", "lease_seconds": 0 }))["job"].clone();
+    assert_eq!(claimed_item(&lost), "a", "b is for another pool");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let again = claim(&app);
+    assert_eq!(again["id"], lost["id"], "a keeps its lock and is not stopped by b's place in the queue");
+    let hold = hold_of(&app, &again["id"]);
+    assert_eq!(hold["in_doubt"], "", "it runs and reports again");
+    assert!(fails(&app, "hold_release", json!({ "hold_id": hold["id"], "reason": "x" })).contains("running"));
+    run(&app, "job_fail", json!({ "job_id": again["id"], "token": again["token"], "error": "broke" }));
+    assert!(hold_of(&app, &again["id"]).is_null() || status(&app)["holds"].as_array().unwrap().is_empty(), "{}", status(&app));
+    assert_eq!(claimed_item(&run(&app, "job_claim", json!({ "worker": "g", "pools": ["gpu"] }))["job"]), "b");
+    let _ = a_id;
+}
+
+#[test]
+fn waiting_work_keeps_every_resource_it_needs_and_directories_cover_what_is_in_them() {
+    let app = App::temporary().unwrap();
+    let one = process(&app, "One", "Hold one", "resources: [{ key: \"name:one\" }]");
+    let both = process(&app, "Both", "Both", "resources: [{ key: \"name:one\" }, { key: \"name:two\" }]");
+    let two = process(&app, "Two", "Two", "resources: [{ key: \"name:two\" }]");
+    item(&app, &one, "x", json!({}));
+    item(&app, &both, "both", json!({}));
+    item(&app, &two, "y", json!({}));
+    let x = claim(&app);
+    assert_eq!(claimed_item(&x), "x");
+    assert!(claim(&app).is_null(), "y must not take 'two' from 'both', which waited longer");
+    done(&app, &x);
+    let both_job = claim(&app);
+    assert_eq!(claimed_item(&both_job), "both");
+    done(&app, &both_job);
+    done(&app, &claim(&app));
+
+    let dir = process(&app, "Dir", "Whole tree", "resources: [{ key: \"path:${p}\" }]");
+    item(&app, &dir, "tree", json!({ "p": "/work" }));
+    item(&app, &dir, "inside", json!({ "p": "/work/repo" }));
+    item(&app, &dir, "beside", json!({ "p": "/workshop" }));
+    let wt = process(&app, "Wt", "Worktree", "resources: [{ key: \"worktree:${p}\" }]");
+    let tree = claim(&app);
+    assert_eq!(claimed_item(&tree), "tree");
+    assert_eq!(claimed_item(&claim(&app)), "beside", "/workshop is not inside /work");
+    assert!(claim(&app).is_null(), "/work/repo is inside /work");
+    done(&app, &tree);
+    let inside = claim(&app);
+    assert_eq!(claimed_item(&inside), "inside");
+    item(&app, &wt, "same", json!({ "p": "/work/repo/" }));
+    assert!(claim(&app).is_null(), "a worktree is the directory it is");
+    done(&app, &inside);
+    assert_eq!(claim(&app)["spec"]["claims"]["resources"][0]["key"], "path:/work/repo");
+}
+
+#[test]
+fn a_protected_writer_cancelled_while_it_ran_holds_until_settled() {
+    let app = App::temporary().unwrap();
+    let contract = "result: { version: 1, outcomes: { done: { exit_codes: [0] } } }";
+    let p = process(&app, "Deploys", "Deploy", &format!("protected: true, {contract}, resources: [{{ key: \"name:prod\" }}]"));
+    item(&app, &p, "deploy", json!({}));
+    item(&app, &p, "next", json!({}));
+    let job = run(&app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract", "protected"] }))["job"].clone();
+    run(&app, "job_cancel", json!({ "job_id": job["id"] }));
+    run(&app, "job_stopped", json!({ "job_id": job["id"], "token": job["token"] }));
+    assert!(run(&app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract", "protected"] }))["job"].is_null());
+    assert!(hold_of(&app, &job["id"])["in_doubt"].as_str().unwrap().contains("not settled"), "{}", status(&app));
+}

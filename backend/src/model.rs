@@ -1618,6 +1618,22 @@ impl Graph {
                 }
             }
         }
+        // The proof is looked at where a path ends, at an end event: a step with no way out would
+        // end the item without it.
+        if self.is_strict() {
+            for n in self
+                .nodes
+                .iter()
+                .filter(|n| n.role().is_flow() && n.role() != Role::End && !n.for_compensation() && !n.is_event_sub())
+            {
+                if self.flow_out(&n.id).is_empty() {
+                    return Err(AppError::invalid(format!(
+                        "'{}' has no way out: in a process with mandatory actions every path ends at an end event, where the checks are looked at",
+                        n.label()
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 

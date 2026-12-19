@@ -407,7 +407,13 @@ fn finish(
         Ended::Stopped => {
             tracing::info!("job {job_id}: stopped because the worker is shutting down; the engine will hand it out again")
         }
-        Ended::Withdrawn => tracing::info!("job {job_id}: the engine withdrew the job; its command was stopped"),
+        Ended::Withdrawn => {
+            tracing::info!("job {job_id}: the engine withdrew the job; its command was stopped");
+            // What the job held is let go only now that nothing of it runs.
+            if let Err(e) = client.call_patiently("job_stopped", json!({ "job_id": job_id, "token": token }), stop) {
+                tracing::warn!("job {job_id}: could not say its command stopped: {}", e.message);
+            }
+        }
         Ended::LeaseLost => tracing::warn!(
             "job {job_id}: no heartbeat reached the server for longer than the lease; the command was stopped, as the engine has taken the job back"
         ),
