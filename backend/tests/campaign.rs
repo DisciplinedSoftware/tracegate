@@ -287,6 +287,40 @@ fn a_campaign_is_counted_once_the_same_locally_and_published() {
     assert_eq!(plain_report["totals"]["coverage"]["denominator"]["kind"], "empty");
     assert_eq!(plain_report["totals"]["coverage"]["value"], Value::Null);
 
+    // r3 deleted: its receipts keep it, archived. It is still counted, in its own figure too, and
+    // marked wherever it is listed; the report can leave it out.
+    let gone = run(&app, "item_delete", json!({ "item_id": r3 }));
+    assert_eq!(gone["archived"], json!(r3), "{gone}");
+    let with = run(&app, "report_campaign", json!({ "campaign_id": campaign }));
+    assert_eq!(count(&with["totals"], "runs.total"), 6, "{}", with["totals"]["counts"]);
+    assert_eq!(count(&with["totals"], "runs.archived"), 2, "r3 and the unit it called");
+    let listed: Vec<&Value> = with["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["contributors"].as_object().unwrap().values())
+        .flat_map(|list| list.as_array().unwrap())
+        .filter(|c| c["item_id"] == json!(r3))
+        .collect();
+    assert!(listed.len() > 3, "r3 is listed under several figures");
+    assert!(listed.iter().all(|c| c["archived"] == json!(true)), "and marked archived in each: {listed:?}");
+    let without = run(&app, "report_campaign", json!({ "campaign_id": campaign, "archived": false }));
+    assert_eq!(without["scope"]["archived"], false);
+    assert_eq!(count(&without["totals"], "runs.archived"), 0);
+    assert_eq!(count(&without["totals"], "runs.total"), 4, "r1, r2 and r1's two units");
+    assert!(!without.to_string().contains(&format!("\"{r3}\"")), "r3 is left out");
+    let put_away: Vec<String> = with["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["contributors"]["runs.archived"].as_array().cloned().unwrap_or_default())
+        .map(|c| c["item_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(put_away.len(), 2);
+    let unit = put_away.iter().find(|id| **id != r3).unwrap();
+    assert_eq!(run(&app, "item_get", json!({ "item_id": unit }))["parent_item_id"], json!(r3));
+    assert!(!without.to_string().contains(&format!("\"{unit}\"")), "and so is the unit it called");
+
     // Published: the same numbers, at the moment the revision was taken; no other project's runs.
     let share = Arc::new(
         Share::open(Config { data_dir: dir.join("service"), max_bytes: None, viewer_dir: None, secure_cookies: false }).unwrap(),
@@ -327,6 +361,13 @@ fn a_campaign_is_counted_once_the_same_locally_and_published() {
     assert_eq!(listed, ["Empty", "Spring"]);
     let all = record("report:campaign:all");
     assert_eq!(count(&all["totals"], "runs.total"), 6, "the project's runs only");
+    // And without the archived runs, as the desktop gives it.
+    let published_without = record(&format!("report:campaign:{campaign}/without-archived"));
+    let local_without = run(&app, "report_campaign", json!({ "campaign_id": campaign, "as_of": taken_at, "archived": false }));
+    assert_eq!(numbers(&published_without), numbers(&local_without));
+    assert_eq!(count(&published["totals"], "runs.archived"), 2);
+    assert_eq!(count(&published_without["totals"], "runs.archived"), 0);
+    assert!(record("report:campaign:all/without-archived")["scope"]["archived"] == json!(false));
     let everything =
         serde_json::to_string(&entries.iter().map(|e| record(e["id"].as_str().unwrap())).collect::<Vec<_>>()).unwrap();
     assert!(!everything.contains(&p1), "nothing of another project is published");

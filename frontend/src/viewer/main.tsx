@@ -189,7 +189,7 @@ interface IndexRecord {
 /** The records a view of the selection needs. */
 function needs(selected: Selection | null, index: IndexRecord | undefined): string[] {
   if (!selected || !index) return [];
-  if (selected.kind === "campaign") return [`report:campaign:${selected.id}`];
+  if (selected.kind === "campaign") return [`report:campaign:${selected.id}`, `report:campaign:${selected.id}/without-archived`];
   if (selected.kind === "process") return [`process:${selected.id}`, `process:${selected.id}/drawing`, `process:${selected.id}/audit`];
   if (selected.kind !== "item") return [];
   const process = index.processes.find((p) => p.items.some((i) => i.id === selected.id))?.id;
@@ -214,6 +214,8 @@ function Revision(props: {
   const base = `${encodeURIComponent(project)}/revisions/${revision}`;
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [records, setRecords] = useState<Record<string, unknown>>({});
+  // Archived runs are counted in a campaign report unless the reader leaves them out.
+  const [withArchived, setWithArchived] = useState(true);
   const { selected, onSelect: setSelected } = props;
   const byId = useMemo(() => {
     const m: Record<string, Entry> = {};
@@ -272,6 +274,8 @@ function Revision(props: {
   }, [selected, index]);
   const projectRecord = record<{ name: string; description: string }>("project");
   const committed = props.revisions.find((r) => r.revision === revision);
+  const reportSuffix =
+    !withArchived && selected?.kind === "campaign" && byId[`report:campaign:${selected.id}/without-archived`] ? "/without-archived" : "";
   return (
     <main className="viewer">
       <header className="viewer-head">
@@ -345,11 +349,16 @@ function Revision(props: {
           ) : selected.kind === "campaign" ? (
             !byId[`report:campaign:${selected.id}`] ? (
               <p className="muted">This revision does not have that report.</p>
-            ) : record(`report:campaign:${selected.id}`) ? (
+            ) : record(`report:campaign:${selected.id}${reportSuffix}`) ? (
               <div>
                 <h2>{selected.id === "all" ? "All runs" : `Campaign: ${index?.campaigns?.find((c) => c.id === selected.id)?.name ?? ""}`}</h2>
+                {byId[`report:campaign:${selected.id}/without-archived`] && (
+                  <label>
+                    <input type="checkbox" checked={withArchived} onChange={(e) => setWithArchived(e.target.checked)} /> Include archived runs
+                  </label>
+                )}
                 <CampaignReport
-                  report={record<CampaignReportData>(`report:campaign:${selected.id}`)!}
+                  report={record<CampaignReportData>(`report:campaign:${selected.id}${reportSuffix}`)!}
                   note="Published: the numbers the desktop had when this revision was taken."
                   run={(item, label, visit) =>
                     index?.processes.some((p) => p.items.some((i) => i.id === item)) ? (

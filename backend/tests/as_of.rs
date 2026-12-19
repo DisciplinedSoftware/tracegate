@@ -255,6 +255,10 @@ fn a_report_as_of_a_moment_is_the_report_that_was_made_then() {
     assert_eq!(early["totals"]["counts"]["runs.total"], 1, "{}", early["totals"]["counts"]);
     let before_archive = run(&app, "report_campaign", json!({ "campaign_id": campaign, "as_of": at(4) }));
     assert_eq!(before_archive["totals"]["counts"]["runs.total"], 3 + 3, "r1, r3, r2 and the three units they called");
+    assert!(before_archive["totals"]["counts"].get("runs.archived").is_none(), "r3 was not archived yet");
+    let archived = run(&app, "report_campaign", json!({ "campaign_id": campaign, "as_of": at(5) }));
+    assert_eq!(archived["totals"]["counts"]["runs.archived"], 2, "r3 and the unit it called: {}", archived["totals"]["counts"]);
+    assert_eq!(archived["totals"]["counts"]["runs.total"], 3 + 3, "archived, still counted");
     // The waits open at moment 7, over at 8; r2, deleted since, was there at 7.
     let waiting = run(&app, "report_campaign", json!({ "project_id": project, "as_of": at(6) }));
     let counts = &waiting["totals"]["counts"];

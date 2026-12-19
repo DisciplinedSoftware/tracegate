@@ -1766,7 +1766,7 @@ export const api = {
       project_id: projectId ?? undefined,
     }),
   /** Campaign report (`report_campaign`): one campaign, or every run of a project. */
-  campaignReport: (scope: { campaign_id?: string; project_id?: string; as_of?: string }) =>
+  campaignReport: (scope: { campaign_id?: string; project_id?: string; as_of?: string; archived?: boolean }) =>
     call<CampaignReportData>("GET", "/reports/campaign", undefined, scope),
   overview: (processId?: string, projectId?: string | null) =>
     call<Overview>("GET", "/reports/overview", undefined, {

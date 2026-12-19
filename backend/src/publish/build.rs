@@ -358,23 +358,27 @@ pub fn build(ctx: &Ctx, project_id: &str, publisher_id: &str, revision: u64, par
     c.read_model("reports", "report:overview".into(), "Overview", "report_overview", json!({ "project_id": project_id }));
     // The campaign reports, computed as the desktop computes them, open intervals counted to the
     // moment the revision was taken: the same numbers as the desktop's at that moment.
-    c.read_model(
-        "reports",
-        "report:campaign:all".into(),
-        "All runs",
-        "report_campaign",
-        json!({ "project_id": project_id, "as_of": at }),
-    );
-    for r in &campaigns {
-        let id = r["id"].as_str().unwrap_or_default();
-        let name = r["name"].as_str().unwrap_or_default();
+    // Each also without its archived runs (`…/without-archived`): the reader's filter.
+    for archived in [true, false] {
+        let suffix = if archived { "" } else { "/without-archived" };
         c.read_model(
             "reports",
-            format!("report:campaign:{id}"),
-            name,
+            format!("report:campaign:all{suffix}"),
+            "All runs",
             "report_campaign",
-            json!({ "campaign_id": id, "as_of": at }),
+            json!({ "project_id": project_id, "as_of": at, "archived": archived }),
         );
+        for r in &campaigns {
+            let id = r["id"].as_str().unwrap_or_default();
+            let name = r["name"].as_str().unwrap_or_default();
+            c.read_model(
+                "reports",
+                format!("report:campaign:{id}{suffix}"),
+                name,
+                "report_campaign",
+                json!({ "campaign_id": id, "as_of": at, "archived": archived }),
+            );
+        }
     }
     c.read_model(
         "reports",

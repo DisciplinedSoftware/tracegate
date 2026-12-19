@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { AsOfPicker, asOfNote, useAsOf } from "../execution/AsOf";
@@ -16,9 +17,16 @@ export function Campaigns() {
     enabled: !!projectId,
   });
   const [asOf, setAsOf] = useAsOf();
+  // Archived runs are counted unless the reader leaves them out (`archived=0` in the address).
+  const [withArchived, setWithArchived] = useState(params.get("archived") !== "0");
   const report = useQuery({
-    queryKey: ["report-campaign", projectId, campaign, asOf],
-    queryFn: () => api.campaignReport({ ...(campaign ? { campaign_id: campaign } : { project_id: projectId! }), as_of: asOf }),
+    queryKey: ["report-campaign", projectId, campaign, asOf, withArchived],
+    queryFn: () =>
+      api.campaignReport({
+        ...(campaign ? { campaign_id: campaign } : { project_id: projectId! }),
+        as_of: asOf,
+        archived: withArchived ? undefined : false,
+      }),
     enabled: !!projectId,
     // A report of an earlier moment does not change.
     refetchInterval: asOf ? false : 10_000,
@@ -50,7 +58,27 @@ export function Campaigns() {
           ))}
         </select>
       </label>{" "}
-      <AsOfPicker asOf={asOf} onChange={setAsOf} />
+      <AsOfPicker asOf={asOf} onChange={setAsOf} />{" "}
+      <label>
+        <input
+          type="checkbox"
+          checked={withArchived}
+          onChange={(e) => {
+            const on = e.target.checked;
+            setWithArchived(on);
+            setParams(
+              (p) => {
+                const next = new URLSearchParams(p);
+                if (on) next.delete("archived");
+                else next.set("archived", "0");
+                return next;
+              },
+              { replace: true },
+            );
+          }}
+        />{" "}
+        Include archived runs
+      </label>
       {report.error && <p role="alert">{String((report.error as Error).message)}</p>}
       {report.data ? (
         <CampaignReport

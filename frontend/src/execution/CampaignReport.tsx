@@ -93,7 +93,10 @@ export function CampaignReport(props: {
       </p>
       <dl className="report-cards" aria-label="Totals">
         <Card label="Runs" title={`${d.runs?.unit}. ${d.runs?.basis}`}>
-          {count(t, "runs.total")} <span className="muted small">({count(t, "runs.top_level")} started, {count(t, "runs.child")} called)</span>
+          {count(t, "runs.total")}{" "}
+          <span className="muted small">
+            ({count(t, "runs.top_level")} started, {count(t, "runs.child")} called{count(t, "runs.archived") > 0 ? `, ${count(t, "runs.archived")} archived` : ""})
+          </span>
         </Card>
         <Card label="Execution" title={d.runs?.execution ?? ""}>
           {count(t, "runs.status.completed")} completed · {count(t, "runs.status.in_progress")} in progress · {count(t, "runs.status.not_started")} not started
@@ -162,6 +165,7 @@ function Group(props: {
               {by.map((c, i) => (
                 <li key={i}>
                   {props.run(String(c.item_id), String(c.run ?? c.item_id), c.visit_path ? String(c.visit_path) : undefined)}
+                  {c.archived === true ? <span className="badge muted small"> · archived</span> : null}
                   {c.node_name ? <span> · {String(c.node_name)}</span> : null}
                   {c.receipt_id ? <span className="muted small"> · receipt {String(c.receipt_id)}</span> : null}
                   {c.attempt ? <span className="muted small"> · attempt {String(c.attempt)} ({String(c.status)})</span> : null}
@@ -189,6 +193,7 @@ function Group(props: {
           <tbody>
             {figure("runs.total", "Runs", d.runs?.basis ?? "")}
             {figure("runs.child", "Called by another run", d.runs?.basis ?? "")}
+            {figure("runs.archived", "Archived", d.runs?.basis ?? "")}
             {figure("runs.status.completed", "Completed", d.runs?.execution ?? "")}
             {figure("runs.status.in_progress", "In progress", d.runs?.execution ?? "")}
             {ACCEPTANCE.map(([k, label]) => figure(`runs.acceptance.${k}`, label, d["runs.acceptance"]?.rule ?? ""))}

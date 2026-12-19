@@ -13,7 +13,7 @@
 //! - task time sums the stays in actions, not in what holds other states (a sub-process, a call, a
 //!   repeated action), whose time is already the time of what is inside.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -29,7 +29,7 @@ pub fn ops() -> Vec<Op> {
         "report_campaign",
         "GET",
         "/reports/campaign",
-        "Campaign report: the runs of a campaign (or of a project, or of the whole workspace when neither is given), grouped by process, definition revision and input epoch. Execution (not started, in progress, completed) is kept apart from acceptance (accepted, partial, refused, blocked, stale, pending, no obligations). Obligation coverage, remaining units, evidence, attempts and retries, rework, progress iterations, current waits, current and historical outcomes, elapsed and summed task time. Every count lists what it is made of (`contributors`), and `definitions` says for each its unit, denominator, exclusions and time basis. `as_of` is the moment the report is of (default: now): the runs, definitions, results and waits as they stood then, rebuilt from the journal, and open intervals counted to it; a moment still to come is now. Archived runs are left out.",
+        "Campaign report: the runs of a campaign (or of a project, or of the whole workspace when neither is given), grouped by process, definition revision and input epoch. Execution (not started, in progress, completed) is kept apart from acceptance (accepted, partial, refused, blocked, stale, pending, no obligations). Obligation coverage, remaining units, evidence, attempts and retries, rework, progress iterations, current waits, current and historical outcomes, elapsed and summed task time. Every count lists what it is made of (`contributors`), and `definitions` says for each its unit, denominator, exclusions and time basis. `as_of` is the moment the report is of (default: now): the runs, definitions, results and waits as they stood then, rebuilt from the journal, and open intervals counted to it; a moment still to come is now. Archived runs are counted, in their own figure too (`runs.archived`) and marked `archived` where they are listed; `archived: false` leaves them out.",
         report_campaign,
     )
     .dated()]
@@ -44,6 +44,9 @@ pub struct CampaignInput {
     pub project_id: Option<String>,
     /// Only the runs of one process.
     pub process_id: Option<String>,
+    /// Archived runs (put away instead of deleted, because evidence refers to them): counted, in
+    /// their own figure too, unless this is false. Default: true.
+    pub archived: Option<bool>,
     /// The moment the report is of (RFC 3339): as things stood then, open intervals counted to it.
     /// A moment still to come is now. Default: now.
     pub as_of: Option<String>,
@@ -232,14 +235,31 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
         project = Some(text(&row[0]));
         campaign_name = Some(text(&row[1]));
     }
-    let ids = rows(
+    let with_archived = input.archived.unwrap_or(true);
+    // An archived run, and the runs it called (they were cancelled with it, not archived): put
+    // away together, counted or left out together.
+    let archived: HashSet<String> = rows(
+        ctx,
+        "WITH RECURSIVE gone(id) AS (
+            SELECT id FROM items WHERE archived_at IS NOT NULL
+            UNION SELECT i.id FROM items i JOIN gone g ON i.parent_item_id = g.id)
+         SELECT id FROM gone",
+        &[],
+    )?
+    .iter()
+    .map(|r| text(&r[0]))
+    .collect();
+    let ids: Vec<Vec<Value>> = rows(
         ctx,
         "SELECT i.id FROM items i JOIN processes p ON p.id = i.process_id
-          WHERE p.kind = 'process' AND i.archived_at IS NULL
+          WHERE p.kind = 'process'
             AND (?1 IS NULL OR i.campaign_id = ?1) AND (?2 IS NULL OR p.project_id = ?2) AND (?3 IS NULL OR i.process_id = ?3)
           ORDER BY i.created_at, i.id",
         &[&input.campaign_id, &project, &input.process_id],
-    )?;
+    )?
+    .into_iter()
+    .filter(|r| with_archived || !archived.contains(&text(&r[0])))
+    .collect();
     let mut processes: HashMap<String, db::Process> = HashMap::new();
     let mut campaigns: HashMap<String, String> = HashMap::new();
     let mut projects: HashMap<String, String> = HashMap::new();
@@ -266,11 +286,15 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
         }
         let tally = groups.entry((campaign, item.process_id.clone(), revision, epoch)).or_default();
         let before: BTreeMap<String, usize> = tally.contributors.iter().map(|(k, v)| (k.clone(), v.len())).collect();
-        count_run(ctx, tally, &item, &graph, &as_of)?;
+        let put_away = archived.contains(&item.id);
+        count_run(ctx, tally, &item, &graph, &as_of, put_away)?;
         // Each contributor says which run it is of and, for a step, which step, by name.
         for (key, list) in tally.contributors.iter_mut() {
             for c in list.iter_mut().skip(before.get(key).copied().unwrap_or(0)) {
                 c["run"] = json!(item.name);
+                if put_away {
+                    c["archived"] = json!(true);
+                }
                 if let Some(node) = c["node_id"].as_str().and_then(|n| graph.node(n))
                     && c.get("node_name").is_none_or(Value::is_null)
                 {
@@ -305,7 +329,8 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
     }
     Ok(json!({
         "as_of": as_of,
-        "scope": { "campaign_id": input.campaign_id, "campaign_name": campaign_name, "project_id": project, "process_id": input.process_id },
+        "scope": { "campaign_id": input.campaign_id, "campaign_name": campaign_name, "project_id": project, "process_id": input.process_id,
+                   "archived": with_archived },
         "totals": totals.value(&as_of, false),
         "groups": out_groups,
         "definitions": definitions(),
@@ -322,11 +347,14 @@ fn epoch_of(ctx: &Ctx, item: &Item) -> Result<String> {
     Ok(versions.iter().map(|r| format!("{} v{}", text(&r[0]), r[1])).collect::<Vec<_>>().join(", "))
 }
 
-fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str) -> Result<()> {
+fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, archived: bool) -> Result<()> {
     let run = json!({ "item_id": item.id, "name": item.name });
     let finished = item.status == "completed";
     t.add("runs.total", run.clone());
     t.add(if item.parent_item_id.is_some() { "runs.child" } else { "runs.top_level" }, run.clone());
+    if archived {
+        t.add("runs.archived", run.clone());
+    }
     t.add(&format!("runs.status.{}", item.status), run.clone());
     if let Some(s) = &item.started_at {
         t.first_start = [t.first_start.take(), Some(s.clone())].into_iter().flatten().min();
@@ -549,7 +577,7 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str) 
 /// What each figure is: its unit, what it is divided by, what it leaves out, and its time basis.
 fn definitions() -> Value {
     json!({
-        "runs": { "unit": "runs (items)", "basis": "the items of the scope, archived ones left out; a child run (an item a call activity sent out) is counted apart, in the group of its own process", "execution": "not started, in progress, completed: where the engine is, not whether the result is accepted" },
+        "runs": { "unit": "runs (items)", "basis": "the items of the scope, archived ones (put away instead of deleted, because evidence refers to them, with the runs they called) included and also counted apart, unless the report leaves them out; a child run (an item a call activity sent out) is counted apart, in the group of its own process", "execution": "not started, in progress, completed: where the engine is, not whether the result is accepted" },
         "runs.acceptance": { "unit": "runs", "rule": "refused: an obligation has a current result that is not accepted; stale: one rests on a replaced input; blocked: one cannot go on; accepted: finished and every applicable obligation accepted; partial: some accepted, not all; pending: none accepted yet; no obligations: nothing mandatory on its route, so acceptance is not known (not counted as accepted)" },
         "obligations": { "unit": "obligations: one mandatory action of one run, judged by its latest visit and receipt, on the definition the run is pinned to", "excluded": "actions a finished run did not reach (unselected alternatives), and actions an open run can no longer reach", "undecided": "actions an open run has not reached and still can: not counted in the denominator, which is then unknown", "unproven": "no current result: closed without one, or its latest replaced by a later run", "historical": "superseded and stale receipts are history, not current results" },
         "coverage": { "unit": "obligations", "numerator": "obligations with a current accepted receipt", "denominator": "applicable obligations: reached by their runs, unselected alternatives excluded; unknown (at least n) while open runs may still reach more; empty when there are none", "basis": "as of `as_of`" },
