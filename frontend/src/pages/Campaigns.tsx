@@ -6,7 +6,7 @@ import { AsOfPicker, asOfNote, useAsOf } from "../execution/AsOf";
 import { CampaignReport } from "../execution/CampaignReport";
 import { useProject } from "../project";
 
-/** Campaign reports of the current project: live, or as they stood at an earlier moment. */
+/** Campaign reports of the current project (or of every project): live, or as they stood at an earlier moment. */
 export function Campaigns() {
   const { projectId } = useProject();
   const [params, setParams] = useSearchParams();
@@ -23,7 +23,8 @@ export function Campaigns() {
     queryKey: ["report-campaign", projectId, campaign, asOf, withArchived],
     queryFn: () =>
       api.campaignReport({
-        ...(campaign ? { campaign_id: campaign } : { project_id: projectId! }),
+        // `*`: every project of this computer, merged as the publication service merges them.
+        ...(campaign === "*" ? {} : campaign ? { campaign_id: campaign } : { project_id: projectId! }),
         as_of: asOf,
         archived: withArchived ? undefined : false,
       }),
@@ -51,6 +52,7 @@ export function Campaigns() {
           }
         >
           <option value="">All runs of the project</option>
+          <option value="*">All projects</option>
           {campaigns.data?.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name}

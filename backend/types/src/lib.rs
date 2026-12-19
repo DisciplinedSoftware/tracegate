@@ -1,10 +1,12 @@
 //! Data types shared by the desktop runtime (`tracegate`) and the publication service
-//! (`tracegate-share`). This crate holds records and identifiers only. It has no storage, no
-//! engine and no network code, so depending on it never brings the workflow runtime along.
+//! (`tracegate-share`). This crate holds records and identifiers, and the one way both sides merge
+//! campaign reports of several projects (`report`). It has no storage, no engine and no network
+//! code, so depending on it never brings the workflow runtime along.
 
 use serde::{Deserialize, Serialize};
 
 pub mod publication;
+pub mod report;
 
 /// The version of the shared records. A reader refuses records of a major version it does not know.
 pub const SCHEMA_VERSION: u32 = 1;

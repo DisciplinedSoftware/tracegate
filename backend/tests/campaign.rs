@@ -372,6 +372,112 @@ fn a_campaign_is_counted_once_the_same_locally_and_published() {
         serde_json::to_string(&entries.iter().map(|e| record(e["id"].as_str().unwrap())).collect::<Vec<_>>()).unwrap();
     assert!(!everything.contains(&p1), "nothing of another project is published");
     assert!(!everything.contains(&plain_project));
+
+    // Across projects, on the service: the reports of the projects this reader may read, merged.
+    let merged = |agent: &ureq::Agent, query: &str| -> (u16, Value) {
+        let mut r = agent.get(format!("{base}/api/view/reports/campaign{query}")).call().unwrap();
+        let status = r.status().as_u16();
+        (status, serde_json::from_slice(&r.body_mut().read_to_vec().unwrap()).unwrap_or(Value::Null))
+    };
+    let projects_of = |m: &Value| -> Vec<String> {
+        m["scope"]["projects"].as_array().unwrap().iter().map(|p| p["project_id"].as_str().unwrap().to_string()).collect()
+    };
+    // Without the moments: the projects were published one after the other, with a run still open.
+    let figures = |m: &Value| {
+        let mut n = numbers(m);
+        n["totals"].as_object_mut().unwrap().remove("time");
+        for g in n["groups"].as_array_mut().unwrap() {
+            g.as_object_mut().unwrap().remove("time");
+        }
+        n
+    };
+    let (status, one) = merged(&viewer, "");
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(projects_of(&one), std::slice::from_ref(&project), "one link, one project");
+    assert_eq!(numbers(&one)["totals"], numbers(&all)["totals"], "one project's merge is its own report");
+    assert_eq!(one["scope"]["projects"][0]["project_name"], "Campaigns");
+    assert_eq!(one["scope"]["projects"][0]["revision"], 1);
+    assert_eq!(one["scope"]["projects"][0]["as_of"], json!(taken_at));
+
+    run(&app, "share_configure", json!({ "project_id": plain_project, "service_url": base, "credential": credential }));
+    run(&app, "share_publish_now", json!({ "project_id": plain_project }));
+    assert_eq!(send::step(&app, send::now()).committed.len(), 1);
+    let plain_link = run(&app, "share_link_create", json!({ "project_id": plain_project }));
+    let plain_token = plain_link["address"].as_str().unwrap().split_once('#').unwrap().1.to_string();
+    assert_eq!(viewer.post(format!("{base}/api/view/session")).send_json(json!({ "token": plain_token })).unwrap().status(), 200);
+    let mut ids = vec![project.clone(), plain_project.clone()];
+    ids.sort();
+    let (_, both) = merged(&viewer, "");
+    assert_eq!(projects_of(&both), ids, "two links, two projects");
+    // The desktop's whole workspace, merged the same way: the same figures.
+    let workspace = run(&app, "report_campaign", json!({}));
+    assert_eq!(projects_of(&workspace), ids);
+    assert_eq!(figures(&both), figures(&workspace), "the service merges as the desktop does");
+    assert_eq!(count(&both["totals"], "runs.total"), 6 + 1);
+    assert_eq!(both["totals"]["time"]["first_start"], workspace["totals"]["time"]["first_start"]);
+    assert_eq!(both["totals"]["time"]["open_runs"], workspace["totals"]["time"]["open_runs"]);
+    let (_, both_without) = merged(&viewer, "?archived=0");
+    assert_eq!(both_without["scope"]["archived"], false);
+    assert_eq!(figures(&both_without), figures(&run(&app, "report_campaign", json!({ "archived": false }))));
+    // Kept: asked again, the same merge (made at the same moment), until a project publishes again.
+    let db = rusqlite::Connection::open(dir.join("service").join("share.db")).unwrap();
+    let kept =
+        |db: &rusqlite::Connection| -> i64 { db.query_row("SELECT COUNT(*) FROM merged_reports", [], |r| r.get(0)).unwrap() };
+    assert_eq!(kept(&db), 3, "one project; two; two without archived runs");
+    assert_eq!(merged(&viewer, "").1["as_of"], both["as_of"]);
+    assert_eq!(kept(&db), 3);
+    // A service whose projects were published before it kept reports fills them in when it starts.
+    db.execute("DELETE FROM reports", []).unwrap();
+    let config = || Config { data_dir: dir.join("service"), max_bytes: None, viewer_dir: None, secure_cookies: false };
+    drop(Share::open(config()).unwrap());
+    let rows: i64 = db.query_row("SELECT COUNT(*) FROM reports", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 4, "two projects, each with and without archived runs");
+
+    // The desktop's merge is the merge of its projects' reports at one moment, to the second.
+    let at = tracegate::db::now();
+    let reports: Vec<(String, Value)> =
+        ids.iter().map(|p| (p.clone(), run(&app, "report_campaign", json!({ "project_id": p, "as_of": at })))).collect();
+    let names = |p: &str| if *p == project { "Campaigns" } else { "Plain" };
+    let parts: Vec<tracegate_types::report::Part> = reports
+        .iter()
+        .map(|(p, r)| tracegate_types::report::Part { project_id: p, project_name: names(p), revision: None, report: r })
+        .collect();
+    let by_hand = tracegate_types::report::merge(&parts);
+    let at_once = run(&app, "report_campaign", json!({ "as_of": at }));
+    assert_eq!(numbers(&by_hand), numbers(&at_once));
+    assert_eq!(by_hand["scope"]["projects"], at_once["scope"]["projects"]);
+    let elapsed = |r: &Value| r["totals"]["time"]["elapsed_seconds"].as_f64().unwrap();
+    let longest = reports.iter().map(|(_, r)| elapsed(r)).fold(0.0, f64::max);
+    assert!(elapsed(&at_once) >= longest, "elapsed is from the first start to the last end, not a sum");
+    assert!(elapsed(&at_once) < reports.iter().map(|(_, r)| elapsed(r)).sum::<f64>());
+
+    // Who may read: no credential instead of a link; a revoked link, an ended session or a
+    // withdrawn project drops its project at the next request; with none left, nothing.
+    let publisher_like = viewer
+        .get(format!("{base}/api/view/reports/campaign"))
+        .header("Authorization", format!("Bearer {credential}"))
+        .call()
+        .unwrap();
+    assert_eq!(publisher_like.status(), 401);
+    run(&app, "share_link_revoke", json!({ "project_id": plain_project, "link_id": plain_link["id"] }));
+    let (_, after_revoke) = merged(&viewer, "");
+    assert_eq!(projects_of(&after_revoke), std::slice::from_ref(&project));
+    assert!(!after_revoke.to_string().contains(&plain_project), "nothing of a project no longer readable");
+    db.execute("UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000Z' WHERE project_id = ?1", [&project]).unwrap();
+    assert_eq!(merged(&viewer, "").0, 401, "no session holds");
+    let stranger: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    assert_eq!(merged(&stranger, "").0, 401, "no session at all");
+    // A new session, then the project withdrawn.
+    assert_eq!(viewer.post(format!("{base}/api/view/session")).send_json(json!({ "token": token })).unwrap().status(), 200);
+    assert_eq!(projects_of(&merged(&viewer, "").1), std::slice::from_ref(&project));
+    run(&app, "share_withdraw", json!({ "project_id": project }));
+    send::step(&app, send::now());
+    assert_eq!(merged(&viewer, "").0, 401);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM reports WHERE project_id = ?1", [&project], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(kept(&db), 0, "the merges made with it are forgotten");
 }
 
 /// A mandatory action in an event sub-process can still happen while its run is open: it is

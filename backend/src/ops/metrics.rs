@@ -14,6 +14,7 @@
 //!   repeated action), whose time is already the time of what is inside.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use tracegate_types::report::{self, Part};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -29,13 +30,13 @@ pub fn ops() -> Vec<Op> {
         "report_campaign",
         "GET",
         "/reports/campaign",
-        "Campaign report: the runs of a campaign (or of a project, or of the whole workspace when neither is given), grouped by process, definition revision and input epoch. Execution (not started, in progress, completed) is kept apart from acceptance (accepted, partial, refused, blocked, stale, pending, no obligations). Obligation coverage, remaining units, evidence, attempts and retries, rework, progress iterations, current waits, current and historical outcomes, elapsed and summed task time. Every count lists what it is made of (`contributors`), and `definitions` says for each its unit, denominator, exclusions and time basis. `as_of` is the moment the report is of (default: now): the runs, definitions, results and waits as they stood then, rebuilt from the journal, and open intervals counted to it; a moment still to come is now. Archived runs are counted, in their own figure too (`runs.archived`) and marked `archived` where they are listed; `archived: false` leaves them out.",
+        "Campaign report: the runs of a campaign (or of a project, or of the whole workspace when neither is given: each project's report at one moment, merged as the publication service merges published ones, `scope.projects` naming them), grouped by process, definition revision and input epoch. Execution (not started, in progress, completed) is kept apart from acceptance (accepted, partial, refused, blocked, stale, pending, no obligations). Obligation coverage, remaining units, evidence, attempts and retries, rework, progress iterations, current waits, current and historical outcomes, elapsed and summed task time. Every count lists what it is made of (`contributors`), and `definitions` says for each its unit, denominator, exclusions and time basis. `as_of` is the moment the report is of (default: now): the runs, definitions, results and waits as they stood then, rebuilt from the journal, and open intervals counted to it; a moment still to come is now. Archived runs are counted, in their own figure too (`runs.archived`) and marked `archived` where they are listed; `archived: false` leaves them out.",
         report_campaign,
     )
     .dated()]
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignInput {
     /// The runs of one campaign.
@@ -97,9 +98,6 @@ impl Tally {
         *self.counts.entry(key.to_string()).or_default() += n;
         self.contributors.entry(key.to_string()).or_default().push(by);
     }
-    fn count(&self, key: &str) -> i64 {
-        self.counts.get(key).copied().unwrap_or(0)
-    }
     fn merge_counts(&mut self, other: &Tally) {
         for (k, v) in &other.counts {
             *self.counts.entry(k.clone()).or_default() += v;
@@ -124,28 +122,9 @@ impl Tally {
         self.task_seconds += other.task_seconds;
     }
     fn value(&self, as_of: &str, contributors: bool) -> Value {
-        let accepted = self.count("obligations.accepted");
-        let known = ["accepted", "refused", "stale", "blocked", "cancelled", "unproven", "pending"]
-            .iter()
-            .map(|s| self.count(&format!("obligations.{s}")))
-            .sum::<i64>();
-        let undecided = self.count("obligations.undecided");
-        // Unknown is not 100%: with obligations still undecided there is no denominator yet.
-        let coverage = if undecided > 0 {
-            json!({ "numerator": accepted, "denominator": { "kind": "at_least", "value": known + undecided,
-                    "why": format!("{undecided} obligation(s) of unfinished runs may or may not be reached") }, "value": null })
-        } else if known == 0 {
-            json!({ "numerator": accepted, "denominator": { "kind": "empty", "value": 0,
-                    "why": if self.count("runs.total") == 0 { "no runs" } else { "no mandatory actions on the routes taken" } }, "value": null })
-        } else {
-            json!({ "numerator": accepted, "denominator": { "kind": "known", "value": known, "why": "" },
-                    "value": accepted as f64 / known as f64 })
-        };
+        // The same formulas as a merge of several projects' reports.
+        let coverage = report::coverage(&self.counts);
         let end = if self.open_runs > 0 { Some(as_of.to_string()) } else { self.last_end.clone() };
-        let elapsed = match (&self.first_start, &end) {
-            (Some(a), Some(b)) => seconds_between(a, b),
-            _ => None,
-        };
         let mut by_unit: BTreeMap<&str, i64> = BTreeMap::new();
         for r in self.remaining.values().filter(|r| r.open) {
             *by_unit.entry(&r.unit).or_default() += r.count;
@@ -156,8 +135,7 @@ impl Tally {
             "coverage": coverage,
             "remaining": remaining,
             "outcomes": { "current": self.current_outcomes, "historical": self.historical_outcomes },
-            "time": { "first_start": self.first_start, "end": end, "elapsed_seconds": elapsed,
-                      "task_seconds": self.task_seconds, "open_runs": self.open_runs },
+            "time": report::time(self.first_start.as_deref(), end.as_deref(), self.task_seconds, self.open_runs),
         });
         if contributors {
             out["contributors"] = json!(self.contributors);
@@ -224,6 +202,29 @@ pub fn report_campaign(ctx: &Ctx, input: CampaignInput) -> Result<Value> {
         Some(t) => t.clone(),
         None => now(),
     };
+    if input.campaign_id.is_none() && input.project_id.is_none() && input.process_id.is_none() {
+        // The whole workspace: each project's report at the one moment, merged as the publication
+        // service merges the published ones.
+        let projects = rows(
+            ctx,
+            "SELECT id, name FROM projects WHERE id IN (SELECT project_id FROM processes WHERE kind = 'process') ORDER BY id",
+            &[],
+        )?;
+        let mut reports = Vec::new();
+        for p in &projects {
+            let one = CampaignInput { project_id: Some(text(&p[0])), as_of: Some(as_of.clone()), ..input.clone() };
+            reports.push((text(&p[0]), text(&p[1]), report_campaign(ctx, one)?));
+        }
+        let parts: Vec<Part> = reports
+            .iter()
+            .map(|(id, name, report)| Part { project_id: id, project_name: name, revision: None, report })
+            .collect();
+        let mut merged = tracegate_types::report::merge(&parts);
+        merged["as_of"] = json!(as_of);
+        merged["scope"]["archived"] = json!(input.archived.unwrap_or(true));
+        merged["definitions"] = definitions();
+        return Ok(merged);
+    }
     let mut project = input.project_id.clone();
     let mut campaign_name = None;
     if let Some(c) = &input.campaign_id {

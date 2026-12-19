@@ -33,7 +33,15 @@ export interface ReportPart {
 
 export interface CampaignReportData {
   as_of: string;
-  scope: { campaign_id: string | null; campaign_name: string | null; project_id: string | null; process_id: string | null };
+  scope: {
+    campaign_id?: string | null;
+    campaign_name?: string | null;
+    project_id?: string | null;
+    process_id?: string | null;
+    archived?: boolean;
+    /** A report of several projects: each one's figures, as of its own moment (and published revision). */
+    projects?: { project_id: string; project_name: string; revision: number | null; as_of: string; runs: number }[];
+  };
   totals: ReportPart;
   groups: ReportPart[];
   definitions: Record<string, Record<string, string>>;
@@ -78,7 +86,7 @@ export function coverageText(c: Coverage): string {
 export function CampaignReport(props: {
   report: CampaignReportData;
   /** How to show a run (a link to it), or one state of it: `visit` is the path of states from the top level. */
-  run: (itemId: string, label: string, visit?: string) => ReactNode;
+  run: (itemId: string, label: string, visit?: string, projectId?: string) => ReactNode;
   /** Said above the figures: where they come from and as of when. */
   note?: ReactNode;
 }) {
@@ -86,10 +94,17 @@ export function CampaignReport(props: {
   const d = report.definitions;
   const t = report.totals;
   const count = (p: ReportPart, k: string) => p.counts[k] ?? 0;
+  const projects = report.scope.projects ?? [];
+  const moments = new Set(projects.map((p) => p.as_of)).size > 1
+    ? projects.map((p) => `${p.project_name}${p.revision ? ` (revision ${p.revision})` : ""}, ${new Date(p.as_of).toLocaleString()}`)
+    : [];
   return (
     <div className="campaign-report">
       <p className="muted small" role="note">
-        {props.note ?? null} Counted as of {new Date(report.as_of).toLocaleString()}: work still open is counted to that moment.
+        {props.note ?? null}{" "}
+        {moments.length > 1
+          ? `Each project is counted as of its own moment: ${moments.join("; ")}. Work still open is counted to that moment.`
+          : `Counted as of ${new Date(report.as_of).toLocaleString()}: work still open is counted to that moment.`}
       </p>
       <dl className="report-cards" aria-label="Totals">
         <Card label="Runs" title={`${d.runs?.unit}. ${d.runs?.basis}`}>
@@ -136,7 +151,7 @@ function Card(props: { label: string; title: string; children: ReactNode }) {
 function Group(props: {
   group: ReportPart;
   definitions: Record<string, Record<string, string>>;
-  run: (itemId: string, label: string, visit?: string) => ReactNode;
+  run: (itemId: string, label: string, visit?: string, projectId?: string) => ReactNode;
   /** The report spans projects: each group says its own. */
   withProject: boolean;
 }) {
@@ -164,7 +179,7 @@ function Group(props: {
             <ul className="contributors" aria-label={`What makes ${label}`}>
               {by.map((c, i) => (
                 <li key={i}>
-                  {props.run(String(c.item_id), String(c.run ?? c.item_id), c.visit_path ? String(c.visit_path) : undefined)}
+                  {props.run(String(c.item_id), String(c.run ?? c.item_id), c.visit_path ? String(c.visit_path) : undefined, g.key?.project_id ?? undefined)}
                   {c.archived === true ? <span className="badge muted small"> · archived</span> : null}
                   {c.node_name ? <span> · {String(c.node_name)}</span> : null}
                   {c.receipt_id ? <span className="muted small"> · receipt {String(c.receipt_id)}</span> : null}

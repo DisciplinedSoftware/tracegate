@@ -96,7 +96,9 @@ function fromAddress(): { revision: number | null; selected: Selection | null } 
         ? { kind: "campaign", id: q.get("campaign")! }
         : q.get("view") === "all"
         ? { kind: "all", id: "" }
-        : null;
+        : q.get("view") === "projects"
+          ? { kind: "projects", id: "" }
+          : null;
   return { revision, selected };
 }
 
@@ -107,6 +109,7 @@ function address(project: string, revision: number | null, selected: Selection |
   if (selected?.kind === "item") q.set("item", selected.id);
   if (selected?.kind === "process") q.set("process", selected.id);
   if (selected?.kind === "all") q.set("view", "all");
+  if (selected?.kind === "projects") q.set("view", "projects");
   if (selected?.kind === "campaign") q.set("campaign", selected.id);
   if (selected?.kind === "item" && selected.visit?.length) q.set("visit", selected.visit.join("/"));
   return `/view?${q.toString().replace(/%2F/g, "/")}`;
@@ -178,7 +181,7 @@ function Viewer() {
 }
 
 /** `visit`: a state of the item, as the path of states from the top level to it. */
-type Selection = { kind: "process" | "item" | "overview" | "all" | "campaign"; id: string; visit?: string[] };
+type Selection = { kind: "process" | "item" | "overview" | "all" | "campaign" | "projects"; id: string; visit?: string[] };
 
 interface IndexRecord {
   processes: { id: string; name: string; version: number; items: { id: string; name: string; status: string; outcome: string }[] }[];
@@ -196,6 +199,60 @@ function needs(selected: Selection | null, index: IndexRecord | undefined): stri
   // The states it went through are loaded when its history is opened, one scope at a time.
   const item = ["state", "history", "gates", "progress", "documents", "notes", "jobs", "external", "attempts", "locks", "timeline"].map((r) => `item:${selected.id}/${r}`);
   return process ? [`process:${process}`, `process:${process}/drawing`, ...item] : item;
+}
+
+/** The runs of every project this browser holds a link to, merged by the service: each project's
+ * figures as its latest revision has them, whatever revision is shown here. */
+function MergedReport(props: { project: string; onGone: (m: string) => void; onRun: (item: string, visit?: string) => void }) {
+  const [withArchived, setWithArchived] = useState(true);
+  const [report, setReport] = useState<CampaignReportData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setReport(null);
+    fetch(`/api/view/reports/campaign${withArchived ? "" : "?archived=0"}`, { credentials: "same-origin" })
+      .then(async (r) => {
+        if (r.status === 401) throw new Gone("This link was revoked, or the session ended. Ask the owner for a new link.");
+        if (!r.ok) throw new Error(`The service answered ${r.status}.`);
+        return (await r.json()) as CampaignReportData;
+      })
+      .then((r) => live && setReport(r))
+      .catch((e: Error) => {
+        if (e instanceof Gone) props.onGone(e.message);
+        else if (live) setError(e.message);
+      });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [withArchived]);
+  const projects = report?.scope.projects ?? [];
+  return (
+    <div>
+      <h2>All your projects</h2>
+      <label>
+        <input type="checkbox" checked={withArchived} onChange={(e) => setWithArchived(e.target.checked)} /> Include archived runs
+      </label>
+      {error && <p role="alert">{error}</p>}
+      {report ? (
+        <CampaignReport
+          report={report}
+          note={`Published: the latest revision of each project this browser holds a link to (${projects.map((p) => p.project_name).join(", ")}), merged by the service.`}
+          run={(item, label, visit, projectId) =>
+            !projectId || projectId === props.project ? (
+              <button className="btn link" onClick={() => props.onRun(item, visit)}>
+                {label}
+              </button>
+            ) : (
+              <a href={`/view?project=${encodeURIComponent(projectId)}&item=${encodeURIComponent(item)}${visit ? `&visit=${visit}` : ""}`}>{label}</a>
+            )
+          }
+        />
+      ) : (
+        !error && <p className="muted">Loading…</p>
+      )}
+    </div>
+  );
 }
 
 function Revision(props: {
@@ -317,6 +374,9 @@ function Revision(props: {
               {c.id === "all" ? c.name : `Campaign: ${c.name}`}
             </button>
           ))}
+          <button className={selected?.kind === "projects" ? "nav-item active" : "nav-item"} onClick={() => setSelected({ kind: "projects", id: "" })}>
+            All your projects
+          </button>
           <h2 className="nav-heading">Processes</h2>
           {index?.processes.map((p) => (
             <div key={p.id}>
@@ -344,6 +404,12 @@ function Revision(props: {
         <section className="viewer-main">
           {selected?.kind === "all" ? (
             <Everything manifest={manifest} base={base} project={project} record={record} load={load} />
+          ) : selected?.kind === "projects" ? (
+            <MergedReport
+              project={project}
+              onGone={props.onGone}
+              onRun={(item, visit) => setSelected({ kind: "item", id: item, visit: visit?.split("/") })}
+            />
           ) : !selected || selected.kind === "overview" ? (
             <Overview report={record("report:overview")} withheld={note?.withheld ?? []} />
           ) : selected.kind === "campaign" ? (

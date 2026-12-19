@@ -204,6 +204,23 @@ CREATE TRIGGER IF NOT EXISTS journal_heads_fixed BEFORE UPDATE ON journal_heads
 BEGIN SELECT RAISE(ABORT, 'a journal head is never changed'); END;
 CREATE TRIGGER IF NOT EXISTS journal_heads_kept BEFORE DELETE ON journal_heads
 BEGIN SELECT RAISE(ABORT, 'a journal head is never deleted'); END;
+-- Each project's campaign report of all its runs (and without its archived runs), as its latest
+-- revision carries it: what a reader who may read several projects gets merged.
+CREATE TABLE IF NOT EXISTS reports (
+    project_id   TEXT NOT NULL,
+    variant      TEXT NOT NULL,
+    revision     INTEGER NOT NULL,
+    project_name TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    PRIMARY KEY (project_id, variant)
+);
+-- Merged reports, by the projects and revisions they are made of ('variant|p1@r1|p2@r2|'): made
+-- once, removed when one of those projects publishes again or is withdrawn.
+CREATE TABLE IF NOT EXISTS merged_reports (
+    key     TEXT PRIMARY KEY,
+    body    TEXT NOT NULL,
+    made_at TEXT NOT NULL
+);
 -- What happened to publications and access. A link names no person, and neither does this.
 CREATE TABLE IF NOT EXISTS events (
     seq        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -243,13 +260,50 @@ impl Share {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute("INSERT OR IGNORE INTO service (key, value) VALUES ('role', 'share')", [])?;
-        Ok(Share {
+        let share = Share {
             db: Mutex::new(conn),
             dir: config.data_dir,
             max_bytes: config.max_bytes,
             secure_cookies: config.secure_cookies,
             viewer_dir: config.viewer_dir,
-        })
+        };
+        // Projects published before reports were kept here: their latest revision's.
+        {
+            let db = share.db();
+            let heads: Vec<(String, i64)> = db
+                .prepare(
+                    "SELECT id, head FROM projects WHERE head IS NOT NULL AND withdrawn_at IS NULL
+                       AND id NOT IN (SELECT project_id FROM reports)",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (project, head) in heads {
+                let manifest = revision_manifest(&db, &project, head as u64).map_err(|e| anyhow::anyhow!(e.message))?;
+                share.keep_reports(&db, &project, head as u64, &manifest).map_err(|e| anyhow::anyhow!(e.message))?;
+            }
+        }
+        Ok(share)
+    }
+
+    /// Keeps the campaign reports of a project's revision just committed, in place of the earlier
+    /// ones, and forgets the merged reports made with them.
+    fn keep_reports(&self, db: &Connection, project: &str, revision: u64, manifest: &Manifest) -> Result<()> {
+        forget_reports(db, project)?;
+        let read = |id: &str| -> Result<Option<Value>> {
+            let Some(e) = manifest.entries().find(|e| e.id == id && e.kind == "record") else { return Ok(None) };
+            let text = fs::read_to_string(self.object_path(&e.sha256))?;
+            Ok(Some(serde_json::from_str(&text).map_err(|_| ShareError::invalid(format!("{id} is not JSON")))?))
+        };
+        let name = read("project")?.and_then(|p| p["name"].as_str().map(str::to_string)).unwrap_or_else(|| project.to_string());
+        for (variant, id) in [("all", "report:campaign:all"), ("all/without-archived", "report:campaign:all/without-archived")] {
+            if let Some(report) = read(id)? {
+                db.execute(
+                    "INSERT INTO reports (project_id, variant, revision, project_name, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![project, variant, revision as i64, name, report.to_string()],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -688,6 +742,7 @@ async fn commit(
             params![project, revision as i64, h.n as i64, h.hash, at],
         )?;
     }
+    share.keep_reports(&tx, &project, revision, &manifest)?;
     Share::event(&tx, "revision_committed", Some(&project), json!({ "revision": revision, "manifest_sha256": manifest_sha }))?;
     tx.commit()?;
     let receipt = Receipt { project_id: project, revision, manifest_sha256: manifest_sha, committed_at: at };
@@ -811,6 +866,7 @@ async fn withdraw(State(share): State<Arc<Share>>, headers: HeaderMap, UrlPath(p
     tx.execute("DELETE FROM staged WHERE project_id = ?1", [&project])?;
     tx.execute("DELETE FROM objects WHERE project_id = ?1", [&project])?;
     tx.execute("DELETE FROM sessions WHERE project_id = ?1", [&project])?;
+    forget_reports(&tx, &project)?;
     tx.execute("UPDATE links SET revoked_at = ?2 WHERE project_id = ?1 AND revoked_at IS NULL", params![project, now()])?;
     tx.execute("UPDATE projects SET head = NULL, withdrawn_at = ?2 WHERE id = ?1", params![project, now()])?;
     Share::event(&tx, "withdrawn", Some(&project), json!({}))?;
@@ -870,7 +926,7 @@ async fn session_create(State(share): State<Arc<Share>>, headers: HeaderMap, bod
     )?;
     Share::event(&db, "session_opened", Some(&project), json!({ "link_id": link_id }))?;
     let cookie = format!(
-        "{}={session}; HttpOnly; SameSite=Strict; Path=/api/view/projects/{project}; Max-Age={}{}",
+        "{}={session}; HttpOnly; SameSite=Strict; Path=/api/view; Max-Age={}{}",
         cookie_name(&project),
         SESSION_HOURS * 3600,
         if share.secure_cookies { "; Secure" } else { "" }
@@ -896,16 +952,24 @@ fn viewer(share: &Share, headers: &HeaderMap, project: &str) -> Result<String> {
         .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
         .ok_or_else(|| ShareError::unauthorized("open the link again"))?;
-    let db = share.db();
-    let ok: Option<String> = db
+    let held = session_holds(&share.db(), &session)?;
+    match held {
+        Some((link, p)) if p == project => Ok(link),
+        _ => Err(ShareError::unauthorized("this link was revoked, or the session ended; open the link again")),
+    }
+}
+
+/// The link and project of a session that still holds: not ended, its link not revoked, its
+/// project not withdrawn.
+fn session_holds(db: &Connection, session: &str) -> Result<Option<(String, String)>> {
+    Ok(db
         .query_row(
-            "SELECT s.link_id FROM sessions s JOIN links l ON l.id = s.link_id JOIN projects p ON p.id = s.project_id
-              WHERE s.token_sha256 = ?1 AND s.project_id = ?2 AND l.revoked_at IS NULL AND p.withdrawn_at IS NULL AND s.expires_at > ?3",
-            params![digest(&session), project, now()],
-            |r| r.get(0),
+            "SELECT s.link_id, s.project_id FROM sessions s JOIN links l ON l.id = s.link_id JOIN projects p ON p.id = s.project_id
+              WHERE s.token_sha256 = ?1 AND l.revoked_at IS NULL AND p.withdrawn_at IS NULL AND s.expires_at > ?2",
+            params![digest(session), now()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?;
-    ok.ok_or_else(|| ShareError::unauthorized("this link was revoked, or the session ended; open the link again"))
+        .optional()?)
 }
 
 async fn view_project(
@@ -1038,10 +1102,102 @@ async fn view_blob(
 
 async fn session_end(State(share): State<Arc<Share>>, headers: HeaderMap, UrlPath(project): UrlPath<String>) -> Result<Response> {
     let _ = viewer(&share, &headers, &project);
-    let cookie = format!("{}=; HttpOnly; SameSite=Strict; Path=/api/view/projects/{project}; Max-Age=0", cookie_name(&project));
+    let cookie = format!("{}=; HttpOnly; SameSite=Strict; Path=/api/view; Max-Age=0", cookie_name(&project));
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ShareError::invalid("cookie"))?);
     Ok(response)
+}
+
+fn forget_reports(db: &Connection, project: &str) -> Result<()> {
+    db.execute("DELETE FROM reports WHERE project_id = ?1", [project])?;
+    db.execute("DELETE FROM merged_reports WHERE instr(key, '|' || ?1 || '@') > 0", [project])?;
+    Ok(())
+}
+
+/// The projects a request may read: those of its sessions (one cookie each, sent to every viewer
+/// route), each checked as `viewer` checks it. A session that does not hold is passed over, and
+/// says nothing of its project.
+fn readable_projects(share: &Share, headers: &HeaderMap) -> Result<Vec<String>> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return Err(ShareError::unauthorized("viewer routes take a link, not a credential"));
+    }
+    let cookies: Vec<(String, String)> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .filter(|(k, _)| k.starts_with("tgv_"))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let db = share.db();
+    let mut projects = std::collections::BTreeSet::new();
+    for (name, session) in cookies {
+        if let Some((_, p)) = session_holds(&db, &session)?.filter(|(_, p)| cookie_name(p) == name) {
+            projects.insert(p);
+        }
+    }
+    if projects.is_empty() {
+        return Err(ShareError::unauthorized("open a link to a project first"));
+    }
+    Ok(projects.into_iter().collect())
+}
+
+#[derive(Deserialize)]
+struct MergedInput {
+    /// `0`: without archived runs.
+    archived: Option<String>,
+}
+
+/// The campaign report of all the runs of every project this reader may read, merged as the
+/// desktop merges its own projects': each project's figures as its latest revision has them.
+async fn view_merged_report(
+    State(share): State<Arc<Share>>,
+    headers: HeaderMap,
+    Query(input): Query<MergedInput>,
+) -> Result<Json<Value>> {
+    let projects = readable_projects(&share, &headers)?;
+    let variant = if input.archived.as_deref() == Some("0") { "all/without-archived" } else { "all" };
+    let db = share.db();
+    let mut kept: Vec<(String, i64, String, String)> = Vec::new();
+    for p in &projects {
+        let row = db
+            .query_row(
+                "SELECT revision, project_name, body FROM reports WHERE project_id = ?1 AND variant = ?2",
+                params![p, variant],
+                |r| Ok((p.clone(), r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        kept.extend(row);
+    }
+    let key = format!("{variant}|{}", kept.iter().map(|(p, r, _, _)| format!("{p}@{r}|")).collect::<String>());
+    let made: Option<String> = db.query_row("SELECT body FROM merged_reports WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+    let mut merged: Value = match made {
+        Some(body) => serde_json::from_str(&body).map_err(|_| ShareError::storage())?,
+        None => {
+            let reports: Vec<Value> =
+                kept.iter().map(|(_, _, _, body)| serde_json::from_str(body).unwrap_or(Value::Null)).collect();
+            let parts: Vec<tracegate_types::report::Part> = kept
+                .iter()
+                .zip(&reports)
+                .map(|((p, r, name, _), report)| tracegate_types::report::Part {
+                    project_id: p,
+                    project_name: name,
+                    revision: Some(*r as u64),
+                    report,
+                })
+                .collect();
+            let mut merged = tracegate_types::report::merge(&parts);
+            merged["scope"]["archived"] = json!(variant == "all");
+            db.execute(
+                "INSERT OR REPLACE INTO merged_reports (key, body, made_at) VALUES (?1, ?2, ?3)",
+                params![key, merged.to_string(), now()],
+            )?;
+            merged
+        }
+    };
+    merged["served_at"] = json!(now());
+    Ok(Json(merged))
 }
 
 fn health() -> tracegate_types::Health {
@@ -1089,6 +1245,7 @@ pub fn router(share: Arc<Share>) -> Router {
         .route("/projects/{project}/journal-heads", get(publisher_journal_heads));
     let view = Router::new()
         .route("/session", post(session_create))
+        .route("/reports/campaign", get(view_merged_report))
         .route("/projects/{project}", get(view_project))
         .route("/projects/{project}/session", delete(session_end))
         .route("/projects/{project}/journal-heads", get(view_journal_heads))

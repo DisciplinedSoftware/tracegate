@@ -208,10 +208,7 @@ fn a_link_opens_its_project_and_nothing_else_and_stops_when_revoked() {
     assert_eq!(opened.status, 200, "{}", opened.body);
     assert_eq!(opened.body["project_id"], "prj_a");
     let cookie = &opened.headers["set-cookie"];
-    assert!(
-        cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && cookie.contains("Path=/api/view/projects/prj_a"),
-        "{cookie}"
-    );
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && cookie.contains("Path=/api/view;"), "{cookie}");
     assert!(!cookie.contains(&link_token));
 
     // A: everything published.
