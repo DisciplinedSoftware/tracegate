@@ -5,6 +5,15 @@
 //! a program cannot touch it. Each key belongs to one of the people named on this desktop (see
 //! `bypass`), is registered through the browser (`navigator.credentials.create`, checked in
 //! `webauthn`), and only its public key is kept.
+//!
+//! A touch (step-up) is asked for before an operation a person only may do, when it must be
+//! someone's: the call is answered `step_up_required` with what to sign, a short statement naming
+//! the operation, what it acts on, the hash of its input and a nonce; the browser has the key sign
+//! it (`navigator.credentials.get`) and the call is made again with the signature (`step_up`). The
+//! signature is kept (`step_ups`), journaled with the run it is about, so a run's proof carries it.
+//!
+//! Keys are always added with a touch, but the workspace's very first (taken on the desktop's
+//! session): a later key of a person by one of theirs, a first key of a person by an owner's.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +41,8 @@ pub struct Ceremony {
 pub enum CeremonyKind {
     /// A new key for this person (its id).
     Create { person_id: String },
+    /// A touch on a key, to sign this statement.
+    Touch { statement: String },
 }
 
 impl App {
@@ -182,9 +193,10 @@ fn person_key_add(ctx: &Ctx, input: AddInput) -> Result<Value> {
         .app
         .take_ceremony(&input.nonce)
         .ok_or_else(|| AppError::invalid("this key was made for a request that is over or unknown: add it again"))?;
-    let CeremonyKind::Create { person_id: for_whom } = &ceremony.kind;
-    if *for_whom != person_id {
-        return Err(AppError::invalid("this key was made for another person: add it again"));
+    match &ceremony.kind {
+        CeremonyKind::Create { person_id: for_whom } if *for_whom == person_id => {}
+        CeremonyKind::Create { .. } => return Err(AppError::invalid("this key was made for another person: add it again")),
+        CeremonyKind::Touch { .. } => return Err(AppError::invalid("this nonce is a touch's, not a new key's: add it again")),
     }
     let credential_id = unhex(&input.credential_id, "credential_id").map_err(AppError::invalid)?;
     let spki = unhex(&input.public_key, "public_key").map_err(AppError::invalid)?;
@@ -200,10 +212,23 @@ fn person_key_add(ctx: &Ctx, input: AddInput) -> Result<Value> {
     }
     let label = input.label.as_deref().unwrap_or("").trim().chars().take(80).collect::<String>();
     let id = new_id("key");
+    // The touch that let it in (none: the workspace's first key, see `need`).
+    let endorsed_by = ctx.signer.as_ref().map(|s| s.touch_id.clone());
     ctx.tx.execute(
-        "INSERT INTO person_keys (id, person_id, person_name, credential_id, alg, public_key, fingerprint, label, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![id, person_id, name, hex(&credential_id), input.alg, hex(&spki), webauthn::fingerprint(&spki), label, now()],
+        "INSERT INTO person_keys (id, person_id, person_name, credential_id, alg, public_key, fingerprint, label, endorsed_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id,
+            person_id,
+            name,
+            hex(&credential_id),
+            input.alg,
+            hex(&spki),
+            webauthn::fingerprint(&spki),
+            label,
+            endorsed_by,
+            now()
+        ],
     )?;
     load_key(ctx, &id)
 }
@@ -223,6 +248,297 @@ fn person_key_remove(ctx: &Ctx, input: RemoveInput) -> Result<Value> {
     let by = input.actor.as_deref().unwrap_or("").trim().to_string();
     ctx.tx.execute("UPDATE person_keys SET removed_at = ?2, removed_by = ?3 WHERE id = ?1", params![input.key_id, now(), by])?;
     load_key(ctx, &input.key_id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Touches (step-up).
+
+/// Who touched, for an operation that needed it: the signer replaces the `actor` it was given.
+#[derive(Debug, Clone)]
+pub struct Signer {
+    /// The touch, as kept (`step_ups`).
+    pub touch_id: String,
+    pub key_id: String,
+    pub person_id: String,
+    pub person_name: String,
+    pub role: String,
+}
+
+/// Whose key must be touched for an operation.
+#[derive(Debug, Clone, PartialEq)]
+enum Need {
+    Nobody,
+    /// This person's (id, name).
+    Person(String, String),
+    /// Someone with the owner role's.
+    Owner,
+    /// This person's or an owner's.
+    PersonOrOwner(String, String),
+}
+
+impl Need {
+    fn who(&self) -> String {
+        match self {
+            Need::Nobody => String::new(),
+            Need::Person(_, name) => format!("{name}'s key"),
+            Need::Owner => "the key of someone with the owner role".into(),
+            Need::PersonOrOwner(_, name) => format!("{name}'s key, or the key of someone with the owner role"),
+        }
+    }
+}
+
+/// Callers that are the desktop itself (its publisher, its engine): never asked for a touch.
+pub(crate) fn exempt(source: &str) -> bool {
+    matches!(source, "internal" | "worker" | "engine")
+}
+
+fn person_by_name(conn: &rusqlite::Connection, name: &str) -> Result<Option<(String, String, String)>> {
+    let mut stmt = conn.prepare("SELECT id, name, role FROM people")?;
+    let all: Vec<(String, String, String)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(all.into_iter().find(|(_, n, _)| person(n) == person(name)))
+}
+
+fn text<'a>(input: &'a Value, key: &str) -> &'a str {
+    input.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Whose touch an operation needs, for this input.
+fn need(conn: &rusqlite::Connection, op: &str, input: &Value) -> Result<Need> {
+    Ok(match op {
+        "person_key_add" => {
+            let any: bool = conn.query_row("SELECT COUNT(*) > 0 FROM person_keys", [], |r| r.get(0))?;
+            match person_by_name(conn, text(input, "person"))? {
+                // The workspace has never had a key: its first comes on the desktop's session.
+                _ if !any => Need::Nobody,
+                Some((id, name, _)) => {
+                    let theirs: bool = conn.query_row(
+                        "SELECT COUNT(*) > 0 FROM person_keys WHERE person_id = ?1 AND removed_at IS NULL",
+                        [&id],
+                        |r| r.get(0),
+                    )?;
+                    if theirs { Need::Person(id, name) } else { Need::Owner }
+                }
+                None => Need::Owner,
+            }
+        }
+        "person_key_remove" => {
+            let of: Option<(String, String)> = conn
+                .query_row("SELECT person_id, person_name FROM person_keys WHERE id = ?1", [text(input, "key_id")], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            match of {
+                Some((id, name)) => Need::PersonOrOwner(id, name),
+                None => Need::Nobody,
+            }
+        }
+        _ => Need::Nobody,
+    })
+}
+
+/// The keys that may answer: (id, credential id).
+fn keys_for(conn: &rusqlite::Connection, need: &Need) -> Result<Vec<(String, String)>> {
+    const IN_USE: &str =
+        "SELECT k.id, k.credential_id FROM person_keys k LEFT JOIN people p ON p.id = k.person_id WHERE k.removed_at IS NULL";
+    let (filter, person) = match need {
+        Need::Nobody => return Ok(Vec::new()),
+        Need::Person(id, _) => ("k.person_id = ?1", Some(id)),
+        Need::Owner => ("p.role = 'owner'", None),
+        Need::PersonOrOwner(id, _) => ("(k.person_id = ?1 OR p.role = 'owner')", Some(id)),
+    };
+    let mut stmt = conn.prepare(&format!("{IN_USE} AND {filter} ORDER BY k.created_at"))?;
+    let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+    let keys = match person {
+        Some(id) => stmt.query_map([id], row)?.collect::<rusqlite::Result<_>>()?,
+        None => stmt.query_map([], row)?.collect::<rusqlite::Result<_>>()?,
+    };
+    Ok(keys)
+}
+
+/// JSON with its keys in order, whatever order they came in: what an input's hash is taken of.
+pub fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical(&map[k])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        other => other.to_string(),
+    }
+}
+
+/// The statement a touch signs for an operation and its input: the operation, what it acts on
+/// (its ids, a person, a new key's fingerprint), the hash of the rest and a nonce. Its SHA-256 is
+/// the challenge. `actor` is not part of it: the signer is who acts.
+pub fn statement(op: &str, input: &Value, nonce: &str) -> String {
+    let mut fields = input.as_object().cloned().unwrap_or_default();
+    fields.remove("actor");
+    fields.remove("step_up");
+    let mut on: Vec<String> = fields
+        .iter()
+        .filter(|(k, v)| (k.ends_with("_id") || *k == "person" || *k == "name") && v.is_string())
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    if let Some(key) = fields.get("public_key").and_then(Value::as_str).and_then(|k| unhex(k, "key").ok()) {
+        on.push(format!("key={}", webauthn::fingerprint(&key)));
+    }
+    on.sort();
+    let hash = hex(&webauthn::sha256(canonical(&Value::Object(fields)).as_bytes()));
+    format!("{}\nop: {op}\non: {}\ninput: {hash}\nnonce: {nonce}\n", webauthn::STATEMENT_HEAD, on.join(" "))
+}
+
+/// A touch as the browser returns it (`navigator.credentials.get`), as hexadecimal.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Given {
+    nonce: String,
+    credential_id: String,
+    authenticator_data: String,
+    client_data: String,
+    signature: String,
+}
+
+/// A touch that held, ready to be kept.
+pub(crate) struct Touch {
+    pub signer: Signer,
+    statement: String,
+    credential_id: String,
+    fingerprint: String,
+    alg: i64,
+    public_key: String,
+    authenticator_data: String,
+    client_data: String,
+    signature: String,
+    origin: String,
+    user_verified: bool,
+}
+
+/// For a mutating operation a person only may do: the touch it needs, checked, or the error that
+/// asks for one. `given` is the `step_up` taken out of the input. Nobody's touch needed: none.
+pub(crate) fn step_up(
+    app: &App,
+    conn: &rusqlite::Connection,
+    op: &str,
+    input: &Value,
+    given: Option<Value>,
+) -> Result<Option<Touch>> {
+    let need = need(conn, op, input)?;
+    if need == Need::Nobody {
+        return Ok(None);
+    }
+    let allowed = keys_for(conn, &need)?;
+    if allowed.is_empty() {
+        return Err(AppError::Forbidden(format!("this needs a touch of {}, and none is registered here", need.who())));
+    }
+    let Some(given) = given else {
+        let nonce = random_hex(16);
+        let statement = statement(op, input, &nonce);
+        let challenge = webauthn::challenge_of(&statement);
+        app.ceremonies.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            nonce.clone(),
+            Ceremony { kind: CeremonyKind::Touch { statement: statement.clone() }, challenge, at: Instant::now() },
+        );
+        return Err(AppError::StepUp(
+            format!("this needs a touch of {} (a passkey or security key)", need.who()),
+            Box::new(json!({
+                "nonce": nonce, "challenge": hex(&challenge), "rp_id": webauthn::RP_ID, "statement": statement,
+                "allow": allowed.iter().map(|(_, c)| c).collect::<Vec<_>>(), "who": need.who(),
+            })),
+        ));
+    };
+    let given: Given = serde_json::from_value(given)
+        .map_err(|e| AppError::invalid(format!("step_up is not a touch as the browser gives it: {e}")))?;
+    let again = || AppError::invalid("this touch was for another request, or is over: touch the key again");
+    let ceremony = app.take_ceremony(&given.nonce).ok_or_else(again)?;
+    let CeremonyKind::Touch { statement: asked } = &ceremony.kind else { return Err(again()) };
+    if *asked != statement(op, input, &given.nonce) {
+        return Err(again());
+    }
+    let credential_id = given.credential_id.to_ascii_lowercase();
+    let Some((key_id, _)) = allowed.iter().find(|(_, c)| *c == credential_id) else {
+        return Err(AppError::Forbidden(format!("this needs a touch of {}: not of this key", need.who())));
+    };
+    let (person_id, person_name, alg, public_key, fingerprint, count): (String, String, i64, String, String, i64) = conn
+        .query_row(
+            "SELECT person_id, person_name, alg, public_key, fingerprint, sign_count FROM person_keys WHERE id = ?1",
+            [key_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?;
+    let role: String =
+        conn.query_row("SELECT role FROM people WHERE id = ?1", [&person_id], |r| r.get(0)).optional()?.unwrap_or_default();
+    let bytes = |t: &str, what: &str| unhex(t, what).map_err(AppError::invalid);
+    let origin_ok = origin_check(app)?;
+    let (auth, client) = webauthn::check_assertion(
+        alg,
+        &bytes(&public_key, "public_key")?,
+        &ceremony.challenge,
+        &origin_ok,
+        &bytes(&given.authenticator_data, "authenticator_data")?,
+        &bytes(&given.client_data, "client_data")?,
+        &bytes(&given.signature, "signature")?,
+    )
+    .map_err(|e| AppError::Forbidden(format!("the touch does not hold: {e}")))?;
+    // A key that counts its touches never counts back: one that does was copied.
+    if auth.sign_count != 0 && count != 0 && i64::from(auth.sign_count) <= count {
+        return Err(AppError::Forbidden("this key's counter went back: it may have been copied, so it is not taken".into()));
+    }
+    conn.execute(
+        "UPDATE person_keys SET sign_count = MAX(sign_count, ?2), last_used_at = ?3 WHERE id = ?1",
+        params![key_id, i64::from(auth.sign_count), now()],
+    )?;
+    Ok(Some(Touch {
+        signer: Signer { touch_id: new_id("stp"), key_id: key_id.clone(), person_id, person_name, role },
+        statement: asked.clone(),
+        credential_id,
+        fingerprint,
+        alg,
+        public_key,
+        authenticator_data: given.authenticator_data.to_ascii_lowercase(),
+        client_data: given.client_data.to_ascii_lowercase(),
+        signature: given.signature.to_ascii_lowercase(),
+        origin: client.origin,
+        user_verified: auth.user_verified(),
+    }))
+}
+
+/// Keeps a touch: before the operation runs (a key it adds names it), in its transaction.
+pub(crate) fn record(conn: &rusqlite::Connection, op: &str, t: &Touch) -> Result<()> {
+    conn.execute(
+        "INSERT INTO step_ups (id, op, statement, key_id, person_id, person_name, credential_id, fingerprint, alg, public_key,
+                               authenticator_data, client_data, signature, origin, user_verified, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            t.signer.touch_id,
+            op,
+            t.statement,
+            t.signer.key_id,
+            t.signer.person_id,
+            t.signer.person_name,
+            t.credential_id,
+            t.fingerprint,
+            t.alg,
+            t.public_key,
+            t.authenticator_data,
+            t.client_data,
+            t.signature,
+            t.origin,
+            t.user_verified as i64,
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Names the run a kept touch was about, once the operation said which it touched.
+pub(crate) fn about(conn: &rusqlite::Connection, touch_id: &str, item_id: &str) -> Result<()> {
+    conn.execute("UPDATE step_ups SET item_id = ?2 WHERE id = ?1", params![touch_id, item_id])?;
+    Ok(())
 }
 
 pub fn ops() -> Vec<Op> {

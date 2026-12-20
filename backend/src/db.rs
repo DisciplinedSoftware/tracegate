@@ -669,6 +669,29 @@ CREATE TABLE IF NOT EXISTS person_keys (
     removed_by    TEXT
 );
 CREATE INDEX IF NOT EXISTS person_keys_person ON person_keys(person_id);
+-- Each touch of a person's key that an operation needed (see person_keys): the statement it
+-- signed, kept verbatim, and what the browser returned, as hexadecimal, with a copy of the key that
+-- signed. About a run (`item_id`), it is journaled with the run, so the run's proof carries it.
+CREATE TABLE IF NOT EXISTS step_ups (
+    id                 TEXT PRIMARY KEY,
+    op                 TEXT NOT NULL,
+    statement          TEXT NOT NULL,
+    key_id             TEXT NOT NULL,
+    person_id          TEXT NOT NULL,
+    person_name        TEXT NOT NULL,
+    credential_id      TEXT NOT NULL,
+    fingerprint        TEXT NOT NULL,
+    alg                INTEGER NOT NULL,
+    public_key         TEXT NOT NULL,
+    authenticator_data TEXT NOT NULL,
+    client_data        TEXT NOT NULL,
+    signature          TEXT NOT NULL,
+    origin             TEXT NOT NULL,
+    user_verified      INTEGER NOT NULL,
+    item_id            TEXT,
+    at                 TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS step_ups_item ON step_ups(item_id);
 "#;
 
 /// What `workspace.json` says a store is. A data directory without it, or with another format or

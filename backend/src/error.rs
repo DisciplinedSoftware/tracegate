@@ -14,6 +14,10 @@ pub enum AppError {
     Unauthorized(String),
     #[error("{0}")]
     Internal(String),
+    /// A person's touch on their key is needed first: what the browser asks the key to sign
+    /// (see `person_keys`). Sent with the error.
+    #[error("{0}")]
+    StepUp(String, Box<serde_json::Value>),
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -36,6 +40,7 @@ impl AppError {
             AppError::Forbidden(_) => "forbidden",
             AppError::Unauthorized(_) => "unauthorized",
             AppError::Internal(_) => "internal",
+            AppError::StepUp(..) => "step_up_required",
         }
     }
     pub fn status(&self) -> u16 {
@@ -46,6 +51,7 @@ impl AppError {
             AppError::Forbidden(_) => 403,
             AppError::Unauthorized(_) => 401,
             AppError::Internal(_) => 500,
+            AppError::StepUp(..) => 403,
         }
     }
 }

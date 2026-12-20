@@ -157,7 +157,11 @@ impl IntoResponse for AppError {
         if status.is_server_error() {
             tracing::error!("{self}");
         }
-        (status, Json(json!({ "error": { "code": self.code(), "message": self.to_string() } }))).into_response()
+        let mut error = json!({ "code": self.code(), "message": self.to_string() });
+        if let AppError::StepUp(_, asked) = &self {
+            error["step_up"] = (**asked).clone();
+        }
+        (status, Json(json!({ "error": error }))).into_response()
     }
 }
 

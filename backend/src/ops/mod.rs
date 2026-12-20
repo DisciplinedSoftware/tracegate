@@ -42,6 +42,8 @@ pub struct Ctx<'a> {
     created: RefCell<Vec<PathBuf>>,
     /// Blob files to remove once the call has committed.
     removed: RefCell<Vec<PathBuf>>,
+    /// The person whose key was touched for this call, when it needed one (see `person_keys`).
+    pub signer: Option<crate::person_keys::Signer>,
 }
 
 impl Ctx<'_> {
@@ -302,7 +304,20 @@ impl App {
             )));
         }
         let mut input = if input.is_null() { json!({}) } else { input };
+        // What a person only may change can need their key's touch: its signature comes with the
+        // input (`step_up`) and is taken out of it here, before the operation reads its input.
+        let asks_touch = !op.agents && op.mutating() && !crate::person_keys::exempt(source);
+        let given = if asks_touch { input.as_object_mut().and_then(|m| m.remove("step_up")) } else { None };
         if let Some(direct) = &op.direct {
+            if asks_touch {
+                let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if let Some(touch) = crate::person_keys::step_up(self, &tx, op.name, &input, given)? {
+                    crate::person_keys::record(&tx, op.name, &touch)?;
+                }
+                crate::journal::drain(&tx)?;
+                tx.commit()?;
+            }
             let output = direct(self, input.clone())?;
             if op.mutating() {
                 let mut conn = self.db.lock().map_err(|_| AppError::Internal("database lock poisoned".into()))?;
@@ -335,6 +350,10 @@ impl App {
         // would instead fail when another process, such as `tracegate mcp`, writes in between.
         let behavior = if op.mutating() { TransactionBehavior::Immediate } else { TransactionBehavior::Deferred };
         let tx = conn.transaction_with_behavior(behavior)?;
+        let touch = if asks_touch { crate::person_keys::step_up(self, &tx, op.name, &input, given)? } else { None };
+        if let Some(touch) = &touch {
+            crate::person_keys::record(&tx, op.name, touch)?;
+        }
         let ctx = Ctx {
             tx: &tx,
             app: self,
@@ -342,8 +361,13 @@ impl App {
             refs: RefCell::default(),
             created: RefCell::default(),
             removed: RefCell::default(),
+            signer: touch.map(|t| t.signer),
         };
         let result = (op.run)(&ctx, input.clone()).and_then(|output| {
+            // A touch is about the run the operation acted on: journaled with it, in its proof.
+            if let (Some(signer), Some(item)) = (&ctx.signer, ctx.refs.borrow().1.clone()) {
+                crate::person_keys::about(&tx, &signer.touch_id, &item)?;
+            }
             // What waits now, after the change: the wait history follows.
             if op.mutating() {
                 crate::waits::sync(&ctx)?;
@@ -403,6 +427,7 @@ impl App {
             refs: RefCell::default(),
             created: RefCell::default(),
             removed: RefCell::default(),
+            signer: None,
         };
         crate::waits::sync(&ctx)?;
         drop(ctx);
@@ -441,6 +466,7 @@ impl App {
             refs: RefCell::default(),
             created: RefCell::default(),
             removed: RefCell::default(),
+            signer: None,
         };
         crate::db::at_moment(moment, || (op.run)(&ctx, input))
     }
@@ -469,6 +495,7 @@ impl App {
             refs: RefCell::default(),
             created: RefCell::default(),
             removed: RefCell::default(),
+            signer: None,
         };
         let done = crate::engine::expire_leases(&ctx)?
             + crate::engine::fire_timers(&ctx)?

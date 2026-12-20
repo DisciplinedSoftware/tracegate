@@ -726,6 +726,6 @@ fn share_repair(app: &App, input: ProjectRef) -> Result<Value> {
             [&input.project_id],
         )?;
     }
-    let queued = app.run("share_publish_now", json!({ "project_id": input.project_id }), "rest")?;
+    let queued = app.run("share_publish_now", json!({ "project_id": input.project_id }), "internal")?;
     Ok(json!({ "follows": status["head"], "queued": queued }))
 }
