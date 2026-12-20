@@ -213,7 +213,8 @@ impl Desk {
         let dir = temp("desk");
         let app = App::open(&dir).unwrap();
         let project = run(&app, "project_create", json!({ "name": "Shared work" }))["id"].as_str().unwrap().to_string();
-        let source = PROCESS.replace("SENTINEL", &sentinel.display().to_string());
+        // Forward slashes: a Windows path's backslashes would be escapes in the YAML string.
+        let source = PROCESS.replace("SENTINEL", &sentinel.display().to_string().replace('\\', "/"));
         let process =
             run(&app, "process_create", json!({ "source": source, "project_id": project }))["id"].as_str().unwrap().to_string();
         Desk { dir, app: Some(app), project, process }
