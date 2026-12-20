@@ -692,6 +692,26 @@ CREATE TABLE IF NOT EXISTS step_ups (
     at                 TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS step_ups_item ON step_ups(item_id);
+-- Whether the changes only a person may make need a touch of a person's key (see person_keys):
+-- `off`, `bypass` (bypass, its settings and the people who approve) or `all` (every such change).
+-- One row; none: off.
+CREATE TABLE IF NOT EXISTS person_key_policy (
+    id     TEXT PRIMARY KEY CHECK (id = 'workspace'),
+    policy TEXT NOT NULL CHECK (policy IN ('off', 'bypass', 'all')),
+    actor  TEXT NOT NULL DEFAULT '',
+    at     TEXT NOT NULL
+);
+-- One-time recovery codes of a person, for a lost key: only their SHA-256 is kept. A code is used
+-- once; making new ones revokes the person's unused ones.
+CREATE TABLE IF NOT EXISTS person_recovery (
+    id           TEXT PRIMARY KEY,
+    person_id    TEXT NOT NULL,
+    person_name  TEXT NOT NULL,
+    code_sha256  TEXT NOT NULL UNIQUE,
+    created_at   TEXT NOT NULL,
+    used_at      TEXT,
+    revoked_at   TEXT
+);
 "#;
 
 /// What `workspace.json` says a store is. A data directory without it, or with another format or
@@ -979,6 +999,8 @@ pub(crate) fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
         // (both overridden by a process or step), or `forbidden` (whatever they say).
         ("projects", "bypass", "TEXT"),
         ("projects", "bypass_approval", "TEXT NOT NULL DEFAULT 'same_person'"),
+        // A key added with a recovery code (its person_recovery row) rather than a touch.
+        ("person_keys", "recovered_with", "TEXT"),
     ] {
         let has: bool =
             conn.query_row(&format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| {

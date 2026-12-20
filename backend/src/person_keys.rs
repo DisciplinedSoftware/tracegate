@@ -106,6 +106,7 @@ fn key_view(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "fingerprint": r.get::<_, String>("fingerprint")?,
         "alg": r.get::<_, i64>("alg")?,
         "endorsed_by": r.get::<_, Option<String>>("endorsed_by")?,
+        "recovered_with": r.get::<_, Option<String>>("recovered_with")?,
         "created_at": r.get::<_, String>("created_at")?,
         "last_used_at": r.get::<_, Option<String>>("last_used_at")?,
         "removed_at": r.get::<_, Option<String>>("removed_at")?,
@@ -136,7 +137,13 @@ struct NoInput {}
 fn person_keys(ctx: &Ctx, _: NoInput) -> Result<Value> {
     let mut stmt = ctx.tx.prepare("SELECT * FROM person_keys ORDER BY person_name, created_at")?;
     let keys: Vec<Value> = stmt.query_map([], key_view)?.collect::<rusqlite::Result<_>>()?;
-    Ok(json!({ "keys": keys, "rp_id": webauthn::RP_ID }))
+    let mut stmt = ctx.tx.prepare(
+        "SELECT person_name, COUNT(*) FROM person_recovery WHERE used_at IS NULL AND revoked_at IS NULL GROUP BY person_id ORDER BY person_name",
+    )?;
+    let codes: Vec<Value> = stmt
+        .query_map([], |r| Ok(json!({ "person": r.get::<_, String>(0)?, "left": r.get::<_, i64>(1)? })))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(json!({ "keys": keys, "rp_id": webauthn::RP_ID, "policy": policy(ctx.tx)?, "recovery_codes": codes }))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -189,12 +196,26 @@ struct AddInput {
 
 fn person_key_add(ctx: &Ctx, input: AddInput) -> Result<Value> {
     let (person_id, name, _) = find_person(ctx, &input.person)?;
+    // The touch that let it in (none: the workspace's first key, see `need`).
+    let endorsed_by = ctx.signer.as_ref().map(|s| s.touch_id.clone());
+    add_key(ctx, &person_id, &name, &input, endorsed_by.as_deref(), None)
+}
+
+/// Checks the key the browser made and keeps it, let in by a touch or a recovery code.
+fn add_key(
+    ctx: &Ctx,
+    person_id: &str,
+    name: &str,
+    input: &AddInput,
+    endorsed_by: Option<&str>,
+    recovered_with: Option<&str>,
+) -> Result<Value> {
     let ceremony = ctx
         .app
         .take_ceremony(&input.nonce)
         .ok_or_else(|| AppError::invalid("this key was made for a request that is over or unknown: add it again"))?;
     match &ceremony.kind {
-        CeremonyKind::Create { person_id: for_whom } if *for_whom == person_id => {}
+        CeremonyKind::Create { person_id: for_whom } if for_whom == person_id => {}
         CeremonyKind::Create { .. } => return Err(AppError::invalid("this key was made for another person: add it again")),
         CeremonyKind::Touch { .. } => return Err(AppError::invalid("this nonce is a touch's, not a new key's: add it again")),
     }
@@ -212,11 +233,10 @@ fn person_key_add(ctx: &Ctx, input: AddInput) -> Result<Value> {
     }
     let label = input.label.as_deref().unwrap_or("").trim().chars().take(80).collect::<String>();
     let id = new_id("key");
-    // The touch that let it in (none: the workspace's first key, see `need`).
-    let endorsed_by = ctx.signer.as_ref().map(|s| s.touch_id.clone());
     ctx.tx.execute(
-        "INSERT INTO person_keys (id, person_id, person_name, credential_id, alg, public_key, fingerprint, label, endorsed_by, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO person_keys (id, person_id, person_name, credential_id, alg, public_key, fingerprint, label, endorsed_by,
+                                  recovered_with, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             id,
             person_id,
@@ -227,6 +247,7 @@ fn person_key_add(ctx: &Ctx, input: AddInput) -> Result<Value> {
             webauthn::fingerprint(&spki),
             label,
             endorsed_by,
+            recovered_with,
             now()
         ],
     )?;
@@ -248,6 +269,175 @@ fn person_key_remove(ctx: &Ctx, input: RemoveInput) -> Result<Value> {
     let by = input.actor.as_deref().unwrap_or("").trim().to_string();
     ctx.tx.execute("UPDATE person_keys SET removed_at = ?2, removed_by = ?3 WHERE id = ?1", params![input.key_id, now(), by])?;
     load_key(ctx, &input.key_id)
+}
+
+/// Whether person-only changes need a touch: `off`, `bypass` or `all`.
+pub fn policy(conn: &rusqlite::Connection) -> Result<String> {
+    Ok(conn
+        .query_row("SELECT policy FROM person_key_policy WHERE id = 'workspace'", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or_else(|| "off".to_string()))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PolicyInput {
+    /// `off` (no touch asked for, but for keys themselves), `bypass` (a touch for bypass, its
+    /// settings and the people who approve), or `all` (for every change a person only may make).
+    policy: String,
+    actor: Option<String>,
+}
+
+fn person_keys_policy(ctx: &Ctx, input: PolicyInput) -> Result<Value> {
+    if !matches!(input.policy.as_str(), "off" | "bypass" | "all") {
+        return Err(AppError::invalid(format!("the policy is off, bypass or all, not '{}'", input.policy)));
+    }
+    if input.policy != "off" {
+        let owners: bool = ctx.tx.query_row(
+            "SELECT COUNT(*) > 0 FROM person_keys k JOIN people p ON p.id = k.person_id WHERE k.removed_at IS NULL AND p.role = 'owner'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !owners {
+            return Err(AppError::conflict(
+                "no one with the owner role has a key here: add an owner's key first, or no one could change this back",
+            ));
+        }
+    }
+    ctx.tx.execute(
+        "INSERT INTO person_key_policy (id, policy, actor, at) VALUES ('workspace', ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET policy = excluded.policy, actor = excluded.actor, at = excluded.at",
+        params![input.policy, input.actor.as_deref().unwrap_or("").trim(), now()],
+    )?;
+    Ok(json!({ "policy": input.policy }))
+}
+
+/// The form a recovery code is read in: lower case, without dashes or spaces.
+fn plain_code(code: &str) -> String {
+    code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase()
+}
+
+/// A recovery code: 128 random bits, in base32 (lower case), by groups of five.
+fn new_code() -> String {
+    use ring::rand::SecureRandom;
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut bytes = [0u8; 16];
+    ring::rand::SystemRandom::new().fill(&mut bytes).expect("the system's random numbers");
+    let (mut bits, mut n, mut out) = (0u32, 0u32, String::new());
+    for b in bytes {
+        bits = (bits << 8) | b as u32;
+        n += 8;
+        while n >= 5 {
+            n -= 5;
+            out.push(ALPHABET[((bits >> n) & 31) as usize] as char);
+        }
+    }
+    if n > 0 {
+        out.push(ALPHABET[((bits << (5 - n)) & 31) as usize] as char);
+    }
+    out.as_bytes().chunks(5).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("-")
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CodesInput {
+    /// The person the codes are for: their own key's touch makes them.
+    person: String,
+    #[allow(dead_code)]
+    actor: Option<String>,
+}
+
+fn person_recovery_codes(ctx: &Ctx, input: CodesInput) -> Result<Value> {
+    let (person_id, name, _) = find_person(ctx, &input.person)?;
+    ctx.tx.execute(
+        "UPDATE person_recovery SET revoked_at = ?2 WHERE person_id = ?1 AND used_at IS NULL AND revoked_at IS NULL",
+        params![person_id, now()],
+    )?;
+    let codes: Vec<String> = (0..10).map(|_| new_code()).collect();
+    for code in &codes {
+        ctx.tx.execute(
+            "INSERT INTO person_recovery (id, person_id, person_name, code_sha256, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![new_id("rec"), person_id, name, hex(&webauthn::sha256(plain_code(code).as_bytes())), now()],
+        )?;
+    }
+    Ok(json!({
+        "person": name,
+        "codes": codes,
+        "note": "Each code works once, for this person only, in place of a lost key. They are shown only now: keep them apart from the keys.",
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecoverInput {
+    /// The person whose keys are lost.
+    person: String,
+    /// One of their recovery codes (kept out of the audit record).
+    recovery_secret: String,
+    /// Their new key, as for `person_key_add`.
+    label: Option<String>,
+    nonce: String,
+    credential_id: String,
+    public_key: String,
+    alg: i64,
+    authenticator_data: String,
+    client_data: String,
+    #[allow(dead_code)]
+    actor: Option<String>,
+}
+
+fn person_recover(ctx: &Ctx, input: RecoverInput) -> Result<Value> {
+    let (person_id, name, _) = find_person(ctx, &input.person)?;
+    let digest = hex(&webauthn::sha256(plain_code(&input.recovery_secret).as_bytes()));
+    let code: Option<String> = ctx
+        .tx
+        .query_row(
+            "SELECT id FROM person_recovery WHERE person_id = ?1 AND code_sha256 = ?2 AND used_at IS NULL AND revoked_at IS NULL",
+            params![person_id, digest],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(code) = code else {
+        return Err(AppError::Forbidden(format!("this is not one of {name}'s recovery codes, or it was used")));
+    };
+    ctx.tx.execute("UPDATE person_recovery SET used_at = ?2 WHERE id = ?1", params![code, now()])?;
+    remove_all_of(ctx, &person_id, "recovery code")?;
+    let key = AddInput {
+        person: name.clone(),
+        label: input.label,
+        nonce: input.nonce,
+        credential_id: input.credential_id,
+        public_key: input.public_key,
+        alg: input.alg,
+        authenticator_data: input.authenticator_data,
+        client_data: input.client_data,
+        actor: None,
+    };
+    add_key(ctx, &person_id, &name, &key, None, Some(&code))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ResetInput {
+    #[allow(dead_code)]
+    actor: Option<String>,
+}
+
+/// The last way back, from the command line while the desktop is stopped: every key removed,
+/// every code revoked, the policy off. Journaled as such.
+fn person_keys_reset(ctx: &Ctx, _: ResetInput) -> Result<Value> {
+    let at = now();
+    let keys = ctx.tx.execute(
+        "UPDATE person_keys SET removed_at = ?1, removed_by = 'reset from the command line' WHERE removed_at IS NULL",
+        [&at],
+    )?;
+    ctx.tx.execute("UPDATE person_recovery SET revoked_at = ?1 WHERE used_at IS NULL AND revoked_at IS NULL", [&at])?;
+    ctx.tx.execute(
+        "INSERT INTO person_key_policy (id, policy, actor, at) VALUES ('workspace', 'off', 'reset from the command line', ?1)
+         ON CONFLICT(id) DO UPDATE SET policy = 'off', actor = excluded.actor, at = excluded.at",
+        [&at],
+    )?;
+    Ok(json!({ "removed_keys": keys, "policy": "off" }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -274,6 +464,8 @@ enum Need {
     Owner,
     /// This person's or an owner's.
     PersonOrOwner(String, String),
+    /// Anyone's named on this desktop: the operation then checks who they are.
+    AnyKey,
 }
 
 impl Need {
@@ -283,6 +475,7 @@ impl Need {
             Need::Person(_, name) => format!("{name}'s key"),
             Need::Owner => "the key of someone with the owner role".into(),
             Need::PersonOrOwner(_, name) => format!("{name}'s key, or the key of someone with the owner role"),
+            Need::AnyKey => "a key of someone named on this desktop".into(),
         }
     }
 }
@@ -333,7 +526,42 @@ fn need(conn: &rusqlite::Connection, op: &str, input: &Value) -> Result<Need> {
                 None => Need::Nobody,
             }
         }
-        _ => Need::Nobody,
+        // The policy: only an owner sets it, once someone has a key (turning it on without one is
+        // refused by the operation).
+        "person_keys_policy" => {
+            let any: bool = conn.query_row("SELECT COUNT(*) > 0 FROM person_keys WHERE removed_at IS NULL", [], |r| r.get(0))?;
+            if any { Need::Owner } else { Need::Nobody }
+        }
+        // A person's own codes: their own key's touch.
+        "person_recovery_codes" => match person_by_name(conn, text(input, "person"))? {
+            Some((id, name, _)) => Need::Person(id, name),
+            None => Need::Nobody,
+        },
+        // A code stands for the touch; the reset is the command line's, the desktop stopped.
+        "person_recover" | "person_keys_reset" | "person_key_options" => Need::Nobody,
+        // Who approves, and whether steps may be bypassed: an owner, while keys are asked for.
+        "bypass_people" | "bypass_configure" | "bypass_rule" => {
+            if policy(conn)? == "off" {
+                Need::Nobody
+            } else {
+                Need::Owner
+            }
+        }
+        "bypass_confirm" | "bypass_approve" | "bypass_refuse" | "bypass_withdraw" => {
+            if policy(conn)? == "off" {
+                Need::Nobody
+            } else {
+                Need::AnyKey
+            }
+        }
+        // Every other change a person only may make (sharing): under `all`.
+        _ => {
+            if policy(conn)? == "all" {
+                Need::AnyKey
+            } else {
+                Need::Nobody
+            }
+        }
     })
 }
 
@@ -346,6 +574,7 @@ fn keys_for(conn: &rusqlite::Connection, need: &Need) -> Result<Vec<(String, Str
         Need::Person(id, _) => ("k.person_id = ?1", Some(id)),
         Need::Owner => ("p.role = 'owner'", None),
         Need::PersonOrOwner(id, _) => ("(k.person_id = ?1 OR p.role = 'owner')", Some(id)),
+        Need::AnyKey => ("p.id IS NOT NULL", None),
     };
     let mut stmt = conn.prepare(&format!("{IN_USE} AND {filter} ORDER BY k.created_at"))?;
     let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
@@ -576,5 +805,38 @@ pub fn ops() -> Vec<Op> {
             person_key_remove,
         )
         .person_only(),
+        op(
+            "person_keys_policy",
+            "PUT",
+            "/people/keys/policy",
+            "Whether the changes a person only may make need a touch of a person's key: off, bypass (bypass, its settings, the people who approve) or all. Set by an owner, with their key. A person only.",
+            person_keys_policy,
+        )
+        .person_only(),
+        op(
+            "person_recovery_codes",
+            "POST",
+            "/people/recovery-codes",
+            "Make ten one-time recovery codes for a person, with their key's touch, shown only now; their earlier unused codes stop working. A person only.",
+            person_recovery_codes,
+        )
+        .person_only(),
+        op(
+            "person_recover",
+            "POST",
+            "/people/recover",
+            "A person who lost their keys: one of their recovery codes removes their keys and adds the new one the browser made. A person only.",
+            person_recover,
+        )
+        .person_only(),
+        op(
+            "person_keys_reset",
+            "POST",
+            "/people/keys/reset",
+            "Remove every key, revoke every recovery code and set the policy off: the last way back, from the command line while the desktop is stopped.",
+            person_keys_reset,
+        )
+        .person_only()
+        .internal(),
     ]
 }

@@ -68,7 +68,7 @@ fn every_operation_is_exposed_as_rest_route_and_mcp_tool() {
         if !op.agents {
             // People's keys (passkeys) are touched by people only.
             assert!(
-                op.name.starts_with("share_") || op.name.starts_with("person_key") || bypass_by_person.contains(&op.name),
+                op.name.starts_with("share_") || op.name.starts_with("person_") || bypass_by_person.contains(&op.name),
                 "{} is kept from agents",
                 op.name
             );

@@ -135,6 +135,9 @@ fn the_desktop_owns_its_workspace_alone_and_leaves_nothing_running() {
     let seed = Command::new(BIN).args(["seed", "--data-dir"]).arg(&dir.0).output().unwrap();
     assert!(!seed.status.success(), "nothing else opens the store while it runs");
     assert!(String::from_utf8_lossy(&seed.stderr).contains("already runs the workspace"));
+    let reset = Command::new(BIN).args(["reset-keys", "--data-dir"]).arg(&dir.0).output().unwrap();
+    assert!(!reset.status.success(), "people's keys are not reset under a running desktop");
+    assert!(String::from_utf8_lossy(&reset.stderr).contains("already runs the workspace"));
 
     // MCP over stdio works through the running desktop.
     let mut mcp = Command::new(BIN)
@@ -196,6 +199,9 @@ fn the_desktop_owns_its_workspace_alone_and_leaves_nothing_running() {
     assert!(String::from_utf8_lossy(&mcp.stderr).contains("start Tracegate first"));
     let seed = Command::new(BIN).args(["seed", "--data-dir"]).arg(&dir.0).output().unwrap();
     assert!(seed.status.success(), "the store is free again: {}", String::from_utf8_lossy(&seed.stderr));
+    let reset = Command::new(BIN).args(["reset-keys", "--data-dir"]).arg(&dir.0).output().unwrap();
+    assert!(reset.status.success(), "{}", String::from_utf8_lossy(&reset.stderr));
+    assert!(String::from_utf8_lossy(&reset.stdout).contains("0 key(s) removed"));
 }
 
 #[test]

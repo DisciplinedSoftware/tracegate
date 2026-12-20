@@ -314,3 +314,152 @@ fn a_removed_key_stays_on_record_and_a_person_named_again_has_none() {
     let asked = asked(&app, "person_key_add", &made_now(&app, "Bob", &SoftKey::new()));
     assert_eq!(asked["allow"], json!([hex(&second.credential_id)]), "the new Bob's first key: an owner's touch");
 }
+
+fn project_of(app: &App) -> String {
+    app.db.lock().unwrap().query_row("SELECT default_project_id FROM workspace", [], |r| r.get(0)).unwrap()
+}
+
+fn code_of(err: Result<Value, String>) -> String {
+    match err {
+        Ok(v) => format!("ok: {v}"),
+        Err(e) => e,
+    }
+}
+
+/// Whether the call asks for a touch, without one.
+fn asks(app: &App, op: &str, input: Value) -> bool {
+    matches!(app.run(op, input, "rest"), Err(AppError::StepUp(..)))
+}
+
+#[test]
+fn touches_are_asked_for_as_the_policy_says_and_only_an_owner_sets_it() {
+    let app = desktop();
+    let project = project_of(&app);
+    assert!(fails(&app, "person_keys_policy", json!({ "policy": "bypass" })).contains("no one with the owner role has a key"));
+    assert!(fails(&app, "person_keys_policy", json!({ "policy": "always" })).contains("off, bypass or all"));
+    let alice = SoftKey::new();
+    first(&app, "Alice", &alice);
+    let carol = SoftKey::new();
+    add_with(&app, "Carol", &carol, &alice);
+
+    // Off: nothing but keys asks for a touch.
+    assert_eq!(run(&app, "person_keys", json!({}))["policy"], "off");
+    assert!(!asks(&app, "bypass_people", json!({ "name": "Dan", "role": "member", "actor": "Alice" })));
+    // Setting it: an owner's key, not a member's.
+    assert!(touched(&app, &carol, "person_keys_policy", json!({ "policy": "bypass" })).unwrap_err().contains("not of this key"));
+    touched(&app, &alice, "person_keys_policy", json!({ "policy": "bypass", "actor": "Alice" })).unwrap();
+    assert_eq!(run(&app, "person_keys", json!({}))["policy"], "bypass");
+
+    // Bypass: who approves and what may be bypassed need an owner's touch; bypass steps anyone's.
+    let people = json!({ "name": "Erin", "role": "approver", "actor": "Alice" });
+    assert!(asked(&app, "bypass_people", &people)["who"].as_str().unwrap().contains("owner role"));
+    assert!(touched(&app, &carol, "bypass_people", people.clone()).unwrap_err().contains("not of this key"));
+    touched(&app, &alice, "bypass_people", people).unwrap();
+    let configure = json!({ "project_id": project, "bypass": "allowed", "actor": "Alice" });
+    assert!(asks(&app, "bypass_configure", configure.clone()));
+    touched(&app, &alice, "bypass_configure", configure).unwrap();
+    for op in ["bypass_confirm", "bypass_approve", "bypass_refuse", "bypass_withdraw"] {
+        let asked = asked(&app, op, &json!({ "bypass_id": "byp_none", "actor": "Carol" }));
+        assert_eq!(asked["allow"].as_array().unwrap().len(), 2, "{op}: anyone's key named here");
+        // The touch holds; the operation then finds its input wanting, or nothing to act on.
+        let got = code_of(touched(&app, &carol, op, json!({ "bypass_id": "byp_none", "actor": "Carol" })));
+        assert!(got.starts_with("not_found") || got.starts_with("invalid: invalid input"), "{op}: {got}");
+    }
+    // Sharing is not asked for under `bypass`, and is under `all`.
+    let pause = json!({ "project_id": project, "paused": true });
+    assert!(!asks(&app, "share_pause", pause.clone()));
+    touched(&app, &alice, "person_keys_policy", json!({ "policy": "all" })).unwrap();
+    assert!(asks(&app, "share_pause", pause.clone()));
+    // Reads are never asked for.
+    assert!(!asks(&app, "bypass_settings", json!({ "project_id": project })));
+    // Turning it off: an owner's touch too.
+    assert!(asks(&app, "person_keys_policy", json!({ "policy": "off" })));
+    touched(&app, &alice, "person_keys_policy", json!({ "policy": "off" })).unwrap();
+    assert!(!asks(&app, "share_pause", pause));
+}
+
+#[test]
+fn a_recovery_code_works_once_for_its_own_person_and_is_never_kept() {
+    let app = desktop();
+    let alice = SoftKey::new();
+    first(&app, "Alice", &alice);
+    let bob = SoftKey::new();
+    add_with(&app, "Bob", &bob, &alice);
+    // Alice's codes: her own touch, not Bob's.
+    assert!(touched(&app, &bob, "person_recovery_codes", json!({ "person": "Alice" })).unwrap_err().contains("not of this key"));
+    let made = touched(&app, &alice, "person_recovery_codes", json!({ "person": "Alice", "actor": "Alice" })).unwrap();
+    let codes: Vec<String> = made["codes"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert_eq!(codes.len(), 10);
+    assert!(codes.iter().all(|c| c.chars().filter(|c| c.is_ascii_alphanumeric()).count() == 26), "128 bits each: {codes:?}");
+    assert_eq!(run(&app, "person_keys", json!({}))["recovery_codes"], json!([{ "person": "Alice", "left": 10 }]));
+    let bob_codes = touched(&app, &bob, "person_recovery_codes", json!({ "person": "Bob" })).unwrap();
+
+    // Alice lost her key: a code of hers adds her new one, and her old keys are removed.
+    let recover = |person: &str, code: &str, key: &SoftKey| {
+        let mut input = made_now(&app, person, key);
+        input["recovery_secret"] = json!(code);
+        input.as_object_mut().unwrap().remove("actor");
+        app.run("person_recover", input, "rest").map_err(|e| format!("{}: {e}", e.code()))
+    };
+    let new_key = SoftKey::new();
+    assert!(recover("Alice", bob_codes["codes"][0].as_str().unwrap(), &new_key).unwrap_err().contains("not one of Alice's"));
+    let recovered = recover("Alice", &codes[3].to_uppercase(), &new_key).unwrap();
+    assert!(recovered["recovered_with"].is_string());
+    assert!(recovered["endorsed_by"].is_null());
+    let keys = run(&app, "person_keys", json!({}))["keys"].as_array().unwrap().clone();
+    let alice_keys: Vec<&Value> = keys.iter().filter(|k| k["person"] == "Alice").collect();
+    assert_eq!(alice_keys.len(), 2);
+    assert!(alice_keys.iter().any(|k| k["removed_by"] == "recovery code"), "{alice_keys:?}");
+    // Used once.
+    assert!(recover("Alice", &codes[3], &SoftKey::new()).unwrap_err().contains("or it was used"));
+    // The new key touches; the lost one no longer does.
+    touched(&app, &new_key, "person_recovery_codes", json!({ "person": "Alice" })).unwrap();
+    assert!(
+        recover("Alice", &codes[4], &SoftKey::new()).unwrap_err().contains("or it was used"),
+        "new codes revoke the old ones"
+    );
+
+    // No code, in any form, is kept: not in the journal, its texts or the audit record.
+    let conn = app.db.lock().unwrap();
+    let mut kept = String::new();
+    for sql in ["SELECT body FROM journal", "SELECT detail FROM journal", "SELECT text FROM journal_texts"] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            kept.push_str(&row.unwrap());
+        }
+    }
+    for code in codes
+        .iter()
+        .chain(bob_codes["codes"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect::<Vec<_>>().iter())
+    {
+        let plain: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        assert!(
+            !kept.contains(code.as_str()) && !kept.contains(&plain) && !kept.contains(&plain.to_uppercase()),
+            "a code was kept"
+        );
+    }
+}
+
+#[test]
+fn the_command_line_s_reset_removes_every_key_and_stops_asking() {
+    let app = desktop();
+    let alice = SoftKey::new();
+    first(&app, "Alice", &alice);
+    touched(&app, &alice, "person_recovery_codes", json!({ "person": "Alice" })).unwrap();
+    touched(&app, &alice, "person_keys_policy", json!({ "policy": "all" })).unwrap();
+    // Not a route of the desktop: only the command line, which needs the desktop stopped.
+    assert!(tracegate::ops::find_public("person_keys_reset").is_none());
+    let done = app.run("person_keys_reset", json!({ "actor": "the command line" }), "cli").unwrap();
+    assert_eq!(done["removed_keys"], 1);
+    let listed = run(&app, "person_keys", json!({}));
+    assert_eq!(listed["policy"], "off");
+    assert_eq!(listed["recovery_codes"], json!([]));
+    assert_eq!(listed["keys"][0]["removed_by"], "reset from the command line");
+    let journaled: i64 = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM journal WHERE op = 'person_keys_reset' AND source = 'cli'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(journaled, 1, "the journal keeps that it was done, and from where");
+}

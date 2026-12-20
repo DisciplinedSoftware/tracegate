@@ -95,6 +95,10 @@ enum Command {
     },
     /// Add the example templates when they are missing. Needs the workspace not to be running.
     Seed,
+    /// Remove every person's key (passkeys, security keys), revoke their recovery codes and stop
+    /// asking for touches: the last way back when every key is lost. Needs the workspace not to be
+    /// running. The journal keeps that it was done, and from here.
+    ResetKeys,
     /// Print the OpenAPI description of the local REST API.
     Openapi,
     /// Check a proof: a run's proof bundle (exported from its page), or a copy of a workspace's
@@ -200,6 +204,17 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Seed) => {
             let app = open_or_explain(&data_dir)?;
             seed(&app)
+        }
+        Some(Command::ResetKeys) => {
+            let app = open_or_explain(&data_dir)?;
+            let done = app
+                .run("person_keys_reset", serde_json::json!({ "actor": "the command line" }), "cli")
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{} key(s) removed, recovery codes revoked, touches no longer asked for. Add keys again from the People page.",
+                done["removed_keys"]
+            );
+            Ok(())
         }
         Some(Command::Verify { path, heads }) => verify(&path, heads.as_deref()),
         None => desktop(data_dir, cli.desktop).await,

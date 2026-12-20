@@ -77,6 +77,8 @@ pub const TABLES: &[(&str, &[&str])] = &[
     // A key's counter and last use move with every touch: not state changes of their own.
     ("person_keys", &["sign_count", "last_used_at"]),
     ("step_ups", &[]),
+    ("person_key_policy", &[]),
+    ("person_recovery", &[]),
 ];
 
 /// Columns never written to the journal: the keys workers and outside requests report with.
