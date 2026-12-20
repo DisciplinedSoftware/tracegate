@@ -554,8 +554,13 @@ fn what_was_let_past_a_bypass_goes_stale_when_the_bypass_no_longer_holds() {
     assert!(verify["cause"].as_str().unwrap().contains("stale"), "{verify}");
     assert_eq!(gate(&r, "check")["state"], "stale");
     // Run again: the stale result is superseded. The proof of a run with stale and superseded
-    // results holds whole.
-    proof_holds(&r.app, &r.item);
+    // results holds whole. It says the bypass was approved with no key asked for.
+    let checked = proof_holds(&r.app, &r.item);
+    assert!(
+        checked.notes.iter().any(|n| n.contains("1 bypass approved while touches of people's keys were not asked for")),
+        "{:?}",
+        checked.notes
+    );
     let r = failed_check();
     run(&r.app, "item_revalidate", json!({ "item_id": r.item, "node_id": "check", "reason": "run it again" }));
     let c = claim(&r.app, "check");
@@ -804,10 +809,11 @@ fn a_reason_with_a_secret_is_withheld_from_the_proof_which_still_holds() {
 }
 
 /// The proof of a run holds whole: nothing its journal recorded is said to be left out.
-fn proof_holds(app: &App, item: &str) {
+fn proof_holds(app: &App, item: &str) -> tracegate::journal::Report {
     let proof = run(app, "item_proof", json!({ "item_id": item }));
     let checked = tracegate::journal::verify_bundle(&proof, &[]);
     assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+    checked
 }
 
 fn app_process(app: &App, name: &str) -> String {
@@ -878,4 +884,111 @@ fn with_touches_asked_for_who_touched_acts_and_another_person_is_another_key_hol
     assert_eq!(audited, "Bob", "the audit record names who touched, not the name the call gave");
     drop(conn);
     proof_holds(&r.app, &r.item);
+}
+
+/// A run whose bypass Ann confirmed and Bob approved, each with their key; Bob's key let in by Ann's.
+fn keyed_bypass() -> (Run, SoftKey, SoftKey) {
+    let r = failed_check();
+    r.app.set_web_origin(keys::ORIGIN);
+    allow(&r);
+    run(&r.app, "bypass_configure", json!({ "project_id": r.project, "approval": "another_person", "actor": "ann" }));
+    for (name, role) in [("Ann", "owner"), ("Bob", "approver")] {
+        run(&r.app, "bypass_people", json!({ "name": name, "role": role, "actor": "ann" }));
+    }
+    let (ann, bob) = (SoftKey::new(), SoftKey::new());
+    keys::first(&r.app, "Ann", &ann);
+    keys::add_with(&r.app, "Bob", &bob, &ann);
+    keys::touched(&r.app, &ann, "person_keys_policy", json!({ "policy": "bypass" })).unwrap();
+    let id = request(&r, "check", "mcp");
+    keys::touched(&r.app, &ann, "bypass_confirm", json!({ "bypass_id": id, "typed": "Check the build" })).unwrap();
+    keys::touched(&r.app, &bob, "bypass_approve", json!({ "bypass_id": id, "note": "seen" })).unwrap();
+    (r, ann, bob)
+}
+
+#[test]
+fn the_proof_carries_each_touch_and_verify_checks_it_offline_back_to_the_first_key() {
+    let (r, ann, _bob) = keyed_bypass();
+    let proof = run(&r.app, "item_proof", json!({ "item_id": r.item }));
+    let checked = tracegate::journal::verify_bundle(&proof, &[]);
+    assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+    // The touches' journal entries are in it, whole: they are checked, not merely listed.
+    assert_eq!(proof["withheld"], 0);
+    let bodies = proof["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["body"].as_str().is_some_and(|b| b.contains("\"step_ups:")))
+        .count();
+    assert!(bodies >= 2, "{bodies}");
+    assert_eq!(proof["touches"].as_array().unwrap().len(), 2);
+    assert_eq!(proof["keys"].as_array().unwrap().len(), 2, "Ann's and Bob's");
+    assert_eq!(proof["endorsements"].as_array().unwrap().len(), 1, "Ann's touch that let Bob's key in");
+    // It names the key everything goes back to, Ann's, to compare with the fingerprint she keeps.
+    let ann_fp = tracegate::webauthn::fingerprint(&ann.spki());
+    let note = checked.notes.iter().find(|n| n.contains("2 touches of people's keys checked")).expect("the touches are noted");
+    assert!(note.contains(&format!("Ann: {ann_fp} (added on the desktop's session")), "{note}");
+    assert!(!checked.notes.iter().any(|n| n.contains("not asked for")), "{:?}", checked.notes);
+
+    // Changed in any of these ways, it does not hold.
+    let fails = |change: &dyn Fn(&mut Value), expected: &str| {
+        let mut p = proof.clone();
+        change(&mut p);
+        let problems = tracegate::journal::verify_bundle(&p, &[]).problems;
+        assert!(problems.iter().any(|x| x.contains(expected)), "expected {expected:?} in {problems:?}");
+    };
+    let flip = |v: &mut Value| {
+        let s = v.as_str().unwrap();
+        let last = if s.ends_with('0') { '1' } else { '0' };
+        *v = json!(format!("{}{last}", &s[..s.len() - 1]));
+    };
+    let approve_touch = |p: &Value| p["touches"].as_array().unwrap().iter().position(|t| t["op"] == "bypass_approve").unwrap();
+    // Bob's signature, a byte changed.
+    fails(
+        &|p| {
+            let i = approve_touch(p);
+            flip(&mut p["touches"][i]["signature"])
+        },
+        "its signature does not hold",
+    );
+    // Ann's touch that let Bob's key in, a byte changed: that chain is the workspace's, checked by
+    // its signatures alone.
+    fails(&|p| flip(&mut p["endorsements"][0]["signature"]), "the touch it came in with: its signature does not hold");
+    // Bob's key said to be another person's.
+    fails(
+        &|p| {
+            let k = p["keys"].as_array().unwrap().iter().position(|k| k["person_name"] == "Bob").unwrap();
+            p["keys"][k]["person_name"] = json!("Carl");
+        },
+        "the touch it came in with names another person",
+    );
+    // Another key put in place of Bob's.
+    let other = SoftKey::new();
+    fails(
+        &|p| {
+            let k = p["keys"].as_array().unwrap().iter().position(|k| k["person_name"] == "Bob").unwrap();
+            p["keys"][k]["public_key"] = json!(soft_key::hex(&other.spki()));
+            p["keys"][k]["fingerprint"] = json!(tracegate::webauthn::fingerprint(&other.spki()));
+        },
+        "the touch it came in with is for another key",
+    );
+    // The approval said to have been made with the confirming touch.
+    fails(
+        &|p| {
+            let confirm = p["bypasses"][0]["confirmed_touch"].clone();
+            p["bypasses"][0]["decided_touch"] = confirm;
+        },
+        "the touch it was approved with is for bypass_confirm",
+    );
+    // Touches said not to have been asked for.
+    fails(&|p| p["bypasses"][0]["key_policy"] = json!("off"), "its key_policy differs from what its journal recorded");
+    // Bob's touch left out.
+    fails(
+        &|p| {
+            let i = approve_touch(p);
+            p["touches"].as_array_mut().unwrap().remove(i);
+        },
+        "the touch it was approved with",
+    );
+    // The key that let Bob's in, left out.
+    fails(&|p| p["endorsements"] = json!([]), "which the proof does not give");
 }

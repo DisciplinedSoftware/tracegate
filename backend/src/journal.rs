@@ -722,7 +722,8 @@ pub fn bundle(conn: &Connection, item_id: &str) -> Result<Value> {
     )?;
     // Each step a person let the run past without its proof, and who asked, confirmed and decided.
     let mut bypasses = rows(
-        "SELECT id, item_id, node_id, kind, state, reason, requested_by, confirmed_by, decided_by, decided_at
+        "SELECT id, item_id, node_id, kind, approval, state, reason, requested_by, confirmed_by, decided_by, decided_at,
+                confirmed_touch, decided_touch, key_policy
            FROM bypasses WHERE item_id IN ({items}) ORDER BY requested_at, id",
     )?;
     // A reason that looks like a credential is not repeated here: its journal entries are given by
@@ -733,6 +734,10 @@ pub fn bundle(conn: &Connection, item_id: &str) -> Result<Value> {
             b["reason_withheld"] = json!(WITHHELD);
         }
     }
+    // The touches of people's keys about these runs, as signed; and how each key that signed came
+    // in, back to a key that came in without a touch (`keys::registrations`).
+    let touches = rows(&format!("SELECT {TOUCH_COLUMNS} FROM step_ups WHERE item_id IN ({{items}}) ORDER BY at, id"))?;
+    let (keys, endorsements) = registrations(conn, &touches)?;
     let definitions = rows(
         "SELECT i.id AS item_id, i.snapshot_id, s.digest, p.id AS process_id, p.version FROM items i
            LEFT JOIN snapshots s ON s.id = i.snapshot_id LEFT JOIN processes p ON p.id = i.process_id WHERE i.id IN ({items})",
@@ -741,9 +746,63 @@ pub fn bundle(conn: &Connection, item_id: &str) -> Result<Value> {
     Ok(json!({
         "format": "tracegate-proof", "version": 1, "exported_at": now(),
         "project_id": project, "item": { "id": item_id, "name": name, "process_id": process }, "items": list,
-        "definitions": definitions, "evidence": evidence, "receipts": receipts, "bypasses": bypasses, "withheld": withheld,
+        "definitions": definitions, "evidence": evidence, "receipts": receipts, "bypasses": bypasses,
+        "touches": touches, "keys": keys, "endorsements": endorsements, "withheld": withheld,
         "head": head, "chain": chain,
     }))
+}
+
+/// What a proof gives of each touch: all that `verify` needs to check its signature.
+const TOUCH_COLUMNS: &str = "id, op, statement, key_id, person_id, person_name, credential_id, fingerprint, alg, public_key,
+     authenticator_data, client_data, signature, origin, user_verified, item_id, at";
+
+/// The keys that signed `touches`, and the touches each was let in with, back to keys that came in
+/// without one (a first key, or one added with a recovery code). They are the workspace's, not a
+/// project's: their journal is not in the bundle, so `verify` checks them by their signatures.
+fn registrations(conn: &Connection, touches: &[Value]) -> Result<(Vec<Value>, Vec<Value>)> {
+    let row = |sql: &str, id: &str| -> Result<Option<Value>> {
+        let mut stmt = conn.prepare(sql)?;
+        let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+        Ok(stmt
+            .query_row([id], |r| {
+                let mut m = Map::new();
+                for (i, c) in names.iter().enumerate() {
+                    let v: rusqlite::types::Value = r.get(i)?;
+                    m.insert(
+                        c.clone(),
+                        match v {
+                            rusqlite::types::Value::Integer(i) => json!(i),
+                            rusqlite::types::Value::Text(t) => json!(t),
+                            _ => Value::Null,
+                        },
+                    );
+                }
+                Ok(Value::Object(m))
+            })
+            .optional()?)
+    };
+    let key_sql = "SELECT id, person_id, person_name, fingerprint, alg, public_key, endorsed_by, recovered_with, created_at,
+                          removed_at, removed_by FROM person_keys WHERE id = ?1";
+    let touch_sql = format!("SELECT {TOUCH_COLUMNS} FROM step_ups WHERE id = ?1");
+    let mut keys: BTreeMap<String, Value> = BTreeMap::new();
+    let mut endorsements: BTreeMap<String, Value> = BTreeMap::new();
+    let mut next: Vec<String> = touches.iter().filter_map(|t| t["key_id"].as_str()).map(str::to_string).collect();
+    while let Some(id) = next.pop() {
+        if keys.contains_key(&id) {
+            continue;
+        }
+        let Some(key) = row(key_sql, &id)? else { continue };
+        if let Some(by) = key["endorsed_by"].as_str().filter(|b| !endorsements.contains_key(*b))
+            && let Some(touch) = row(&touch_sql, by)?
+        {
+            if let Some(k) = touch["key_id"].as_str() {
+                next.push(k.to_string());
+            }
+            endorsements.insert(by.to_string(), touch);
+        }
+        keys.insert(id, key);
+    }
+    Ok((keys.into_values().collect(), endorsements.into_values().collect()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1105,7 +1164,38 @@ pub fn verify_bundle(bundle: &Value, heads: &[Head]) -> Report {
     for (list, table, fields) in [
         ("evidence", "evidence", &["sha256", "size", "role", "item_id"][..]),
         ("receipts", "receipts", &["outcome", "accepted", "fingerprint", "item_id"][..]),
-        ("bypasses", "bypasses", &["state", "node_id", "reason", "item_id", "decided_by"][..]),
+        (
+            "bypasses",
+            "bypasses",
+            &[
+                "state",
+                "node_id",
+                "reason",
+                "item_id",
+                "approval",
+                "confirmed_by",
+                "decided_by",
+                "confirmed_touch",
+                "decided_touch",
+                "key_policy",
+            ][..],
+        ),
+        (
+            "touches",
+            "step_ups",
+            &[
+                "op",
+                "statement",
+                "key_id",
+                "person_id",
+                "alg",
+                "public_key",
+                "authenticator_data",
+                "client_data",
+                "signature",
+                "item_id",
+            ][..],
+        ),
     ] {
         // Nothing its journal recorded about these runs is left out of the list.
         let listed: BTreeSet<&str> = bundle[list].as_array().into_iter().flatten().filter_map(|e| e["id"].as_str()).collect();
@@ -1158,7 +1248,247 @@ pub fn verify_bundle(bundle: &Value, heads: &[Head]) -> Report {
             }
         }
     }
+    check_touches(&mut report, bundle);
     report
+}
+
+/// A statement a key signed, read back: its operation and what it names (`on: k="v" key=<fp>`).
+struct Statement {
+    op: String,
+    on: BTreeMap<String, String>,
+}
+
+fn read_statement(text: &str) -> Option<Statement> {
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    if lines.next()? != crate::webauthn::STATEMENT_HEAD {
+        return None;
+    }
+    let op = lines.next()?.strip_prefix("op: ")?.to_string();
+    let mut rest = lines.next()?.strip_prefix("on:")?.trim_start();
+    let mut on = BTreeMap::new();
+    while !rest.is_empty() {
+        let (k, after) = rest.split_once('=')?;
+        if after.starts_with('"') {
+            // A value as JSON: it may hold spaces and quotes.
+            let mut values = serde_json::Deserializer::from_str(after).into_iter::<String>();
+            let v = values.next()?.ok()?;
+            let used = values.byte_offset();
+            on.insert(k.to_string(), v);
+            rest = after[used..].strip_prefix(' ').unwrap_or(&after[used..]);
+        } else {
+            let (v, more) = after.split_once(' ').unwrap_or((after, ""));
+            on.insert(k.to_string(), v.to_string());
+            rest = more;
+        }
+    }
+    lines.next()?.strip_prefix("input: ")?;
+    lines.next()?.strip_prefix("nonce: ")?;
+    lines.next().is_none().then_some(Statement { op, on })
+}
+
+/// A touch's signature checked as the desktop checked it, offline: over the statement it gives,
+/// by the key it gives, at http://localhost, with the person present.
+fn check_signature(t: &Value) -> std::result::Result<Statement, String> {
+    use crate::webauthn::{challenge_of, check_assertion, fingerprint, is_localhost_origin, unhex};
+    let text = t["statement"].as_str().ok_or("it gives no statement")?;
+    let statement = read_statement(text).ok_or("its statement is not one Tracegate asks a key to sign")?;
+    if Some(statement.op.as_str()) != t["op"].as_str() {
+        return Err(format!("its statement is for {}, not {}", statement.op, t["op"]));
+    }
+    let field = |k: &str| unhex(t[k].as_str().unwrap_or(""), k);
+    let spki = field("public_key")?;
+    if Some(fingerprint(&spki).as_str()) != t["fingerprint"].as_str() {
+        return Err("the fingerprint it gives is not its key's".into());
+    }
+    check_assertion(
+        t["alg"].as_i64().unwrap_or(0),
+        &spki,
+        &challenge_of(text),
+        &is_localhost_origin,
+        &field("authenticator_data")?,
+        &field("client_data")?,
+        &field("signature")?,
+    )
+    .map_err(|e| format!("its signature does not hold: {e}"))?;
+    Ok(statement)
+}
+
+/// The touches of people's keys in a proof: each signature, the key that made it and how that key
+/// came in, back to a key that came in without a touch (whose fingerprint is printed, to compare
+/// with the one its holder keeps); and each bypass against the touches it names.
+fn check_touches(report: &mut Report, bundle: &Value) {
+    use crate::bypass::person;
+    use crate::webauthn::{fingerprint, unhex};
+    let list = |k: &str| bundle[k].as_array().cloned().unwrap_or_default();
+    let (touches, keys, endorsements) = (list("touches"), list("keys"), list("endorsements"));
+    let by_id = |l: &[Value]| -> HashMap<String, Value> {
+        l.iter().filter_map(|v| Some((v["id"].as_str()?.to_string(), v.clone()))).collect()
+    };
+    let (keys_by_id, endorsed_by_id) = (by_id(&keys), by_id(&endorsements));
+    let short = |fp: &str| fp.chars().take(16).collect::<String>();
+    // Whose each key is: as the touch that let it in names them (signed), or for a key that came
+    // in without one, as the desktop recorded it.
+    let mut holder: HashMap<String, String> = HashMap::new();
+    let mut roots = Vec::new();
+    for k in &keys {
+        let id = k["id"].as_str().unwrap_or("");
+        let fp = k["fingerprint"].as_str().unwrap_or("");
+        let name = k["person_name"].as_str().unwrap_or("");
+        let what = format!("key {} of {name}", short(fp));
+        if unhex(k["public_key"].as_str().unwrap_or(""), "key").map(|spki| fingerprint(&spki)).ok().as_deref() != Some(fp) {
+            report.problems.push(format!("{what}: its fingerprint is not that of the public key given"));
+            continue;
+        }
+        let Some(by) = k["endorsed_by"].as_str() else {
+            let how = if k["recovered_with"].is_string() {
+                "added with a recovery code"
+            } else {
+                "added on the desktop's session, when no key was in use"
+            };
+            roots.push(format!("{name}: {fp} ({how})"));
+            holder.insert(id.to_string(), name.to_string());
+            continue;
+        };
+        let Some(e) = endorsed_by_id.get(by) else {
+            report.problems.push(format!("{what}: it came in with touch {by}, which the proof does not give"));
+            continue;
+        };
+        let signer = keys_by_id.get(e["key_id"].as_str().unwrap_or(""));
+        let problem = match (check_signature(e), signer) {
+            (Err(why), _) => Some(format!("the touch it came in with: {why}")),
+            (_, None) => Some("the key that let it in is not in the proof".into()),
+            (Ok(st), Some(signer)) => {
+                if st.op != "person_key_add" {
+                    Some(format!("the touch it came in with is for {}", st.op))
+                } else if st.on.get("key").map(String::as_str) != Some(fp) {
+                    Some("the touch it came in with is for another key".into())
+                } else if st.on.get("person").map(|p| person(p)) != Some(person(name)) {
+                    Some("the touch it came in with names another person".into())
+                } else if signer["public_key"] != e["public_key"] || signer["id"] == k["id"] {
+                    Some("the touch it came in with was not made by the key it names".into())
+                } else if signer["created_at"].as_str() > k["created_at"].as_str() {
+                    Some("the key that let it in came after it".into())
+                } else {
+                    holder.insert(id.to_string(), st.on.get("person").cloned().unwrap_or_default());
+                    None
+                }
+            }
+        };
+        if let Some(p) = problem {
+            report.problems.push(format!("{what}: {p}"));
+        }
+    }
+    // Every key that signed goes back to one that came in without a touch.
+    for k in &keys {
+        let mut seen = BTreeSet::new();
+        let mut at = k.clone();
+        while let Some(by) = at["endorsed_by"].as_str() {
+            let next = endorsed_by_id.get(by).and_then(|e| keys_by_id.get(e["key_id"].as_str().unwrap_or("")));
+            match next {
+                Some(n) if seen.insert(n["id"].as_str().unwrap_or("").to_string()) => at = n.clone(),
+                Some(_) => {
+                    report.problems.push(format!(
+                        "key {} of {}: the keys that let it in go round in a circle",
+                        short(k["fingerprint"].as_str().unwrap_or("")),
+                        k["person_name"].as_str().unwrap_or("")
+                    ));
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    // Each touch: its signature, by a key of the person it names, in use then.
+    let mut signed: HashMap<String, (Statement, String)> = HashMap::new();
+    for t in &touches {
+        let id = t["id"].as_str().unwrap_or("");
+        let what = format!("touch {id} ({})", t["op"].as_str().unwrap_or(""));
+        let key = keys_by_id.get(t["key_id"].as_str().unwrap_or(""));
+        let problem = match (check_signature(t), key) {
+            (Err(why), _) => Some(why),
+            (_, None) => Some("the key that made it is not in the proof".into()),
+            (Ok(st), Some(key)) => {
+                let at = t["at"].as_str();
+                if key["public_key"] != t["public_key"] {
+                    Some("it was made by another key than the one it names".into())
+                } else if key["person_id"] != t["person_id"] {
+                    Some("the key that made it is not of the person it names".into())
+                } else if key["created_at"].as_str() > at || key["removed_at"].as_str().is_some_and(|r| Some(r) < at) {
+                    Some("the key that made it was not in use then".into())
+                } else {
+                    let who = holder.get(key["id"].as_str().unwrap_or("")).cloned().unwrap_or_default();
+                    signed.insert(id.to_string(), (st, who));
+                    None
+                }
+            }
+        };
+        if let Some(p) = problem {
+            report.problems.push(format!("{what}: {p}"));
+        }
+    }
+    // Each bypass: who confirmed and decided it are whose keys made the touches it names.
+    let mut keys_off = 0;
+    for b in list("bypasses") {
+        let id = b["id"].as_str().unwrap_or("");
+        let state = b["state"].as_str().unwrap_or("");
+        let asked = matches!(b["key_policy"].as_str(), Some("bypass" | "all"));
+        let decided_op = match state {
+            "approved" => "bypass_approve",
+            "refused" => "bypass_refuse",
+            "withdrawn" => "bypass_withdraw",
+            _ => "",
+        };
+        let mut signers = Vec::new();
+        for (field, who, op, what) in [
+            ("confirmed_touch", "confirmed_by", "bypass_confirm", "confirmed"),
+            ("decided_touch", "decided_by", decided_op, state),
+        ] {
+            let Some(touch) = b[field].as_str() else {
+                if field == "decided_touch" && asked && matches!(state, "approved" | "refused") {
+                    report.problems.push(format!("bypass {id}: {state} while touches were asked for, but with none"));
+                }
+                continue;
+            };
+            let Some((st, signer)) = signed.get(touch) else {
+                if !touches.iter().any(|t| t["id"] == touch) {
+                    report.problems.push(format!("bypass {id}: the touch it was {what} with ({touch}) is not in the proof"));
+                }
+                continue;
+            };
+            let named = b[who].as_str().unwrap_or("");
+            if st.op != op {
+                report.problems.push(format!("bypass {id}: the touch it was {what} with is for {}", st.op));
+            } else if st.on.get("bypass_id").map(String::as_str) != Some(id) {
+                report.problems.push(format!("bypass {id}: the touch it was {what} with is for another bypass"));
+            } else if person(signer) != person(named) {
+                report.problems.push(format!("bypass {id}: {what} by {named}, but the key that signed is {signer}'s"));
+            } else {
+                signers.push(person(signer));
+            }
+        }
+        if b["approval"] == "another_person" && state == "approved" && signers.len() == 2 && signers[0] == signers[1] {
+            report.problems.push(format!("bypass {id}: approved by the person who confirmed it, though another person approves"));
+        }
+        if state == "approved" && !asked {
+            keys_off += 1;
+        }
+    }
+    if keys_off > 0 {
+        report.notes.push(format!(
+            "{keys_off} bypass{} approved while touches of people's keys were not asked for: who confirmed and approved {} names typed, not keys",
+            if keys_off == 1 { "" } else { "es" },
+            if keys_off == 1 { "is" } else { "are" }
+        ));
+    }
+    if !touches.is_empty() {
+        report.notes.push(format!(
+            "{} touch{} of people's keys checked; the keys go back to {}, which came in without a touch: compare with the fingerprints their holders keep: {}",
+            touches.len(),
+            if touches.len() == 1 { "" } else { "es" },
+            if roots.len() == 1 { "this key" } else { "these keys" },
+            roots.join("; ")
+        ));
+    }
 }
 
 /// Reads heads given as a JSON list (as the viewer offers them) or as `{ "heads": [...] }`.
