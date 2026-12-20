@@ -1,3 +1,4 @@
+import { type KeyOptions, type MadeKey, type StepUpAsked, makeKey, touchKey } from "./keys";
 import type { TimelineData } from "./execution/Timeline";
 // Typed client for the Tracegate REST API. The UI keeps no data of its own:
 // everything shown comes from, and every change goes to, these calls.
@@ -1058,6 +1059,11 @@ export interface Bypass {
   decided_by: string | null;
   decided_at: string | null;
   note: string;
+  /** The touches of people's keys it was confirmed and decided with, when they were asked for. */
+  confirmed_touch?: string | null;
+  decided_touch?: string | null;
+  /** Whether touches were asked for when it was decided (off, bypass or all). */
+  key_policy?: string | null;
   /** In a gate report: whether it still lets the run past its step. */
   holds?: boolean;
 }
@@ -1074,6 +1080,32 @@ export interface BypassOptions {
 export interface Person {
   name: string;
   role: "owner" | "approver" | "member";
+}
+
+/** Whether the changes a person only may make need a touch of a person's key. */
+export type KeyPolicy = "off" | "bypass" | "all";
+
+/** A passkey or security key of a person: shown by its fingerprint, never its public key. */
+export interface PersonKey {
+  id: string;
+  person_id: string;
+  person: string;
+  label: string;
+  fingerprint: string;
+  alg: number;
+  endorsed_by: string | null;
+  recovered_with: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  removed_at: string | null;
+  removed_by: string | null;
+}
+
+export interface PersonKeys {
+  keys: PersonKey[];
+  rp_id: string;
+  policy: KeyPolicy;
+  recovery_codes: { person: string; left: number }[];
 }
 
 export interface BypassSettings {
@@ -1367,6 +1399,8 @@ export class ApiError extends Error {
     public status: number,
     public code: string,
     message: string,
+    /** What a key must sign, when the change needs a person's touch. */
+    public stepUp?: StepUpAsked,
   ) {
     super(message);
   }
@@ -1393,20 +1427,47 @@ async function parse<T>(response: Response): Promise<T> {
     /* not JSON: handled below */
   }
   if (!response.ok) {
-    const err = (body as { error?: { code?: string; message?: string } } | null)
-      ?.error;
+    const err = (
+      body as {
+        error?: { code?: string; message?: string; step_up?: StepUpAsked };
+      } | null
+    )?.error;
     if (response.status === 401 && !response.url.endsWith("/api/session"))
       unauthorized();
     throw new ApiError(
       response.status,
       err?.code ?? "error",
       err?.message ?? `The server answered ${response.status}.`,
+      err?.step_up,
     );
   }
   return body as T;
 }
 
+// A change that must be a person's is answered `step_up_required`: their key is touched, and the
+// change is sent once more with the signature.
 async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  query?: Query,
+): Promise<T> {
+  try {
+    return await send<T>(method, path, body, query);
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.code !== "step_up_required" || !e.stepUp)
+      throw e;
+    const step_up = await touchKey(e.stepUp);
+    return send<T>(
+      method,
+      path,
+      { ...((body as object | undefined) ?? {}), step_up },
+      query,
+    );
+  }
+}
+
+async function send<T>(
   method: string,
   path: string,
   body?: unknown,
@@ -1641,6 +1702,25 @@ export const api = {
     call<BypassSettings>("PUT", `/projects/${projectId}/bypass`, { ...change, actor }),
   bypassRule: (processId: string, nodeId: string | null, allowed: boolean | null, actor: string) =>
     call<BypassSettings>("PUT", `/processes/${processId}/bypass`, { node_id: nodeId ?? undefined, allowed, actor }),
+  personKeys: () => call<PersonKeys>("GET", "/people/keys"),
+  /** Makes a key in the browser for a person and adds it (with a touch, when one is asked for). */
+  personKeyAdd: async (person: string, label: string, actor: string) => {
+    const options = await call<KeyOptions>("POST", "/people/keys/options", { person, actor });
+    const made: MadeKey = await makeKey(options);
+    return call<PersonKey>("POST", "/people/keys", { ...made, person, label, actor });
+  },
+  personKeyRemove: (keyId: string, actor: string) =>
+    call<PersonKey>("DELETE", `/people/keys/${keyId}`, { actor }),
+  personKeysPolicy: (policy: KeyPolicy, actor: string) =>
+    call<{ policy: KeyPolicy }>("PUT", "/people/keys/policy", { policy, actor }),
+  personRecoveryCodes: (person: string, actor: string) =>
+    call<{ person: string; codes: string[]; note: string }>("POST", "/people/recovery-codes", { person, actor }),
+  /** A lost key: one of the person's recovery codes, and a new key made in the browser. */
+  personRecover: async (person: string, code: string, label: string) => {
+    const options = await call<KeyOptions>("POST", "/people/keys/options", { person });
+    const made: MadeKey = await makeKey(options);
+    return call<PersonKey>("POST", "/people/recover", { ...made, person, label, recovery_secret: code });
+  },
   bypassPeople: (name: string, role: Person["role"] | null, actor: string) =>
     call<{ people: Person[] }>("PUT", "/people", { name, role, actor }),
   itemRevalidate: (id: string, nodeId: string, reason: string, actor?: string) =>

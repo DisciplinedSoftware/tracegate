@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type BypassSettings as Settings, type Person } from "../api";
 import { useProject } from "../project";
 import { ErrorBox, useActor } from "../util";
+import { PersonKeys } from "../components/PersonKeys";
 
 const PROJECT: [string, string][] = [
   ["unset", "Not set: not allowed unless a process or step allows it"],
@@ -86,6 +87,7 @@ export function BypassSettings() {
       <ErrorBox error={rule.error} />
 
       <People people={s.people} actor={actor} approval={s.approval} onDone={() => void client.invalidateQueries({ queryKey: ["bypass-settings", projectId] })} />
+      <PersonKeys people={s.people} actor={actor} />
     </section>
   );
 }
@@ -174,7 +176,7 @@ function People(props: { people: Person[]; actor: string; approval: string; onDo
       <h2>People</h2>
       <p className="muted small">
         The names people act under on this desktop, and who may approve another person's bypass. A name is what each says they are: roles say who approves,
-        they do not sign anyone in.
+        they do not sign anyone in. A key does (below): with touches asked for, who touched their key is who acts.
       </p>
       {props.approval === "another_person" && approvers < 2 && (
         <p className="held">

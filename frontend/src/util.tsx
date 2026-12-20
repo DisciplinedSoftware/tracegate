@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ApiError } from "./api";
 
 export function duration(seconds: number | null | undefined): string {
@@ -65,9 +65,11 @@ export function shortId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-/** The name people give themselves, sent as actor/author so the trace says who did what. */
+/** The name people give themselves, sent as actor/author so the trace says who did what. Every
+ * page that uses it follows the one name typed at the top, as it is typed. */
+const actorListeners = new Set<(v: string) => void>();
 export function useActor(): [string, (v: string) => void] {
-  const [actor, setActor] = useState(() => {
+  const [actor, setLocal] = useState(() => {
     try {
       return localStorage.getItem("tracegate.actor") ?? "";
     } catch {
@@ -75,12 +77,17 @@ export function useActor(): [string, (v: string) => void] {
     }
   });
   useEffect(() => {
+    actorListeners.add(setLocal);
+    return () => void actorListeners.delete(setLocal);
+  }, []);
+  const setActor = useCallback((v: string) => {
     try {
-      localStorage.setItem("tracegate.actor", actor);
+      localStorage.setItem("tracegate.actor", v);
     } catch {
       /* storage unavailable: the name just is not remembered */
     }
-  }, [actor]);
+    for (const l of actorListeners) l(v);
+  }, []);
   return [actor, setActor];
 }
 

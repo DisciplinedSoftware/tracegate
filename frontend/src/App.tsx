@@ -13,6 +13,20 @@ import { Campaigns } from "./pages/Campaigns";
 import { ProjectProvider, ProjectSwitcher } from "./project";
 import { ChatPanel } from "./chat";
 import { ErrorBox, useActor } from "./util";
+import { onTouchAsked, type StepUpAsked } from "./keys";
+
+/** While the browser waits for a person's touch: whose key, and what it signs. */
+function TouchPrompt() {
+  const [asked, setAsked] = useState<StepUpAsked | null>(null);
+  useEffect(() => onTouchAsked(setAsked), []);
+  if (!asked) return null;
+  return (
+    <div className="touch-prompt" role="status" aria-live="polite">
+      This change needs a touch of {asked.who}. Touch it when your browser asks.
+      <pre>{asked.statement.trim()}</pre>
+    </div>
+  );
+}
 
 /** Shown when this browser has no session of the running desktop: it was opened without the
  * desktop's sign-in link, or the desktop was started again since. */
@@ -176,6 +190,7 @@ export function App() {
           />
         )}
       </div>
+      <TouchPrompt />
     </ProjectProvider>
   );
 }
