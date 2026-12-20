@@ -58,7 +58,7 @@ pub fn holds_for_item(ctx: &Ctx, item: &Item, node_id: &str, kind: &str) -> Resu
 }
 
 /// A name as compared: trimmed, case and inner spaces ignored.
-fn person(name: &str) -> String {
+pub(crate) fn person(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
@@ -592,6 +592,8 @@ fn bypass_people(ctx: &Ctx, input: PersonInput) -> Result<Value> {
     match (input.role.as_deref(), existing) {
         (None, Some(id)) => {
             ctx.tx.execute("DELETE FROM people WHERE id = ?1", [&id])?;
+            // Their keys show nothing any more: someone named so again starts with none.
+            crate::person_keys::remove_all_of(ctx, &id, input.actor.as_deref().unwrap_or(""))?;
         }
         (None, None) => return Err(AppError::not_found("person", &name)),
         (Some(role), _) if !matches!(role, "owner" | "approver" | "member") => {

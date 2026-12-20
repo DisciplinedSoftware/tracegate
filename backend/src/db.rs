@@ -648,6 +648,27 @@ CREATE TABLE IF NOT EXISTS people (
     role        TEXT NOT NULL CHECK (role IN ('owner', 'approver', 'member')),
     created_at  TEXT NOT NULL
 );
+-- The keys people touch to show it is them (passkeys, security keys; see person_keys): public
+-- keys only, as lowercase hexadecimal. A key is never deleted, only removed (`removed_at`), so the
+-- touches it made stay checkable. `endorsed_by` is the touch (step_ups) that let it in; none: the
+-- workspace's first key, taken on the desktop's session.
+CREATE TABLE IF NOT EXISTS person_keys (
+    id            TEXT PRIMARY KEY,
+    person_id     TEXT NOT NULL,
+    person_name   TEXT NOT NULL,
+    credential_id TEXT NOT NULL UNIQUE,
+    alg           INTEGER NOT NULL,
+    public_key    TEXT NOT NULL,
+    fingerprint   TEXT NOT NULL,
+    label         TEXT NOT NULL DEFAULT '',
+    sign_count    INTEGER NOT NULL DEFAULT 0,
+    last_used_at  TEXT,
+    endorsed_by   TEXT,
+    created_at    TEXT NOT NULL,
+    removed_at    TEXT,
+    removed_by    TEXT
+);
+CREATE INDEX IF NOT EXISTS person_keys_person ON person_keys(person_id);
 "#;
 
 /// What `workspace.json` says a store is. A data directory without it, or with another format or
@@ -709,6 +730,11 @@ pub struct App {
     pub changes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// By project, `changes` when automatic sharing last looked at it.
     pub(crate) auto_seen: Mutex<std::collections::HashMap<String, u64>>,
+    /// Passkey ceremonies under way (see `person_keys`), by nonce: each is used once, soon.
+    pub(crate) ceremonies: Mutex<std::collections::HashMap<String, crate::person_keys::Ceremony>>,
+    /// The origin of the desktop's pages (`http://localhost:<port>`): the only page a touch is
+    /// taken from. Unset, no touch is taken.
+    pub(crate) web_origin: std::sync::RwLock<Option<String>>,
 }
 
 impl Drop for App {
@@ -894,6 +920,8 @@ impl App {
             _lock: lock,
             changes,
             auto_seen: Mutex::new(Default::default()),
+            ceremonies: Mutex::new(Default::default()),
+            web_origin: Default::default(),
         })
     }
 

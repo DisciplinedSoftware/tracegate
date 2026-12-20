@@ -54,7 +54,7 @@ fn every_operation_is_exposed_as_rest_route_and_mcp_tool() {
         let path = &openapi["paths"][format!("/api{}", op.path)][op.method.to_lowercase()];
         assert_eq!(path["operationId"], op.name, "no REST route for {}", op.name);
         // What a person decides alone (sharing a private project; confirming, approving or settling
-        // a bypass, and who may) is not offered to agents. An agent may ask for a bypass, and read.
+        // a bypass, and who may; people's keys) is not offered to agents. An agent may ask for a bypass, and read.
         let bypass_by_person = [
             "bypass_confirm",
             "bypass_approve",
@@ -66,7 +66,12 @@ fn every_operation_is_exposed_as_rest_route_and_mcp_tool() {
         ];
         assert_eq!(!op.agents && op.name.starts_with("bypass_"), bypass_by_person.contains(&op.name), "{}", op.name);
         if !op.agents {
-            assert!(op.name.starts_with("share_") || bypass_by_person.contains(&op.name), "{} is kept from agents", op.name);
+            // People's keys (passkeys) are touched by people only.
+            assert!(
+                op.name.starts_with("share_") || op.name.starts_with("person_key") || bypass_by_person.contains(&op.name),
+                "{} is kept from agents",
+                op.name
+            );
             assert!(tools.iter().all(|t| t.name != op.name), "{} is an MCP tool", op.name);
             continue;
         }

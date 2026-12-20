@@ -124,19 +124,6 @@ pub fn browser_base(base: &str) -> String {
     base.to_string()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::browser_base;
-
-    #[test]
-    fn the_browser_is_sent_to_localhost() {
-        assert_eq!(browser_base("http://127.0.0.1:8787"), "http://localhost:8787");
-        assert_eq!(browser_base("http://[::1]:8787"), "http://localhost:8787");
-        assert_eq!(browser_base("http://localhost:8787"), "http://localhost:8787");
-        assert_eq!(browser_base("http://127.0.0.10:8787"), "http://127.0.0.10:8787");
-    }
-}
-
 fn query_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -208,5 +195,18 @@ impl Runner for OwnerClient {
             401 => AppError::Unauthorized(message),
             _ => AppError::Internal(message),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::browser_base;
+
+    #[test]
+    fn the_browser_is_sent_to_localhost() {
+        assert_eq!(browser_base("http://127.0.0.1:8787"), "http://localhost:8787");
+        assert_eq!(browser_base("http://[::1]:8787"), "http://localhost:8787");
+        assert_eq!(browser_base("http://localhost:8787"), "http://localhost:8787");
+        assert_eq!(browser_base("http://127.0.0.10:8787"), "http://127.0.0.10:8787");
     }
 }

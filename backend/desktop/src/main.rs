@@ -345,6 +345,8 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
     };
     let addr = listener.local_addr()?;
     let url = format!("http://{addr}");
+    // Touches of people's keys are taken from the desktop's own pages only, which the browser opens at localhost.
+    app.set_web_origin(&owner::browser_base(&url));
     let token = new_token();
     let stop = Arc::new(AtomicBool::new(false));
     // The engine's clock: timers, schedules, and jobs whose worker went away.
