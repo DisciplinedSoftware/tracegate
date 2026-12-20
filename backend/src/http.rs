@@ -184,12 +184,19 @@ async fn open_session(
     let issued = sessions.tickets.lock().unwrap_or_else(|e| e.into_inner()).remove(given);
     match (issued, session_cookie(&sessions.token, remote.is_some())) {
         (Some(at), Some(cookie)) if at.elapsed() < TICKET_LIFETIME => {
-            (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, HeaderValue::from_static("/"))])
-                .into_response()
+            let to = query.get("to").map(String::as_str).filter(|to| is_own_path(to)).unwrap_or("/");
+            let to = HeaderValue::from_str(to).unwrap_or_else(|_| HeaderValue::from_static("/"));
+            (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, to)]).into_response()
         }
         _ => AppError::Unauthorized("this sign-in link was used already or is too old: open Tracegate from its launcher".into())
             .into_response(),
     }
+}
+
+/// A page of this desktop that a sign-in link may land on (`to`): a path here, never another site
+/// (`//host`, `/\\host` and the like are refused).
+fn is_own_path(to: &str) -> bool {
+    to.starts_with('/') && !to.starts_with("//") && !to.contains('\\') && !to.chars().any(char::is_control)
 }
 
 impl IntoResponse for AppError {

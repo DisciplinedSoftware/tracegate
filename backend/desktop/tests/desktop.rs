@@ -133,6 +133,29 @@ fn the_desktop_owns_its_workspace_alone_and_leaves_nothing_running() {
     let session = cookie.split(';').next().unwrap().to_string();
     assert_eq!(status_of(a.get(format!("{base}/api/projects")).header("cookie", &session).call()), 200);
     assert_eq!(status_of(a.get(&link).call()), 401, "a sign-in link works once");
+    assert_eq!(opened.headers().get("location").unwrap(), "/", "it lands on the UI");
+    // A link may land on a page of the desktop (the app opens its own links in the browser so),
+    // never on another site.
+    let lands = |to: &str| {
+        let ticket: Value = a
+            .post(format!("{base}/api/session/ticket"))
+            .header("authorization", &bearer)
+            .send_empty()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        let opened =
+            a.get(format!("{base}/api/session/open?ticket={}&to={to}", ticket["ticket"].as_str().unwrap())).call().unwrap();
+        assert_eq!(opened.status().as_u16(), 303);
+        opened.headers().get("location").unwrap().to_str().unwrap().to_string()
+    };
+    assert_eq!(lands("%2Fapi%2Fdocuments%2Fd1%2Fcontent%3Fx%3D1"), "/api/documents/d1/content?x=1");
+    for elsewhere in
+        ["%2F%2Fevil.example%2F", "https%3A%2F%2Fevil.example%2F", "%2F%5Cevil.example", "evil", "%2Fa%0D%0ALocation%3A%20x"]
+    {
+        assert_eq!(lands(elsewhere), "/", "{elsewhere}");
+    }
 
     // Started again, it shows the running one and leaves: there is never a second engine.
     let mut second = Command::new(BIN).args(["--no-open", "--data-dir"]).arg(&dir.0).stderr(Stdio::piped()).spawn().unwrap();
@@ -300,6 +323,9 @@ fn other_machines_are_answered_only_when_asked_over_tls_and_at_the_names_given()
     // Nor as this machine's names, which are for its own address.
     let local_name = a.get(format!("{base}/api/projects")).header("authorization", &bearer).header("host", "localhost").call();
     assert_eq!(status_of(local_name), 403);
+    // Nor asked from there to show itself: that is for a second start on this machine.
+    let show = a.post(format!("{base}/api/desktop/show")).header("authorization", &bearer).send_empty();
+    assert_eq!(status_of(show), 403);
     // Plain HTTP there gets no answer.
     assert_eq!(status_of(agent().get(format!("http://127.0.0.1:{port}/api/health")).call()), 0);
     // A browser there signs in with a one-time link, and gets a cookie sent over TLS only.
@@ -318,4 +344,58 @@ fn other_machines_are_answered_only_when_asked_over_tls_and_at_the_names_given()
     let here =
         agent().get(format!("{local}/api/projects")).header("authorization", &bearer).header("host", "tracegate.test").call();
     assert_eq!(status_of(here), 403);
+}
+
+/// Started again while it runs, the desktop asks the running one to show itself (its window, or the
+/// browser), with the token of the run; the second one leaves. Here the running one's browser is a
+/// stand-in that notes what it was asked to open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_start_asks_the_running_desktop_to_show_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch();
+    let bin = dir.0.with_extension("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let noted = dir.0.with_extension("opened");
+    let opener = bin.join("xdg-open");
+    std::fs::write(&opener, format!("#!/bin/sh\necho \"$1\" >> '{}'\n", noted.display())).unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let child = Command::new(BIN)
+        .args(["--no-open", "--workers", "1", "--addr", "127.0.0.1:0", "--data-dir"])
+        .arg(&dir.0)
+        .env("PATH", &path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child);
+    let until = Instant::now() + Duration::from_secs(30);
+    let info: Value = loop {
+        if let Some(info) = std::fs::read_to_string(dir.0.join("owner.json")).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            break info;
+        }
+        assert!(Instant::now() < until, "the desktop did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // Not without the token.
+    let url = info["url"].as_str().unwrap();
+    assert_eq!(status_of(agent().post(format!("{url}/api/desktop/show")).send_empty()), 401);
+    // A second start, which would show the UI: the running one does, and the second one leaves.
+    let mut second = Command::new(BIN).args(["--data-dir"]).arg(&dir.0).stderr(Stdio::piped()).spawn().unwrap();
+    assert!(exited_within(&mut second, Duration::from_secs(20)), "a second launch returns");
+    assert!(second.wait().unwrap().success());
+    let until = Instant::now() + Duration::from_secs(10);
+    let opened = loop {
+        let text = std::fs::read_to_string(&noted).unwrap_or_default();
+        if !text.is_empty() {
+            break text;
+        }
+        assert!(Instant::now() < until, "the running desktop opened nothing");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(opened.trim().starts_with("http://localhost:") && opened.contains("/api/session/open?ticket="), "{opened}");
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_file(&noted);
 }

@@ -100,6 +100,13 @@ impl LocalShare {
                 });
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // No console window of its own (the app has none to share).
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child =
             command.spawn().map_err(|e| anyhow::anyhow!("cannot start {}: {e}", command.get_program().to_string_lossy()))?;
         let started = Instant::now();

@@ -1,7 +1,8 @@
 [workspace]
-members = [".", "types", "desktop", "share", "chat"]
-# A plain `cargo build` or `cargo test` covers every crate, the desktop program included.
-default-members = [".", "types", "desktop", "share", "chat"]
+members = [".", "types", "desktop", "app", "share", "chat"]
+# A plain `cargo build` or `cargo test` covers every crate, the desktop program and the app included
+# (on Linux the app needs WebKitGTK's development files: libwebkit2gtk-4.1-dev).
+default-members = [".", "types", "desktop", "app", "share", "chat"]
 resolver = "3"
 
 [workspace.package]

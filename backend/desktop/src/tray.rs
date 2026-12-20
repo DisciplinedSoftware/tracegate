@@ -1,10 +1,27 @@
-//! The tray icon of the desktop: it opens the UI (signed in) and stops Tracegate. On Linux over the
-//! StatusNotifierItem protocol (KDE, and GNOME with the AppIndicator extension, which Ubuntu ships
-//! switched on); on macOS in the menu bar (`menubar`).
+//! The tray icon of the app (`tracegate-app`) on Linux, over the StatusNotifierItem protocol (KDE,
+//! and GNOME with the AppIndicator extension, which Ubuntu ships switched on). The app gives the
+//! [`Menu`]: what each item does. On macOS and Windows the app shows its icon itself (tray-icon).
 
 use std::sync::Arc;
 
-use tokio::sync::Notify;
+/// Something the menu does, from a thread of its own.
+pub type Open = Arc<dyn Fn() + Send + Sync>;
+
+/// The tray's menu, as the app wants it.
+#[derive(Clone)]
+pub struct Menu {
+    /// Shows the app's window (also a click on the icon itself).
+    pub open: Open,
+    /// The line under it: whether it runs, at which address, and how many commands run.
+    pub status: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Opens the UI in the system browser (for what the window cannot do, such as touching a key).
+    pub browser: Open,
+    /// Whether it starts at login, and the switch for it.
+    pub at_login: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub set_at_login: Arc<dyn Fn(bool) + Send + Sync>,
+    /// Asks whether to quit, and quits.
+    pub quit: Open,
+}
 
 /// Opens an address in the browser the desktop is set up with.
 pub fn open_in_browser(url: &str) {
@@ -27,54 +44,36 @@ pub fn open_in_browser(url: &str) {
 
 /// The icon in the tray, for as long as this is kept.
 #[cfg(target_os = "linux")]
-pub struct Shown(#[allow(dead_code)] ksni::Handle<linux::Mark>);
-#[cfg(not(target_os = "linux"))]
-pub struct Shown;
+pub struct Shown(ksni::blocking::Handle<linux::Mark>);
 
-/// Opens the UI, signed in: makes a fresh sign-in link and shows it.
-pub type Open = Arc<dyn Fn() + Send + Sync>;
+#[cfg(target_os = "linux")]
+impl Shown {
+    /// Reads the menu again (its status line, the login switch).
+    pub fn refresh(&self) {
+        self.0.update(|_| {});
+    }
+}
 
-/// Shows the tray icon of the desktop reached at `url`. Its menu opens the UI with `open`, and
-/// stops Tracegate by waking `quit`. An error says why there is no icon (there is no
-/// desktop session, or this is Windows); the server does without. On a desktop whose panel
-/// shows no such icons, or does not yet (a server started at login may be up before the panel),
-/// this succeeds, says so in the log, and the icon appears when the panel is ready for it.
-pub async fn show(url: String, open: Open, quit: Arc<Notify>) -> Result<Shown, String> {
-    #[cfg(target_os = "linux")]
-    {
-        use ksni::TrayMethods;
-        linux::Mark { url, open, quit }.assume_sni_available(true).spawn().await.map(Shown).map_err(|e| e.to_string())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        crate::menubar::show(url, open, quit).await.map(|()| Shown)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (url, open, quit);
-        Err("a tray icon is shown on Linux desktops and in macOS's menu bar only".into())
-    }
+/// Shows the tray icon. An error says why there is none (no desktop session); the app does without.
+/// On a desktop whose panel shows no such icons, or does not yet (an app started at login may be up
+/// before the panel), this succeeds, says so in the log, and the icon appears when the panel is ready.
+#[cfg(target_os = "linux")]
+pub fn show(menu: Menu) -> Result<Shown, String> {
+    use ksni::blocking::TrayMethods;
+    linux::Mark { menu }.assume_sni_available(true).spawn().map(Shown).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use std::sync::Arc;
-
-    use tokio::sync::Notify;
-
     pub struct Mark {
-        pub url: String,
-        pub open: super::Open,
-        pub quit: Arc<Notify>,
+        pub menu: super::Menu,
     }
 
-    impl Mark {
-        /// Opens the UI from a thread of its own: making the sign-in link asks the API, which must
-        /// not wait on the tray's D-Bus handler (the panel waits for its answer).
-        fn open_ui(&self) {
-            let open = self.open.clone();
-            std::thread::spawn(move || open());
-        }
+    /// Runs a menu action from a thread of its own: the panel waits for the D-Bus handler's answer,
+    /// and an action may ask the API or show a dialog.
+    fn run(action: &super::Open) {
+        let action = action.clone();
+        std::thread::spawn(move || action());
     }
 
     impl ksni::Tray for Mark {
@@ -88,7 +87,7 @@ pub mod linux {
             [22, 32, 48, 64].map(|size| ksni::Icon { width: size, height: size, data: crate::icon::argb(size as usize) }).into()
         }
         fn tool_tip(&self) -> ksni::ToolTip {
-            ksni::ToolTip { title: "Tracegate".into(), description: self.url.clone(), ..Default::default() }
+            ksni::ToolTip { title: "Tracegate".into(), description: (self.menu.status)(), ..Default::default() }
         }
         fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
             tracing::warn!(
@@ -101,22 +100,39 @@ pub mod linux {
         }
         /// A click on the icon itself, on desktops that tell it from opening the menu.
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.open_ui();
+            run(&self.menu.open);
         }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-            use ksni::menu::StandardItem;
+            use ksni::menu::{CheckmarkItem, StandardItem};
             vec![
                 StandardItem {
                     label: "Open Tracegate".into(),
-                    activate: Box::new(|this: &mut Self| this.open_ui()),
+                    activate: Box::new(|this: &mut Self| run(&this.menu.open)),
                     ..Default::default()
                 }
                 .into(),
-                StandardItem { label: self.url.clone(), enabled: false, ..Default::default() }.into(),
+                StandardItem { label: (self.menu.status)(), enabled: false, ..Default::default() }.into(),
+                StandardItem {
+                    label: "Open in the browser".into(),
+                    activate: Box::new(|this: &mut Self| run(&this.menu.browser)),
+                    ..Default::default()
+                }
+                .into(),
+                ksni::MenuItem::Separator,
+                CheckmarkItem {
+                    label: "Start at login".into(),
+                    checked: (self.menu.at_login)(),
+                    activate: Box::new(|this: &mut Self| {
+                        let on = !(this.menu.at_login)();
+                        (this.menu.set_at_login)(on);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
                 ksni::MenuItem::Separator,
                 StandardItem {
-                    label: "Quit".into(),
-                    activate: Box::new(|this: &mut Self| this.quit.notify_one()),
+                    label: "Quit Tracegate…".into(),
+                    activate: Box::new(|this: &mut Self| run(&this.menu.quit)),
                     ..Default::default()
                 }
                 .into(),

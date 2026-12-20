@@ -1,4 +1,6 @@
 //! The examples of result contracts, protected work and external actions run as their text says.
+// Their commands are shell commands: the run is checked on Unix, and its helpers go unused elsewhere.
+#![cfg_attr(not(unix), allow(unused))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -71,6 +71,10 @@ jobs:
         with:
           name: ui
           path: frontend/dist
+      # The app's window on Linux is WebKitGTK; the smoke test starts it on Xvfb.
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev xvfb
       - name: Version
         run: packaging/stamp-version.sh "$VERSION"
       - name: Build

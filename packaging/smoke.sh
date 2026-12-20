@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Checks a candidate archive the way a user would start it: unpack it, start Tracegate with its
 # UI and the examples on a scratch workspace (without a browser), and ask it for its version, its
-# health, its UI and the seeded templates, with the access token of that run. Also that the program
-# carries its icon: on Windows in tracegate.exe (packaging/exe-icon.py reads it); on macOS that
-# Tracegate.app is whole, and that started from it, it shows its icon in the menu bar and stops
-# when asked.
+# health, its UI and the seeded templates, with the access token of that run. Also that the programs
+# carry their icon: on Windows in tracegate.exe and tracegate-app.exe (packaging/exe-icon.py reads
+# it); on macOS that Tracegate.app is whole. Then the app, tracegate-app, started hidden (as at
+# login) on a workspace of its own: it serves, shows its icon in the menu bar (macOS) or the
+# notification area (Windows), and (but on Windows, where it is ended by force) stops when asked and
+# lets the workspace go. On Linux without a display it is given one (Xvfb).
 #   packaging/smoke.sh <archive> [port]
 set -euo pipefail
 ARCHIVE=$1
@@ -14,7 +16,12 @@ cleanup() {
   [ -n "${SERVER:-}" ] && kill "$SERVER" 2>/dev/null || true
   [ -n "${APP_PID:-}" ] && kill "$APP_PID" 2>/dev/null || true
   # Git Bash on Windows cannot signal a native program: end it by name there.
-  if command -v taskkill >/dev/null 2>&1; then taskkill //F //IM tracegate.exe >/dev/null 2>&1 || true; sleep 1; fi
+  if command -v taskkill >/dev/null 2>&1; then
+    taskkill //F //IM tracegate.exe >/dev/null 2>&1 || true
+    taskkill //F //IM tracegate-app.exe >/dev/null 2>&1 || true
+    sleep 1
+  fi
+  [ -n "${XVFB_PID:-}" ] && kill "$XVFB_PID" 2>/dev/null || true
   rm -rf "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -51,24 +58,52 @@ case "$ARCHIVE" in
   *.zip)
     PYTHON=$(command -v python3 || command -v python || command -v py || true)
     [ -n "$PYTHON" ] || { echo "no Python here to read the program's icon" >&2; exit 1; }
-    "$PYTHON" "$(dirname "$0")/exe-icon.py" "$(native "$BIN")" ;;
+    "$PYTHON" "$(dirname "$0")/exe-icon.py" "$(native "$BIN")"
+    "$PYTHON" "$(dirname "$0")/exe-icon.py" "$(native "$DIR/tracegate-app.exe")" ;;
 esac
+APP_BIN="$DIR/tracegate-app"
+[ -f "$APP_BIN.exe" ] && APP_BIN="$APP_BIN.exe"
 if [ -d "$DIR/Tracegate.app" ]; then
   APP="$DIR/Tracegate.app/Contents"
   plutil -lint "$APP/Info.plist"
-  [ "$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")" = tracegate ] || { echo "Info.plist names another program" >&2; exit 1; }
-  [ -x "$APP/MacOS/tracegate" ] && [ -s "$APP/Resources/tracegate.icns" ] && [ -f "$APP/Resources/ui/index.html" ] \
-    || { echo "Tracegate.app is not whole" >&2; exit 1; }
-  # Started as the app is (by its path inside it), on a workspace of its own.
-  APP_PORT=$((PORT + 1))
-  "$APP/MacOS/tracegate" --data-dir "$WORK/app-data" --addr "127.0.0.1:$APP_PORT" --no-open >"$WORK/app.log" 2>&1 &
-  APP_PID=$!
-  for _ in $(seq 100); do grep -q "menu bar" "$WORK/app.log" && break; sleep 0.2; done
-  grep -q "the icon is shown in the menu bar" "$WORK/app.log" || { echo "no icon in the menu bar" >&2; cat "$WORK/app.log" >&2; exit 1; }
-  curl -fs "http://127.0.0.1:$APP_PORT/api/health" >/dev/null || { echo "the app does not answer" >&2; exit 1; }
-  kill "$APP_PID"
-  for _ in $(seq 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
-  if kill -0 "$APP_PID" 2>/dev/null; then echo "the app did not stop when asked" >&2; kill -9 "$APP_PID"; exit 1; fi
-  echo "smoke: Tracegate.app shows its icon in the menu bar and stops when asked"
+  [ "$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")" = tracegate-app ] || { echo "Info.plist names another program" >&2; exit 1; }
+  [ -x "$APP/MacOS/tracegate-app" ] && [ -x "$APP/MacOS/tracegate" ] && [ -s "$APP/Resources/tracegate.icns" ] \
+    && [ -f "$APP/Resources/ui/index.html" ] || { echo "Tracegate.app is not whole" >&2; exit 1; }
+  # Started as the app is (by its path inside it).
+  APP_BIN="$APP/MacOS/tracegate-app"
 fi
+[ -f "$APP_BIN" ] || { echo "no app in the archive" >&2; exit 1; }
+if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ]; then
+  Xvfb :87 -nolisten tcp >/dev/null 2>&1 &
+  XVFB_PID=$!
+  export DISPLAY=:87
+  sleep 1
+fi
+APP_PORT=$((PORT + 1))
+(cd "$DIR" && exec "$APP_BIN" --data-dir "$WORK/app-data" --addr "127.0.0.1:$APP_PORT" --hidden >"$WORK/app.log" 2>&1) &
+APP_PID=$!
+for _ in $(seq 150); do [ -f "$WORK/app-data/owner.json" ] && curl -fs "http://127.0.0.1:$APP_PORT/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
+# Its log, kept beside its workspace (on Windows it has no console).
+APP_LOG="$WORK/tracegate-app.log"
+curl -fs "http://127.0.0.1:$APP_PORT/api/health" >/dev/null || { echo "the app does not answer" >&2; cat "$WORK/app.log" "$APP_LOG" >&2; exit 1; }
+curl -fs "http://127.0.0.1:$APP_PORT/" | grep -q '<div id="root">' || { echo "the app does not serve its UI" >&2; cat "$APP_LOG" >&2; exit 1; }
+case "$ARCHIVE" in
+  *.zip) ICON="the icon is shown in the notification area" ;;
+  *) [ -d "$DIR/Tracegate.app" ] && ICON="the icon is shown in the menu bar" || ICON="" ;;
+esac
+if [ -n "$ICON" ]; then
+  for _ in $(seq 100); do grep -q "$ICON" "$APP_LOG" 2>/dev/null && break; sleep 0.2; done
+  grep -q "$ICON" "$APP_LOG" || { echo "the app shows no icon" >&2; cat "$APP_LOG" >&2; exit 1; }
+fi
+case "$ARCHIVE" in
+  *.zip)
+    taskkill //F //IM tracegate-app.exe >/dev/null
+    echo "smoke: the app serves, shows its icon in the notification area (ended by force)" ;;
+  *)
+    kill "$APP_PID"
+    for _ in $(seq 100); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
+    if kill -0 "$APP_PID" 2>/dev/null; then echo "the app did not stop when asked" >&2; cat "$APP_LOG" >&2; kill -9 "$APP_PID"; exit 1; fi
+    [ ! -f "$WORK/app-data/owner.json" ] || { echo "the app did not let its workspace go" >&2; cat "$APP_LOG" >&2; exit 1; }
+    echo "smoke: the app serves${ICON:+, $ICON,} and stops when asked" ;;
+esac
 echo "smoke: $(basename "$ARCHIVE") starts, serves its UI and the examples"

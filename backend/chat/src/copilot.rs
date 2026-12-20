@@ -99,7 +99,11 @@ impl Provider for CopilotProvider {
             let program = self.program.clone().ok_or_else(|| anyhow::anyhow!("the GitHub Copilot CLI is not installed"))?;
             let cwd = self.scratch.join(id);
             std::fs::create_dir_all(&cwd)?;
-            let mut child = tokio::process::Command::new(&program)
+            let mut command = tokio::process::Command::new(&program);
+            // On Windows, no console window of its own (the app has none to share).
+            #[cfg(windows)]
+            command.creation_flags(0x0800_0000);
+            let mut child = command
                 .args(Self::arguments())
                 .current_dir(&cwd)
                 .stdin(Stdio::piped())

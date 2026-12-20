@@ -58,7 +58,20 @@ export class KeyError extends Error {}
 
 const TIMEOUT = 120_000;
 
+/** Whether this page is in the window of the app (`tracegate-app`), not in a browser. */
+export function inApp(): boolean {
+  return typeof window !== "undefined" && (window as { __TRACEGATE_APP__?: boolean }).__TRACEGATE_APP__ === true;
+}
+
 function supported(): void {
+  // The app's window has no passkeys: the same page, in the browser, has them (the app opens a
+  // page of its own asked for in a new window in the browser, signed in).
+  if (inApp()) {
+    window.open(location.pathname + location.search + location.hash, "_blank");
+    throw new KeyError(
+      "Keys are touched in the browser, not in Tracegate's window: this page is opened there (if it is not, choose \"Open in the browser\" in Tracegate's tray menu). Do it again there. Nothing was changed.",
+    );
+  }
   // Keys belong to the desktop's own address: from another machine (`--remote`), nothing that
   // needs a touch can be done.
   if (typeof location !== "undefined" && location.hostname !== "localhost") {

@@ -4,8 +4,9 @@
 # desktop), execution including a crash and restart of the desktop, and the browser UI.
 # Every check is run with auth.mjs preloaded: its calls carry the access token of the current run.
 #   E2E_PORT              port to use (default 8791)
-#   E2E_TRAY_PORT         port of the server whose tray icon is checked (default 8794), on a session
-#                         bus of its own; skipped, and says so, without dbus-run-session or python3-gi
+#   E2E_TRAY_PORT         port of the app (tracegate-app) whose tray icon and window are checked
+#                         (default 8794), on a session bus and a display of its own (xvfb-run or
+#                         broadwayd); skipped, and says so, without them or python3-gi
 #   E2E_BROWSER_CHANNEL   Playwright browser channel for the UI check (default chrome)
 #   CAMUNDA_MODELER       path of the camunda-modeler program: the exports are then opened in it too
 #                         (without a window). Not set: that check is skipped, and says so.
@@ -94,11 +95,23 @@ echo "== BYPASS"; check bypass.mjs
 echo "== KEYS"; check keys.mjs
 echo "== LOCAL SHARE"; check localshare.mjs
 echo "== TRAY"
-# On a session bus of its own: nothing shows up on the panel of whoever runs this.
-if command -v dbus-run-session >/dev/null && python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2>/dev/null; then
-  env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- python3 tray.py "$BIN"
-else
+# The app (tracegate-app), on a session bus of its own that starts nothing (session-bus.conf), and on
+# a display of its own: nothing shows up on the screen or the panel of whoever runs this.
+APP="$ROOT/backend/target/debug/tracegate-app"
+if ! command -v dbus-run-session >/dev/null || ! python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2>/dev/null; then
   echo "tray: SKIPPED, this needs dbus-run-session and python3 with gi"
+elif command -v xvfb-run >/dev/null; then
+  env -u WAYLAND_DISPLAY xvfb-run -a dbus-run-session --config-file "$ROOT/e2e/session-bus.conf" -- python3 tray.py "$APP"
+elif command -v broadwayd >/dev/null; then
+  # GTK's Broadway: a display without a screen (seen, if at all, in a browser at its port).
+  broadwayd :47 >/dev/null 2>&1 &
+  BROADWAY_PID=$!
+  sleep 1
+  env -u DISPLAY -u WAYLAND_DISPLAY GDK_BACKEND=broadway BROADWAY_DISPLAY=:47 \
+    dbus-run-session --config-file "$ROOT/e2e/session-bus.conf" -- python3 tray.py "$APP"
+  kill "$BROADWAY_PID"
+else
+  echo "tray: SKIPPED, this needs a display of its own: xvfb-run (package xvfb) or broadwayd (GTK 3)"
 fi
 echo "== CAMUNDA MODELER"
 if [ -n "${CAMUNDA_MODELER:-}" ]; then check camunda-modeler.mjs; else echo "camunda modeler: SKIPPED, CAMUNDA_MODELER does not name the program"; fi

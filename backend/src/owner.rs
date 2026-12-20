@@ -109,6 +109,20 @@ impl OwnerClient {
     /// A one-time link that signs a browser in to the owner's UI. It names the desktop as
     /// `localhost`, not by its loopback address: passkeys (see `stepup`) work only on a named host.
     /// Programs keep the address `owner.json` gives.
+    /// Asks the desktop to show its UI (its window, or the browser): a second start on this machine.
+    pub fn show(&self) -> Result<()> {
+        let answer = self
+            .agent
+            .post(self.url("/desktop/show"))
+            .header("authorization", format!("Bearer {}", self.token))
+            .send_empty()
+            .map_err(|e| AppError::Internal(format!("Tracegate does not answer: {e}")))?;
+        match answer.status().as_u16() {
+            204 => Ok(()),
+            status => Err(AppError::Internal(format!("Tracegate did not show itself ({status})"))),
+        }
+    }
+
     pub fn sign_in_link(&self) -> Result<String> {
         let mut answer = self
             .agent
