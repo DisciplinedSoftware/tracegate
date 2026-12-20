@@ -96,7 +96,9 @@ impl OwnerClient {
         }
     }
 
-    /// A one-time link that signs a browser in to the owner's UI.
+    /// A one-time link that signs a browser in to the owner's UI. It names the desktop as
+    /// `localhost`, not by its loopback address: passkeys (see `stepup`) work only on a named host.
+    /// Programs keep the address `owner.json` gives.
     pub fn sign_in_link(&self) -> Result<String> {
         let mut answer = self
             .agent
@@ -106,7 +108,32 @@ impl OwnerClient {
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let value: Value = answer.body_mut().read_json().map_err(|e| AppError::Internal(e.to_string()))?;
         let ticket = value["ticket"].as_str().ok_or_else(|| AppError::Internal("the desktop gave no sign-in ticket".into()))?;
-        Ok(format!("{}/api/session/open?ticket={ticket}", self.base))
+        Ok(format!("{}/api/session/open?ticket={ticket}", browser_base(&self.base)))
+    }
+}
+
+/// The address the browser is sent to: a loopback address as `localhost`, with its port.
+pub fn browser_base(base: &str) -> String {
+    for loopback in ["http://127.0.0.1", "http://[::1]"] {
+        if let Some(rest) = base.strip_prefix(loopback)
+            && (rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
+        {
+            return format!("http://localhost{rest}");
+        }
+    }
+    base.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::browser_base;
+
+    #[test]
+    fn the_browser_is_sent_to_localhost() {
+        assert_eq!(browser_base("http://127.0.0.1:8787"), "http://localhost:8787");
+        assert_eq!(browser_base("http://[::1]:8787"), "http://localhost:8787");
+        assert_eq!(browser_base("http://localhost:8787"), "http://localhost:8787");
+        assert_eq!(browser_base("http://127.0.0.10:8787"), "http://127.0.0.10:8787");
     }
 }
 

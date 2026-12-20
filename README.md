@@ -609,7 +609,7 @@ Work done outside Tracegate, on another machine or by another system, is an *ext
 
 Tracegate listens on a loopback address only, refuses requests addressed to other host names and refuses changes coming from other web sites. Each run makes a new access token, and every API and MCP call must carry it (`Authorization: Bearer <token>`); only `/api/health` answers without it. The desktop writes the address and the token of the run to `owner.json` in the workspace, readable by you alone, and removes it when it stops: that is how `tracegate mcp` and your own scripts find it.
 
-The browser signs in through a link the desktop opens: a ticket that works once, within two minutes, and gives the browser a session cookie for this run (HttpOnly, SameSite=Strict). A page left open from an earlier run asks to sign in again: open Tracegate from its launcher (or run `tracegate`). The token is not a user account: `actor` is still whatever the caller says.
+The browser signs in through a link the desktop opens, at `http://localhost:<port>` (passkeys need a host name, not an address; programs use the address in `owner.json`): a ticket that works once, within two minutes, and gives the browser a session cookie for this run (HttpOnly, SameSite=Strict). A page left open from an earlier run asks to sign in again: open Tracegate from its launcher (or run `tracegate`). The token is not a user account: `actor` is still whatever the caller says.
 
 The desktop's workers run the commands of the processes in the workspace, as you. Import processes only from people you trust.
 
