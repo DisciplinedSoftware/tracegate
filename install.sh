@@ -77,11 +77,12 @@ stop_running() {
   fi
   # shellcheck disable=SC2086
   kill $pids 2>/dev/null || true
-  for _ in $(seq 50); do
+  # The app ends within 10 seconds even when one of its dialogs is open.
+  for _ in $(seq 100); do
     [ -z "$(running)" ] && { echo "Stopped."; STOPPED=yes; return 0; }
     sleep 0.2
   done
-  echo "It did not stop within 10 seconds (still running: $(running | tr '\n' ' ')). Nothing was changed." >&2
+  echo "It did not stop within 20 seconds (still running: $(running | tr '\n' ' ')). Nothing was changed." >&2
   exit 1
 }
 

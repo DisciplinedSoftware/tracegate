@@ -5,7 +5,7 @@
 # carry their icon: on Windows in tracegate.exe and tracegate-app.exe (packaging/exe-icon.py reads
 # it); on macOS that Tracegate.app is whole. Then the app, tracegate-app, started hidden (as at
 # login) on a workspace of its own: it serves, shows its icon in the menu bar (macOS) or the
-# notification area (Windows), and (but on Windows, where it is ended by force) stops when asked and
+# notification area (Windows), shows its window with the UI when started again, and (but on Windows, where it is ended by force) stops when asked and
 # lets the workspace go. On Linux without a display it is given one (Xvfb).
 #   packaging/smoke.sh <archive> [port]
 set -euo pipefail
@@ -95,6 +95,13 @@ if [ -n "$ICON" ]; then
   for _ in $(seq 100); do grep -q "$ICON" "$APP_LOG" 2>/dev/null && break; sleep 0.2; done
   grep -q "$ICON" "$APP_LOG" || { echo "the app shows no icon" >&2; cat "$APP_LOG" >&2; exit 1; }
 fi
+# Started again, as from its launcher: the running app shows its window, signed in to its UI.
+(cd "$DIR" && exec "$APP_BIN" --data-dir "$WORK/app-data" --addr "127.0.0.1:$APP_PORT") >"$WORK/app-again.log" 2>&1 \
+  || { echo "the second start failed" >&2; cat "$WORK/app-again.log" >&2; exit 1; }
+SHOWS="the window shows http://localhost:$APP_PORT/"
+for _ in $(seq 150); do grep -q "$SHOWS" "$APP_LOG" 2>/dev/null && break; sleep 0.2; done
+grep -q "$SHOWS" "$APP_LOG" || { echo "the app's window did not show its UI" >&2; cat "$APP_LOG" >&2; exit 1; }
+echo "smoke: started again, the app showed its window with its UI"
 case "$ARCHIVE" in
   *.zip)
     taskkill //F //IM tracegate-app.exe >/dev/null

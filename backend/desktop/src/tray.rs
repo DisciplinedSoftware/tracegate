@@ -44,13 +44,18 @@ pub fn open_in_browser(url: &str) {
 
 /// The icon in the tray, for as long as this is kept.
 #[cfg(target_os = "linux")]
-pub struct Shown(ksni::blocking::Handle<linux::Mark>);
+pub struct Shown(ksni::blocking::Handle<linux::Mark>, Arc<std::sync::atomic::AtomicBool>);
 
 #[cfg(target_os = "linux")]
 impl Shown {
     /// Reads the menu again (its status line, the login switch).
     pub fn refresh(&self) {
         self.0.update(|_| {});
+    }
+    /// Whether a panel shows the icon now (none does on a desktop without such icons, or before
+    /// its panel is up).
+    pub fn on_a_panel(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -60,13 +65,18 @@ impl Shown {
 #[cfg(target_os = "linux")]
 pub fn show(menu: Menu) -> Result<Shown, String> {
     use ksni::blocking::TrayMethods;
-    linux::Mark { menu }.assume_sni_available(true).spawn().map(Shown).map_err(|e| e.to_string())
+    let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = linux::Mark { menu, online: online.clone() };
+    mark.assume_sni_available(true).spawn().map(|handle| Shown(handle, online)).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "linux")]
 pub mod linux {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     pub struct Mark {
         pub menu: super::Menu,
+        pub online: std::sync::Arc<AtomicBool>,
     }
 
     /// Runs a menu action from a thread of its own: the panel waits for the D-Bus handler's answer,
@@ -90,12 +100,14 @@ pub mod linux {
             ksni::ToolTip { title: "Tracegate".into(), description: (self.menu.status)(), ..Default::default() }
         }
         fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+            self.online.store(false, Ordering::Relaxed);
             tracing::warn!(
                 "no tray icon for now: this desktop shows none (on GNOME the AppIndicator extension does); it appears when one does"
             );
             true
         }
         fn watcher_online(&self) {
+            self.online.store(true, Ordering::Relaxed);
             tracing::info!("the tray icon is shown");
         }
         /// A click on the icon itself, on desktops that tell it from opening the menu.

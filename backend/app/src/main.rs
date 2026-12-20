@@ -131,6 +131,8 @@ struct State {
     stopping: bool,
     /// The desktop's thread, until it has ended.
     desktop: Option<std::thread::JoinHandle<()>>,
+    /// Dropped when the event loop ends: the desktop's thread then knows it may simply return.
+    ending: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(target_os = "linux")]
     tray: Option<tracegate_desktop::tray::Shown>,
     #[cfg(not(target_os = "linux"))]
@@ -152,6 +154,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> anyhow::Result<()> {
     // The window is shown when the desktop shows its UI; hidden, it is not.
     args.no_open = args.no_open || cli.hidden;
     // The desktop, on a thread of its own: the main thread is the window's.
+    let (ending, ended) = std::sync::mpsc::channel::<()>();
     let desktop = {
         let (proxy, quit) = (proxy.clone(), quit.clone());
         std::thread::Builder::new().name("desktop".into()).spawn(move || {
@@ -170,7 +173,16 @@ fn run(cli: Cli, data_dir: PathBuf) -> anyhow::Result<()> {
                     result
                 },
             );
+            let failed = result.is_err();
             send(&proxy, UserEvent::Stopped(result.err().map(|e| format!("{e:#}"))));
+            // The event loop ends on that, unless it cannot take it now: a dialog open when the
+            // system stops Tracegate (SIGTERM) holds it. The desktop has stopped, so the app ends.
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(Duration::from_secs(10)) {
+                tracing::warn!(
+                    "the desktop has stopped but the window did not end within 10s (a dialog open?): Tracegate ends now"
+                );
+                std::process::exit(if failed { 1 } else { 0 });
+            }
         })?
     };
     let mut state = State {
@@ -183,6 +195,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> anyhow::Result<()> {
         stopping: false,
         tray: None,
         desktop: Some(desktop),
+        ending: Some(ending),
     };
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -215,7 +228,15 @@ fn run(cli: Cli, data_dir: PathBuf) -> anyhow::Result<()> {
                 state.tray = None;
                 *control_flow = ControlFlow::Exit;
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => state.hide_window(target),
+            // Closed, the window hides in the tray; with no tray icon to come back from, closing it
+            // asks whether to quit.
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                if state.tray_shown() {
+                    state.hide_window(target)
+                } else {
+                    state.act(Action::Quit, target)
+                }
+            }
             #[cfg(target_os = "macos")]
             Event::Reopen { .. } => state.act(Action::Open, target),
             // The end of the app, whatever ended it: Quit, or the system (logging out, Quit in the
@@ -227,9 +248,18 @@ fn run(cli: Cli, data_dir: PathBuf) -> anyhow::Result<()> {
 }
 
 impl State {
+    /// Whether the tray icon is there to bring the window back (on Linux: whether a panel shows it).
+    fn tray_shown(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.tray.as_ref().is_some_and(|tray| tray.on_a_panel());
+        #[cfg(not(target_os = "linux"))]
+        return self.tray.is_some();
+    }
+
     /// Stops the desktop if it still runs, and waits (a while) until it has: its commands are
     /// handed back and the workspace let go, for the next start.
     fn let_go(&mut self) {
+        drop(self.ending.take());
         let Some(desktop) = self.desktop.take() else { return };
         if !desktop.is_finished() {
             tracing::info!("Tracegate is ended by the system: the desktop stops first");
@@ -332,13 +362,6 @@ impl State {
             use tao::platform::macos::{ActivationPolicy, EventLoopWindowTargetExtMacOS};
             _target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
         }
-        if self.tray.is_none() {
-            // Nowhere to come back from: hidden with no icon would leave it out of reach.
-            tracing::warn!("no tray icon to come back from: the window stays");
-            if let Some((window, _)) = &self.window {
-                window.set_visible(true);
-            }
-        }
     }
 
     fn make_window(&self, target: &EventLoopWindowTarget<UserEvent>, link: &str) -> anyhow::Result<(Window, WebView)> {
@@ -355,6 +378,8 @@ impl State {
             .with_url(link)
             // The page knows it is in the app (to say that a key is touched in the browser).
             .with_initialization_script("window.__TRACEGATE_APP__ = true;")
+            // The page copies addresses and keys to the clipboard (Linux and Windows ask for this).
+            .with_clipboard(true)
             .with_on_page_load_handler(|event, url| {
                 if matches!(event, wry::PageLoadEvent::Finished) {
                     tracing::info!("the window shows {}", url.split(['?', '#']).next().unwrap_or_default());
@@ -492,7 +517,7 @@ impl State {
                 tracing::info!("the icon is shown in the notification area");
                 self.tray = Some(tray);
             }
-            Err(e) => tracing::warn!("no tray icon: {e}; closing the window quits nothing, use Quit there"),
+            Err(e) => tracing::warn!("no tray icon: {e}; closing the window asks whether to quit Tracegate"),
         }
     }
 }

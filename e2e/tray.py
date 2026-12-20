@@ -84,7 +84,8 @@ def healthy():
     return False
 
 
-def check(bus, binary, work, panel):
+def check(bus, binary, work, panel, end):
+    """`end`: "quit" (Quit answered yes) or "sigterm" (stopped by the system while Quit's dialog is open)."""
     """`panel(True)` brings the panel up, `panel(False)` takes it away."""
     late = not registered and not came.is_set() and panel is not None
     opened = os.path.join(work, "opened.txt")
@@ -223,6 +224,21 @@ def check(bus, binary, work, panel):
         assert "No command runs now." in log(), log()
         assert app.poll() is None and healthy(), "it still runs"
 
+        if end == "sigterm":
+            # The real dialog, open, when the system stops Tracegate (logging out): it ends all
+            # the same, without an answer, and lets the workspace go.
+            with open(answer, "w") as f:
+                f.write("ask")
+            choose("Quit Tracegate…")
+            time.sleep(2)
+            assert app.poll() is None and healthy(), "the dialog waits for an answer: " + log()
+            app.terminate()
+            assert app.wait(30) == 0, "stopped while its dialog is open, it ends: " + log()
+            assert not os.path.exists(os.path.join(data, "owner.json")), "the workspace is let go"
+            assert "did not end within 10s" in log(), log()
+            assert ("no tray icon for now" in log()) == late, log()
+            return
+
         # Someone is still connected, in the middle of a request that never ends.
         hanging = socket.create_connection(("127.0.0.1", PORT))
         hanging.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
@@ -271,18 +287,19 @@ def main():
         try:
             panel(True)
             with tempfile.TemporaryDirectory(prefix="tracegate-tray-") as work:
-                check(bus, binary, work, None)
+                check(bus, binary, work, None, "quit")
             panel(False)
             registered.clear()
             came.clear()
             with tempfile.TemporaryDirectory(prefix="tracegate-tray-") as work:
-                check(bus, binary, work, panel)
+                check(bus, binary, work, panel, "sigterm")
             result["ok"] = (
                 "tray: ok (the app started hidden; icon registered with a panel that was there and with one that came later, "
                 "menu read, 'Open in the browser' gave a sign-in link of " + BROWSER + ", 'Start at login' wrote and removed "
                 "the autostart entry, "
                 "started twice it showed its own window signed in, 'Open Tracegate' showed it again, "
-                "'Quit' answered no kept it, answered yes stopped it with a connection open)"
+                "'Quit' answered no kept it, answered yes stopped it with a connection open; "
+                "stopped by the system while Quit's dialog was open, it ended)"
             )
         except BaseException as e:  # reported below, on the main thread
             result["error"] = e

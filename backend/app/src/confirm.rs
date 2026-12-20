@@ -3,7 +3,7 @@
 //!
 //! `TRACEGATE_APP_CONFIRM=yes` or `no` answers the quit question without asking, and the notices are
 //! logged only: for tests, where nobody is there to click. It may also name a file that holds the
-//! answer, read each time (a test changes its answer so).
+//! answer, read each time (a test changes its answer so); `ask` there shows the dialog after all.
 
 /// The answer tests give instead of a person, if any.
 fn answered() -> Option<bool> {
@@ -14,6 +14,7 @@ fn answered() -> Option<bool> {
     };
     match answer.trim() {
         "yes" => Some(true),
+        "ask" => None,
         // A file not there yet, or saying something else, answers no: nothing quits by mistake.
         _ => Some(false),
     }
