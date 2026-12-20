@@ -110,6 +110,8 @@ credential = added.match(/^credential \(shown once\): (\S+)$/m)[1];
 desktop = await startDesktop(["--local-share", `127.0.0.1:${sharePort}`]);
 assert.equal(await role(sharePort), "share", "the service answers once the desktop does");
 assert.equal((await fetch(`${service}/view`)).status, 200, "with the viewer");
+assert.match(await (await fetch(`${service}/view`)).text(), /rel="icon"/, "the viewer names its icon");
+assert.equal((await fetch(`${service}/favicon.svg`)).headers.get("content-type"), "image/svg+xml", "and serves it");
 const project = await desktop.api("POST", "/projects", { name: "Published here" });
 await desktop.api("PUT", `/projects/${project.id}/sharing`, { service_url: service });
 await desktop.api("POST", `/projects/${project.id}/sharing/publish`, {});

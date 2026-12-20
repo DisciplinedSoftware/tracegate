@@ -1,63 +1,10 @@
-//! The tray icon of the desktop: it opens the UI (signed in) and stops Tracegate. Linux only, over the StatusNotifierItem protocol (KDE, and GNOME with
-//! the AppIndicator extension, which Ubuntu ships switched on).
+//! The tray icon of the desktop: it opens the UI (signed in) and stops Tracegate. On Linux over the
+//! StatusNotifierItem protocol (KDE, and GNOME with the AppIndicator extension, which Ubuntu ships
+//! switched on); on macOS in the menu bar (`menubar`).
 
 use std::sync::Arc;
 
 use tokio::sync::Notify;
-
-/// The Tracegate mark as a panel wants it: `size` x `size` pixels, ARGB32 in network byte order.
-/// The same drawing as `frontend/public/favicon.svg`: a blue square with round corners, and in
-/// white a gate (a diamond) with the line that runs into it and out of it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // drawn only for the Linux tray (and its test)
-pub fn icon(size: usize) -> Vec<u8> {
-    const BLUE: [f64; 3] = [29.0, 78.0, 216.0];
-    const STROKE: f64 = 1.3;
-    const LINES: [((f64, f64), (f64, f64)); 6] = [
-        ((5.0, 16.0), (12.0, 16.0)),
-        ((20.0, 16.0), (27.0, 16.0)),
-        ((16.0, 9.0), (23.0, 16.0)),
-        ((23.0, 16.0), (16.0, 23.0)),
-        ((16.0, 23.0), (9.0, 16.0)),
-        ((9.0, 16.0), (16.0, 9.0)),
-    ];
-    let to_line = |p: (f64, f64), (a, b): ((f64, f64), (f64, f64))| {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let along = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-        ((p.0 - a.0 - along * dx).powi(2) + (p.1 - a.1 - along * dy).powi(2)).sqrt()
-    };
-    // Inside the square of 32 with corners of radius 7.
-    let inside = |p: (f64, f64)| {
-        let (qx, qy) = ((p.0 - 16.0).abs() - 9.0, (p.1 - 16.0).abs() - 9.0);
-        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) <= 7.0
-    };
-    const SAMPLES: usize = 4;
-    let mut out = Vec::with_capacity(size * size * 4);
-    for y in 0..size {
-        for x in 0..size {
-            let (mut covered, mut colour) = (0.0, [0.0; 3]);
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let at = |pixel: usize, sample: usize| {
-                        (pixel as f64 + (sample as f64 + 0.5) / SAMPLES as f64) * 32.0 / size as f64
-                    };
-                    let p = (at(x, sx), at(y, sy));
-                    if !inside(p) {
-                        continue;
-                    }
-                    covered += 1.0;
-                    let white = LINES.iter().any(|line| to_line(p, *line) <= STROKE);
-                    for (sum, blue) in colour.iter_mut().zip(BLUE) {
-                        *sum += if white { 255.0 } else { blue };
-                    }
-                }
-            }
-            let alpha = covered / (SAMPLES * SAMPLES) as f64;
-            out.push((alpha * 255.0).round() as u8);
-            out.extend(colour.map(|sum| if covered > 0.0 { (sum / covered).round() as u8 } else { 0 }));
-        }
-    }
-    out
-}
 
 /// Opens an address in the browser the desktop is set up with.
 pub fn open_in_browser(url: &str) {
@@ -89,7 +36,7 @@ pub type Open = Arc<dyn Fn() + Send + Sync>;
 
 /// Shows the tray icon of the desktop reached at `url`. Its menu opens the UI with `open`, and
 /// stops Tracegate by waking `quit`. An error says why there is no icon (there is no
-/// desktop session, or this is not Linux); the server does without. On a desktop whose panel
+/// desktop session, or this is Windows); the server does without. On a desktop whose panel
 /// shows no such icons, or does not yet (a server started at login may be up before the panel),
 /// this succeeds, says so in the log, and the icon appears when the panel is ready for it.
 pub async fn show(url: String, open: Open, quit: Arc<Notify>) -> Result<Shown, String> {
@@ -98,10 +45,14 @@ pub async fn show(url: String, open: Open, quit: Arc<Notify>) -> Result<Shown, S
         use ksni::TrayMethods;
         linux::Mark { url, open, quit }.assume_sni_available(true).spawn().await.map(Shown).map_err(|e| e.to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::menubar::show(url, open, quit).await.map(|()| Shown)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (url, open, quit);
-        Err("a tray icon is only shown on Linux desktops".into())
+        Err("a tray icon is shown on Linux desktops and in macOS's menu bar only".into())
     }
 }
 
@@ -134,7 +85,7 @@ pub mod linux {
             "Tracegate".into()
         }
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            [22, 32, 48, 64].map(|size| ksni::Icon { width: size, height: size, data: super::icon(size as usize) }).into()
+            [22, 32, 48, 64].map(|size| ksni::Icon { width: size, height: size, data: crate::icon::argb(size as usize) }).into()
         }
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip { title: "Tracegate".into(), description: self.url.clone(), ..Default::default() }
@@ -170,26 +121,6 @@ pub mod linux {
                 }
                 .into(),
             ]
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::icon;
-
-    #[test]
-    fn the_icon_is_the_mark_on_a_square_with_round_corners() {
-        for size in [22, 32, 64] {
-            let data = icon(size);
-            assert_eq!(data.len(), size * size * 4);
-            let pixel = |x: usize, y: usize| <[u8; 4]>::try_from(&data[(y * size + x) * 4..][..4]).unwrap();
-            let at = |x: f64, y: f64| pixel((x * size as f64 / 32.0) as usize, (y * size as f64 / 32.0) as usize);
-            assert_eq!(at(0.0, 0.0)[0], 0, "the corner is clear");
-            assert_eq!(at(16.0, 16.0), [255, 29, 78, 216], "blue inside the gate");
-            assert_eq!(at(8.0, 16.0), [255, 255, 255, 255], "the line into the gate is white");
-            assert_eq!(at(19.5, 12.5), [255, 255, 255, 255], "so is the gate");
-            assert_eq!(at(16.0, 3.0), [255, 29, 78, 216], "blue above it");
         }
     }
 }

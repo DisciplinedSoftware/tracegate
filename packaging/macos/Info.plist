@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Tracegate.app, made by packaging/package.sh (@VERSION@ is the version of the build). It runs in
+     the menu bar only (LSUIElement): no Dock icon, no window; its menu opens the UI in the browser. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Tracegate</string>
+  <key>CFBundleDisplayName</key>
+  <string>Tracegate</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.disciplinedsoftware.tracegate</string>
+  <key>CFBundleExecutable</key>
+  <string>tracegate</string>
+  <key>CFBundleIconFile</key>
+  <string>tracegate</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@VERSION@</string>
+  <key>CFBundleVersion</key>
+  <string>@VERSION@</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>

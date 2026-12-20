@@ -1267,6 +1267,7 @@ pub fn router(share: Arc<Share>) -> Router {
         router = router
             .route_service("/view", tower_http::services::ServeFile::new(&page))
             .route_service("/", tower_http::services::ServeFile::new(&page))
+            .route_service("/favicon.svg", tower_http::services::ServeFile::new(dir.join("favicon.svg")))
             .nest_service("/assets", tower_http::services::ServeDir::new(dir.join("assets")));
     }
     router.layer(middleware::from_fn(hardened)).with_state(share)

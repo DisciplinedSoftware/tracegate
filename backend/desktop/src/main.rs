@@ -17,7 +17,10 @@ use tracegate::http::{self, HttpOptions};
 use tracegate::owner::{self, OwnerClient, OwnerInfo};
 use tracegate::worker::{self, Client, WorkerOptions};
 
+mod icon;
 mod local_share;
+#[cfg(target_os = "macos")]
+mod menubar;
 mod remote;
 mod shell;
 mod tray;
@@ -81,7 +84,8 @@ struct DesktopArgs {
     /// Add the example templates when they are missing.
     #[arg(long)]
     seed: bool,
-    /// Show an icon in the tray: its menu opens the UI and stops Tracegate. Linux desktops only.
+    /// Show an icon in the tray (Linux desktops) or the menu bar (macOS): its menu opens the UI and
+    /// stops Tracegate. Tracegate.app shows it without being asked.
     #[arg(long)]
     tray: bool,
     /// Do not show the UI on start (for a start at login, or under a test).
@@ -149,7 +153,8 @@ fn default_data_dir() -> PathBuf {
     base.unwrap_or_else(|| PathBuf::from(".")).join("workspace")
 }
 
-/// The built UI: the one named, or `ui` beside the program.
+/// The built UI: the one named, or `ui` beside the program, or in the `Resources` of
+/// Tracegate.app (macOS) when the program is the one in it (also reached through a link).
 fn ui_dir(named: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
     if let Some(dir) = named {
         if !dir.join("index.html").exists() {
@@ -157,8 +162,24 @@ fn ui_dir(named: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
         }
         return Ok(Some(dir));
     }
-    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ui")));
-    Ok(beside.filter(|d| d.join("index.html").exists()))
+    let program = std::env::current_exe().and_then(|exe| exe.canonicalize()).ok();
+    let Some(dir) = program.as_deref().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    Ok([dir.join("ui"), dir.join("../Resources/ui")].into_iter().find(|d| d.join("index.html").exists()))
+}
+
+/// Started as Tracegate.app (from the Finder, the Dock or `open`), not from a terminal: macOS gives
+/// the program the path inside the bundle.
+fn started_as_app() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::args_os().next().is_some_and(|first| {
+            let path = Path::new(&first);
+            path.parent().is_some_and(|dir| {
+                dir.ends_with("Contents/MacOS")
+                    && dir.parent().and_then(Path::parent).and_then(Path::extension).is_some_and(|e| e == "app")
+            })
+        })
 }
 
 /// Resolves on Ctrl-C or, on Unix, when the process is asked to terminate (logout, shutdown).
@@ -190,8 +211,17 @@ impl Drop for Advertised {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let program = move || runtime.block_on(run());
+    // macOS: the main thread is AppKit's, for the icon in the menu bar.
+    #[cfg(target_os = "macos")]
+    return menubar::run(program);
+    #[cfg(not(target_os = "macos"))]
+    program()
+}
+
+async fn run() -> anyhow::Result<()> {
     // Logs go to stderr: in `mcp` mode stdout carries the protocol.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -507,7 +537,7 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
         })
     };
     let quit = Arc::new(tokio::sync::Notify::new());
-    let _shown = if args.tray {
+    let _shown = if args.tray || started_as_app() {
         match tray::show(url.clone(), open.clone(), quit.clone()).await {
             Ok(shown) => Some(shown),
             Err(e) => {
