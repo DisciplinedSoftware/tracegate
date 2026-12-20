@@ -764,6 +764,20 @@ pub(crate) fn record(conn: &rusqlite::Connection, op: &str, t: &Touch) -> Result
     Ok(())
 }
 
+/// The input of an operation a touch was made for: its `actor` is the person who touched.
+pub(crate) fn act_as(op: &Op, input: &mut Value, signer: &Signer) {
+    if op.schema["properties"].get("actor").is_some()
+        && let Some(map) = input.as_object_mut()
+    {
+        map.insert("actor".into(), json!(signer.person_name));
+    }
+}
+
+/// The person whose touch a kept touch was, by its id.
+pub(crate) fn toucher(conn: &rusqlite::Connection, touch_id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT person_id FROM step_ups WHERE id = ?1", [touch_id], |r| r.get(0)).optional()?)
+}
+
 /// Names the run a kept touch was about, once the operation said which it touched.
 pub(crate) fn about(conn: &rusqlite::Connection, touch_id: &str, item_id: &str) -> Result<()> {
     conn.execute("UPDATE step_ups SET item_id = ?2 WHERE id = ?1", params![touch_id, item_id])?;

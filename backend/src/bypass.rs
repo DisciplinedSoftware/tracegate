@@ -13,7 +13,8 @@
 //! The step is reported as bypassed, apart from accepted ones, and every change is journaled.
 //!
 //! Names are what each caller says it is (`actor`): roles name who may approve, they do not
-//! authenticate anyone.
+//! authenticate anyone. Unless touches are asked for (see `person_keys`): then who touched their
+//! key is who acts, and "another person" is another key holder.
 
 use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
@@ -129,7 +130,8 @@ fn load(ctx: &Ctx, id: &str) -> Result<Value> {
     ctx.tx
         .query_row(
             "SELECT id, item_id, node_id, node_name, kind, waives, unmet, reason, approval, state, requested_by, requested_via,
-                    requested_at, confirmed_by, confirmed_at, decided_by, decided_at, note
+                    requested_at, confirmed_by, confirmed_at, decided_by, decided_at, note, confirmed_touch, decided_touch,
+                    key_policy
                FROM bypasses WHERE id = ?1",
             [id],
             |r| {
@@ -143,6 +145,8 @@ fn load(ctx: &Ctx, id: &str) -> Result<Value> {
                     "confirmed_by": r.get::<_, Option<String>>(13)?, "confirmed_at": r.get::<_, Option<String>>(14)?,
                     "decided_by": r.get::<_, Option<String>>(15)?, "decided_at": r.get::<_, Option<String>>(16)?,
                     "note": r.get::<_, String>(17)?,
+                    "confirmed_touch": r.get::<_, Option<String>>(18)?, "decided_touch": r.get::<_, Option<String>>(19)?,
+                    "key_policy": r.get::<_, Option<String>>(20)?,
                 }))
             },
         )
@@ -175,6 +179,11 @@ fn short(what: &str, text: &str) -> Result<String> {
         return Err(AppError::invalid(format!("the {what} is longer than {MAX_TEXT} characters: say it in fewer")));
     }
     Ok(text.to_string())
+}
+
+/// The touch of a person's key this call was made with, if it needed one.
+fn touch_of(ctx: &Ctx) -> Option<String> {
+    ctx.signer.as_ref().map(|s| s.touch_id.clone())
 }
 
 /// The person acting: agents never do the steps that are a person's.
@@ -376,8 +385,8 @@ fn bypass_confirm(ctx: &Ctx, input: ConfirmInput) -> Result<Value> {
     }
     ctx.touch(None, b["item_id"].as_str());
     ctx.tx.execute(
-        "UPDATE bypasses SET state = 'confirmed', confirmed_by = ?2, confirmed_at = ?3 WHERE id = ?1",
-        params![input.bypass_id, who, now()],
+        "UPDATE bypasses SET state = 'confirmed', confirmed_by = ?2, confirmed_at = ?3, confirmed_touch = ?4 WHERE id = ?1",
+        params![input.bypass_id, who, now(), touch_of(ctx)],
     )?;
     load(ctx, &input.bypass_id)
 }
@@ -398,21 +407,35 @@ fn bypass_approve(ctx: &Ctx, input: DecideInput) -> Result<Value> {
     still_allowed(ctx, &b)?;
     let confirmer = b["confirmed_by"].as_str().unwrap_or_default();
     let requester = b["requested_by"].as_str().unwrap_or_default();
+    // With touches, the people are those whose keys were touched, compared by who they are; a
+    // name declared without a touch is compared as a name.
+    let confirmed_by_key = match b["confirmed_touch"].as_str() {
+        Some(t) => crate::person_keys::toucher(ctx.tx, t)?,
+        None => None,
+    };
+    let same_as_confirmer = match (&ctx.signer, &confirmed_by_key) {
+        (Some(signer), Some(confirmer_id)) => signer.person_id == *confirmer_id,
+        _ => person(who) == person(confirmer),
+    };
     match b["approval"].as_str() {
         Some("another_person") => {
-            if person(who) == person(confirmer) || person(who) == person(requester) {
+            if same_as_confirmer || person(who) == person(requester) {
                 return Err(AppError::Forbidden(
                     "another person must approve this bypass: not the one who asked or confirmed it".into(),
                 ));
             }
-            if !approvers(ctx)?.iter().any(|a| person(a) == person(who)) {
+            let holds_role = match &ctx.signer {
+                Some(signer) => matches!(signer.role.as_str(), "owner" | "approver"),
+                None => approvers(ctx)?.iter().any(|a| person(a) == person(who)),
+            };
+            if !holds_role {
                 return Err(AppError::Forbidden(format!(
                     "'{who}' does not hold the owner or approver role: they cannot approve a bypass"
                 )));
             }
         }
         _ => {
-            if person(who) != person(confirmer) {
+            if !same_as_confirmer {
                 return Err(AppError::Forbidden(format!("the person who confirmed this bypass ('{confirmer}') approves it")));
             }
         }
@@ -431,8 +454,15 @@ fn bypass_approve(ctx: &Ctx, input: DecideInput) -> Result<Value> {
         )));
     }
     ctx.tx.execute(
-        "UPDATE bypasses SET state = 'approved', decided_by = ?2, decided_at = ?3, note = ?4 WHERE id = ?1",
-        params![input.bypass_id, who, now(), short("note", input.note.as_deref().unwrap_or(""))?],
+        "UPDATE bypasses SET state = 'approved', decided_by = ?2, decided_at = ?3, note = ?4, decided_touch = ?5, key_policy = ?6 WHERE id = ?1",
+        params![
+            input.bypass_id,
+            who,
+            now(),
+            short("note", input.note.as_deref().unwrap_or(""))?,
+            touch_of(ctx),
+            crate::person_keys::policy(ctx.tx)?
+        ],
     )?;
     engine::advance(ctx, &mut item, &graph)?;
     let mut out = load(ctx, &input.bypass_id)?;
@@ -445,8 +475,15 @@ fn bypass_refuse(ctx: &Ctx, input: DecideInput) -> Result<Value> {
     let b = pending(ctx, &input.bypass_id, &["requested", "confirmed"])?;
     ctx.touch(None, b["item_id"].as_str());
     ctx.tx.execute(
-        "UPDATE bypasses SET state = 'refused', decided_by = ?2, decided_at = ?3, note = ?4 WHERE id = ?1",
-        params![input.bypass_id, who, now(), short("note", input.note.as_deref().unwrap_or(""))?],
+        "UPDATE bypasses SET state = 'refused', decided_by = ?2, decided_at = ?3, note = ?4, decided_touch = ?5, key_policy = ?6 WHERE id = ?1",
+        params![
+            input.bypass_id,
+            who,
+            now(),
+            short("note", input.note.as_deref().unwrap_or(""))?,
+            touch_of(ctx),
+            crate::person_keys::policy(ctx.tx)?
+        ],
     )?;
     load(ctx, &input.bypass_id)
 }
@@ -456,8 +493,15 @@ fn bypass_withdraw(ctx: &Ctx, input: DecideInput) -> Result<Value> {
     let b = pending(ctx, &input.bypass_id, &["requested", "confirmed"])?;
     ctx.touch(None, b["item_id"].as_str());
     ctx.tx.execute(
-        "UPDATE bypasses SET state = 'withdrawn', decided_by = ?2, decided_at = ?3, note = ?4 WHERE id = ?1",
-        params![input.bypass_id, who, now(), short("note", input.note.as_deref().unwrap_or(""))?],
+        "UPDATE bypasses SET state = 'withdrawn', decided_by = ?2, decided_at = ?3, note = ?4, decided_touch = ?5, key_policy = ?6 WHERE id = ?1",
+        params![
+            input.bypass_id,
+            who,
+            now(),
+            short("note", input.note.as_deref().unwrap_or(""))?,
+            touch_of(ctx),
+            crate::person_keys::policy(ctx.tx)?
+        ],
     )?;
     load(ctx, &input.bypass_id)
 }

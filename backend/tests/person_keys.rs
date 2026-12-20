@@ -4,15 +4,16 @@
 //! A touch is asked for (step-up) where it must be someone's: it signs a statement of that one
 //! request, once, on the desktop's page, with a key of the person it must be.
 
+#[path = "support/keys.rs"]
+mod keys;
 #[path = "support/soft_key.rs"]
 mod soft_key;
 
+use keys::{ORIGIN, add_with, asked, first, made, made_now, touch_for, touched};
 use serde_json::{Value, json};
-use soft_key::{SoftKey, hex, unhex};
+use soft_key::{SoftKey, hex};
 use tracegate::db::App;
 use tracegate::error::AppError;
-
-const ORIGIN: &str = "http://localhost:8787";
 
 fn run(app: &App, op: &str, input: Value) -> Value {
     app.run(op, input.clone(), "rest").unwrap_or_else(|e| panic!("{op} {input} failed: {e}"))
@@ -25,31 +26,6 @@ fn fails(app: &App, op: &str, input: Value) -> String {
     }
 }
 
-/// What the desktop asks a key to sign for this call (it must ask).
-fn asked(app: &App, op: &str, input: &Value) -> Value {
-    match app.run(op, input.clone(), "rest") {
-        Err(AppError::StepUp(_, asked)) => *asked,
-        other => panic!("{op} should have asked for a touch, gave {other:?}"),
-    }
-}
-
-/// What the browser returns when `key` is touched for what was asked.
-fn touch_for(key: &SoftKey, asked: &Value, origin: &str) -> Value {
-    let (auth, client, sig) = key.sign(&unhex(asked["challenge"].as_str().unwrap()), origin);
-    json!({
-        "nonce": asked["nonce"], "credential_id": hex(&key.credential_id),
-        "authenticator_data": hex(&auth), "client_data": hex(&client), "signature": hex(&sig),
-    })
-}
-
-/// The call made again with `key`'s touch.
-fn touched(app: &App, key: &SoftKey, op: &str, input: Value) -> Result<Value, String> {
-    let asked = asked(app, op, &input);
-    let mut with = input;
-    with["step_up"] = touch_for(key, &asked, ORIGIN);
-    app.run(op, with, "rest").map_err(|e| format!("{}: {e}", e.code()))
-}
-
 fn desktop() -> App {
     let app = App::temporary().unwrap();
     app.set_web_origin(ORIGIN);
@@ -57,31 +33,6 @@ fn desktop() -> App {
         run(&app, "bypass_people", json!({ "name": name, "role": role, "actor": "Alice" }));
     }
     app
-}
-
-/// What the browser sends to add `key` for `person`, for the options the desktop gave.
-fn made(person: &str, key: &SoftKey, options: &Value, origin: &str) -> Value {
-    let (auth, client) = key.register(&unhex(options["challenge"].as_str().unwrap()), origin);
-    json!({
-        "person": person, "label": "test key", "nonce": options["nonce"],
-        "credential_id": hex(&key.credential_id), "public_key": hex(&key.spki()), "alg": -7,
-        "authenticator_data": hex(&auth), "client_data": hex(&client), "actor": person,
-    })
-}
-
-fn made_now(app: &App, person: &str, key: &SoftKey) -> Value {
-    let options = run(app, "person_key_options", json!({ "person": person }));
-    made(person, key, &options, ORIGIN)
-}
-
-/// The workspace's first key: taken on the desktop's session.
-fn first(app: &App, person: &str, key: &SoftKey) -> Value {
-    run(app, "person_key_add", made_now(app, person, key))
-}
-
-/// A later key, with `by`'s touch.
-fn add_with(app: &App, person: &str, key: &SoftKey, by: &SoftKey) -> Value {
-    touched(app, by, "person_key_add", made_now(app, person, key)).unwrap()
 }
 
 fn step_ups(app: &App) -> Vec<Value> {

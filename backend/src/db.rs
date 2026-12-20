@@ -1001,6 +1001,11 @@ pub(crate) fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
         ("projects", "bypass_approval", "TEXT NOT NULL DEFAULT 'same_person'"),
         // A key added with a recovery code (its person_recovery row) rather than a touch.
         ("person_keys", "recovered_with", "TEXT"),
+        // The touches (step_ups) a bypass was confirmed and decided with, and whether touches were
+        // asked for when it was decided (the key policy then).
+        ("bypasses", "confirmed_touch", "TEXT"),
+        ("bypasses", "decided_touch", "TEXT"),
+        ("bypasses", "key_policy", "TEXT"),
     ] {
         let has: bool =
             conn.query_row(&format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| {

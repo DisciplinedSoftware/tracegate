@@ -314,6 +314,7 @@ impl App {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if let Some(touch) = crate::person_keys::step_up(self, &tx, op.name, &input, given)? {
                     crate::person_keys::record(&tx, op.name, &touch)?;
+                    crate::person_keys::act_as(op, &mut input, &touch.signer);
                 }
                 crate::journal::drain(&tx)?;
                 tx.commit()?;
@@ -353,6 +354,8 @@ impl App {
         let touch = if asks_touch { crate::person_keys::step_up(self, &tx, op.name, &input, given)? } else { None };
         if let Some(touch) = &touch {
             crate::person_keys::record(&tx, op.name, touch)?;
+            // Who touched acts: not the name the call gave.
+            crate::person_keys::act_as(op, &mut input, &touch.signer);
         }
         let ctx = Ctx {
             tx: &tx,

@@ -4,7 +4,13 @@
 //! person with a role. An approved bypass lets the run past the step, never makes it accepted, is
 //! reported apart, and holds only while what it waived stays as it was.
 
+#[path = "support/keys.rs"]
+mod keys;
+#[path = "support/soft_key.rs"]
+mod soft_key;
+
 use serde_json::{Value, json};
+use soft_key::SoftKey;
 use tracegate::db::App;
 
 fn run(app: &App, op: &str, input: Value) -> Value {
@@ -808,4 +814,68 @@ fn app_process(app: &App, name: &str) -> String {
     let list = run(app, "process_list", json!({}));
     let all = list["processes"].as_array().or_else(|| list.as_array()).unwrap().clone();
     all.iter().find(|p| p["name"] == name).unwrap()["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn with_touches_asked_for_who_touched_acts_and_another_person_is_another_key_holder() {
+    let r = failed_check();
+    r.app.set_web_origin(keys::ORIGIN);
+    allow(&r);
+    run(&r.app, "bypass_configure", json!({ "project_id": r.project, "approval": "another_person", "actor": "ann" }));
+    for (name, role) in [("Ann", "owner"), ("Bob", "approver"), ("Carl", "member")] {
+        run(&r.app, "bypass_people", json!({ "name": name, "role": role, "actor": "ann" }));
+    }
+    let (ann, bob, carl) = (SoftKey::new(), SoftKey::new(), SoftKey::new());
+    keys::first(&r.app, "Ann", &ann);
+    keys::add_with(&r.app, "Bob", &bob, &ann);
+    keys::add_with(&r.app, "Carl", &carl, &ann);
+    keys::touched(&r.app, &ann, "person_keys_policy", json!({ "policy": "bypass" })).unwrap();
+
+    // An agent still asks, with no touch: asking moves nothing.
+    let id = request(&r, "check", "mcp");
+    let confirm = json!({ "bypass_id": id, "typed": "Check the build", "actor": "bob" });
+    assert!(matches!(r.app.run("bypass_confirm", confirm.clone(), "rest"), Err(tracegate::error::AppError::StepUp(..))));
+    // Ann touches her key, though the call names Bob: Ann confirmed it.
+    let confirmed = keys::touched(&r.app, &ann, "bypass_confirm", confirm).unwrap();
+    assert_eq!(confirmed["confirmed_by"], "Ann");
+    assert!(confirmed["confirmed_touch"].is_string());
+    // Ann's key does not approve it, whatever name the call gives; nor a member's.
+    let approve = |key: &SoftKey, name: &str| {
+        keys::touched(&r.app, key, "bypass_approve", json!({ "bypass_id": id, "actor": name, "note": "seen" }))
+    };
+    assert!(approve(&ann, "Bob").unwrap_err().contains("another person"));
+    assert!(approve(&carl, "Bob").unwrap_err().contains("does not hold the owner or approver role"));
+    no_job(&r.app);
+    // Bob's key does, naming whoever: Bob approved it.
+    let approved = approve(&bob, "Ann").unwrap();
+    assert_eq!(approved["decided_by"], "Bob");
+    assert_eq!(approved["key_policy"], "bypass");
+    assert!(approved["decided_touch"].is_string());
+    claim(&r.app, "verify");
+
+    // Each touch is kept with the run it was about, and journaled with it.
+    let conn = r.app.db.lock().unwrap();
+    let about_run: Vec<(String, String)> = conn
+        .prepare("SELECT op, person_name FROM step_ups WHERE item_id = ?1 ORDER BY at, rowid")
+        .unwrap()
+        .query_map([&r.item], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(about_run, vec![("bypass_confirm".to_string(), "Ann".to_string()), ("bypass_approve".into(), "Bob".into())]);
+    let journaled: i64 = conn
+        .query_row("SELECT COUNT(*) FROM journal WHERE item_id = ?1 AND subject LIKE 'step_ups:%'", [&r.item], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journaled, 2);
+    // Refused touches leave nothing: a touch is kept only with what it let happen.
+    let all: i64 = conn.query_row("SELECT COUNT(*) FROM step_ups WHERE op = 'bypass_approve'", [], |row| row.get(0)).unwrap();
+    assert_eq!(all, 1);
+    let audited: String = conn
+        .query_row("SELECT actor FROM journal WHERE op = 'bypass_approve' AND kind = 'op' ORDER BY seq DESC LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(audited, "Bob", "the audit record names who touched, not the name the call gave");
+    drop(conn);
+    proof_holds(&r.app, &r.item);
 }
