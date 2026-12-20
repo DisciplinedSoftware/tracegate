@@ -1078,7 +1078,55 @@ pub fn verify_db(path: &Path, heads: &[Head]) -> Result<Report> {
             ));
         }
     }
+    // The touches of people's keys, as a proof's are checked: each signature, each key back to one
+    // that came in without a touch, and each bypass against the touches it names.
+    if has_table(&conn, "step_ups")? && has_table(&conn, "person_keys")? {
+        let touches = all_rows(&conn, &format!("SELECT {TOUCH_COLUMNS} FROM step_ups ORDER BY at, id"))?;
+        let workspace = json!({
+            "touches": touches,
+            "endorsements": touches,
+            "keys": all_rows(
+                &conn,
+                "SELECT id, person_id, person_name, fingerprint, alg, public_key, endorsed_by, recovered_with, created_at,
+                        removed_at, removed_by FROM person_keys ORDER BY created_at, id",
+            )?,
+            "bypasses": all_rows(
+                &conn,
+                "SELECT id, state, approval, confirmed_by, decided_by, confirmed_touch, decided_touch, key_policy
+                   FROM bypasses ORDER BY requested_at, id",
+            )?,
+        });
+        check_touches(&mut report, &workspace);
+    }
     Ok(report)
+}
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |r| r.get(0))?)
+}
+
+/// Every row `sql` gives, as JSON objects (text and integers; anything else as null).
+fn all_rows(conn: &Connection, sql: &str) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(sql)?;
+    let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    let rows = stmt
+        .query_map([], |r| {
+            let mut m = Map::new();
+            for (i, c) in names.iter().enumerate() {
+                let v: rusqlite::types::Value = r.get(i)?;
+                m.insert(
+                    c.clone(),
+                    match v {
+                        rusqlite::types::Value::Integer(i) => json!(i),
+                        rusqlite::types::Value::Text(t) => json!(t),
+                        _ => Value::Null,
+                    },
+                );
+            }
+            Ok(Value::Object(m))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }
 
 /// Checks a run's proof bundle (`bundle`), and the heads given.

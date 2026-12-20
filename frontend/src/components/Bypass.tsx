@@ -47,7 +47,10 @@ export function BypassPanel(props: { item: ItemView; actor: string; onDone: () =
               {b.kind === "progress" && " (its loop's check)"} <span className={`gate-state bypass-${b.state}`}>{STATE[b.state]}</span>
               <span className="muted small">
                 {" "}
-                by {b.decided_by || "?"} {b.decided_at && ago(b.decided_at)} · asked by {b.requested_by || "someone"}
+                by {b.decided_by || "?"}
+                {b.decided_touch ? " (with a key)" : ""} {b.decided_at && ago(b.decided_at)}
+                {b.confirmed_by ? ` · confirmed by ${b.confirmed_by}${b.confirmed_touch ? " (with a key)" : ""}` : ""}
+                {b.state === "approved" && !b.decided_touch ? " · no key was asked for: names as typed" : ""} · asked by {b.requested_by || "someone"}
                 {b.requested_via === "mcp" || b.requested_via === "chat" ? " (an agent)" : ""}: {b.reason}
                 {b.note && ` · ${b.note}`}
               </span>

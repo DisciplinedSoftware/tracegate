@@ -877,7 +877,7 @@ function ItemView(props: {
   const gates = record<{
     gates?: { node_id: string; node_name: string; state: string; mandatory: boolean }[];
     unfinished?: string[];
-    bypasses?: { id: string; node_id: string; node_name: string; kind?: string; state: string; holds?: boolean; reason: string; requested_by: string; requested_via: string; confirmed_by: string | null; decided_by: string | null; decided_at: string | null; note: string }[];
+    bypasses?: { id: string; node_id: string; node_name: string; kind?: string; state: string; holds?: boolean; reason: string; requested_by: string; requested_via: string; confirmed_by: string | null; decided_by: string | null; decided_at: string | null; note: string; confirmed_touch?: string | null; decided_touch?: string | null }[];
   }>(`item:${id}/gates`);
   const progress = record<{ loops?: { node_id: string; node_name: string; runs?: number; ceiling?: number; paused?: { detail: string } | null }[] }>(`item:${id}/progress`);
   const documents = record<{ documents?: { id: string; name: string; sha256: string | null; size: number | null; kind: string; url: string | null }[] }>(`item:${id}/documents`);
@@ -960,8 +960,9 @@ function ItemView(props: {
                 {b.kind === "progress" ? " (its loop's check)" : ""}: <strong>{b.state}</strong>
                 {b.state === "approved" && !b.holds ? " (no longer holds: what it waived has changed)" : ""} · asked by {b.requested_by || "someone"}
                 {b.requested_via === "mcp" || b.requested_via === "chat" ? " (an agent)" : ""}
-                {b.confirmed_by ? `, confirmed by ${b.confirmed_by}` : ""}
-                {b.decided_by ? `, ${b.state} by ${b.decided_by}` : ""}: {b.reason}
+                {b.confirmed_by ? `, confirmed by ${b.confirmed_by}${b.confirmed_touch ? " (with a key)" : ""}` : ""}
+                {b.decided_by ? `, ${b.state} by ${b.decided_by}${b.decided_touch ? " (with a key)" : ""}` : ""}
+                {b.state === "approved" && !b.decided_touch ? " (no key was asked for: names as typed)" : ""}: {b.reason}
                 {b.note ? ` · ${b.note}` : ""}
               </li>
             ))}

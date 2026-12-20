@@ -196,6 +196,10 @@ edges:
   const decided = (await json("GET", `/items/${item.id}`)).gates.bypasses[0];
   assert.deepEqual([decided.state, decided.confirmed_by, decided.decided_by, decided.key_policy], ["approved", "Ann", "Bob", "bypass"]);
   assert.ok(decided.confirmed_touch && decided.decided_touch, JSON.stringify(decided));
+  // The item page says both were made with a key.
+  const history = panel.locator(".bypass-history");
+  await history.getByText(/by Bob\s*\(with a key\)/).waitFor();
+  await history.getByText(/confirmed by Ann \(with a key\)/).waitFor();
   await page.screenshot({ path: `${shots}/keys-bypassed.png`, fullPage: true });
 
   // The run's proof carries both touches, and `tracegate verify` checks them offline, back to

@@ -1055,3 +1055,28 @@ fn a_proof_holds_after_its_keys_change_and_names_each_root() {
     assert!(note.contains(&format!("Ann: {} (added on the desktop's session", fp(&ann))), "{note}");
     assert!(note.contains(&format!("Ann: {} (added with a recovery code)", fp(&ann_again))), "{note}");
 }
+
+/// `verify` on a workspace checks the touches too: every signature, every key back to one that
+/// came in without a touch, every bypass against its touches.
+#[test]
+fn verify_on_a_workspace_checks_the_signatures_of_its_touches() {
+    let (r, ann, _bob) = keyed_bypass();
+    let dir = std::env::temp_dir().join(format!("tracegate-verify-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("copy.db");
+    r.app.db.lock().unwrap().execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()]).unwrap();
+    let report = tracegate::journal::verify_db(&path, &[]).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let note = report.notes.iter().find(|n| n.contains("touches of people's keys checked")).expect("the touches are noted");
+    assert!(note.contains(&tracegate::webauthn::fingerprint(&ann.spki())), "{note}");
+    // Bob's signature changed in the copy.
+    let copy = rusqlite::Connection::open(&path).unwrap();
+    let signature: String =
+        copy.query_row("SELECT signature FROM step_ups WHERE op = 'bypass_approve'", [], |row| row.get(0)).unwrap();
+    let changed = format!("{}{}", &signature[..signature.len() - 1], if signature.ends_with('0') { '1' } else { '0' });
+    copy.execute("UPDATE step_ups SET signature = ?1 WHERE op = 'bypass_approve'", [&changed]).unwrap();
+    drop(copy);
+    let problems = tracegate::journal::verify_db(&path, &[]).unwrap().problems;
+    assert!(problems.iter().any(|p| p.contains("(bypass_approve): its signature does not hold")), "{problems:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

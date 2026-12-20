@@ -168,6 +168,7 @@ await viewer.goto(at.href);
 const published = viewer.getByRole("list", { name: "Bypasses" });
 await published.getByText("signed").or(published.getByText("checked by hand")).first().waitFor();
 assert.match(await published.innerText(), /Check the build: approved/);
+assert.match(await published.innerText(), /no key was asked for: names as typed/, "the viewer says no key was touched");
 assert.match(await viewer.locator("body").innerText(), /Check the build: bypassed/);
 await viewer.screenshot({ path: `${shots}/bypass-viewer.png`, fullPage: true });
 
