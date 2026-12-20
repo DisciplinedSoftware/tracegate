@@ -91,6 +91,7 @@ echo "== AS OF"; check asof.mjs
 echo "== ARCHIVED"; check archived.mjs
 echo "== ACROSS PROJECTS"; check crossproject.mjs
 echo "== BYPASS"; check bypass.mjs
+echo "== KEYS"; check keys.mjs
 echo "== LOCAL SHARE"; check localshare.mjs
 echo "== TRAY"
 # On a session bus of its own: nothing shows up on the panel of whoever runs this.

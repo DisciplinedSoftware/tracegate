@@ -12,19 +12,21 @@ await client.connect(new StreamableHTTPClientTransport(new URL(base + "/mcp")));
 console.log("server:", client.getServerVersion(), "| instructions:", client.getInstructions()?.slice(0, 60) + "…");
 
 // Parity over the wire: every REST operation is an MCP tool and the other way round, except the
-// browser forms of two operations and sharing, a person's own decision (share_status is a tool).
+// browser forms of two operations and sharing, a person's own decision (share_status is a tool),
+// and people's keys: registered and touched by a person, in a browser.
 const { tools } = await client.listTools();
 const openapi = await (await fetch(base + "/api/openapi.json")).json();
 const restOps = Object.values(openapi.paths).flatMap((p) => Object.values(p).map((o) => o.operationId));
 const transportOnly = ["document_upload", "document_download"]; // browser forms of document_add / document_read
 // Confirming, approving and settling a bypass are a person's too; an agent may ask for one, and read.
 const bypassByPerson = ["bypass_confirm", "bypass_approve", "bypass_refuse", "bypass_withdraw", "bypass_configure", "bypass_rule", "bypass_people"];
-const personOnly = restOps.filter((o) => (o.startsWith("share_") && o !== "share_status") || bypassByPerson.includes(o));
+const personOnly = restOps.filter((o) => (o.startsWith("share_") && o !== "share_status") || bypassByPerson.includes(o) || o.startsWith("person_"));
+assert.ok(personOnly.includes("person_key_add") && personOnly.includes("person_keys_policy"), personOnly.join());
 assert.ok(personOnly.includes("share_publish_now") && personOnly.includes("share_link_create"), personOnly.join());
 assert.ok(bypassByPerson.every((o) => restOps.includes(o)), "every bypass step a person takes is a REST route");
 const names = tools.map((t) => t.name).sort();
 assert.deepEqual(names, restOps.filter((o) => !transportOnly.includes(o) && !personOnly.includes(o)).sort());
-console.log(`tools: ${tools.length}, the REST operations but ${personOnly.length} for sharing and bypass, which a person decides`);
+console.log(`tools: ${tools.length}, the REST operations but ${personOnly.length} for sharing and bypass, and people's keys, which a person decides`);
 
 const call = async (name, args = {}) => {
   const r = await client.callTool({ name, arguments: args });

@@ -45,6 +45,8 @@ WATCHER = """
 
 PORT = int(os.environ.get("E2E_TRAY_PORT", "8794"))
 URL = f"http://127.0.0.1:{PORT}"
+# The browser is sent to localhost, where passkeys work; programs keep the address they are given.
+BROWSER = f"http://localhost:{PORT}"
 registered = []  # (bus name, object path) of every icon that registered
 came = threading.Event()
 
@@ -95,7 +97,7 @@ def check(bus, binary, work, panel):
                 break
             time.sleep(0.1)
         found = open(opened).read().split() if os.path.exists(opened) else []
-        links = [link for link in found if link.startswith(URL + "/api/session/open?ticket=")]
+        links = [link for link in found if link.startswith(BROWSER + "/api/session/open?ticket=")]
         assert len(found) == times and links == found, f"the browser was asked for a sign-in link {times} time(s): {found}"
         assert len(set(found)) == times, "each sign-in link is a new one"
 
@@ -199,7 +201,7 @@ def main():
                 check(bus, binary, work, panel)
             result["ok"] = (
                 "tray: ok (icon registered with a panel that was there and with one that came later, menu read, "
-                f"started twice, 'Open Tracegate' gave the browser a sign-in link of {URL}, 'Quit' stopped it with a connection open)"
+                f"started twice, 'Open Tracegate' gave the browser a sign-in link of {BROWSER}, 'Quit' stopped it with a connection open)"
             )
         except BaseException as e:  # reported below, on the main thread
             result["error"] = e
