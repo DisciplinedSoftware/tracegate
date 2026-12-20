@@ -15,7 +15,7 @@ const when = (at: string | null) => (at ? new Date(at).toLocaleString() : "");
 function origin(k: PersonKey): string {
   if (k.recovered_with) return "added with a recovery code";
   if (k.endorsed_by) return "added with a touch";
-  return "the first key of this desktop";
+  return "added when no key was in use";
 }
 
 /**

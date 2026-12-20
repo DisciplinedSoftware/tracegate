@@ -433,8 +433,8 @@ fn person_keys_reset(ctx: &Ctx, _: ResetInput) -> Result<Value> {
     )?;
     ctx.tx.execute("UPDATE person_recovery SET revoked_at = ?1 WHERE used_at IS NULL AND revoked_at IS NULL", [&at])?;
     ctx.tx.execute(
-        "INSERT INTO person_key_policy (id, policy, actor, at) VALUES ('workspace', 'off', 'reset from the command line', ?1)
-         ON CONFLICT(id) DO UPDATE SET policy = 'off', actor = excluded.actor, at = excluded.at",
+        "INSERT INTO person_key_policy (id, policy, actor, at, reset_at) VALUES ('workspace', 'off', 'reset from the command line', ?1, ?1)
+         ON CONFLICT(id) DO UPDATE SET policy = 'off', actor = excluded.actor, at = excluded.at, reset_at = excluded.reset_at",
         [&at],
     )?;
     Ok(json!({ "removed_keys": keys, "policy": "off" }))
@@ -500,10 +500,18 @@ fn text<'a>(input: &'a Value, key: &str) -> &'a str {
 fn need(conn: &rusqlite::Connection, op: &str, input: &Value) -> Result<Need> {
     Ok(match op {
         "person_key_add" => {
-            let any: bool = conn.query_row("SELECT COUNT(*) > 0 FROM person_keys", [], |r| r.get(0))?;
+            // No key added since the command line's reset, or ever: a first key comes on the
+            // desktop's session. It starts a chain of its own, which `verify` names by its
+            // fingerprint. Keys removed over REST do not open this door again: only the reset,
+            // which needs this machine and the desktop stopped.
+            let first: bool = conn.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM person_keys WHERE created_at >
+                    COALESCE((SELECT reset_at FROM person_key_policy WHERE id = 'workspace'), ''))",
+                [],
+                |r| r.get(0),
+            )?;
             match person_by_name(conn, text(input, "person"))? {
-                // The workspace has never had a key: its first comes on the desktop's session.
-                _ if !any => Need::Nobody,
+                _ if first => Need::Nobody,
                 Some((id, name, _)) => {
                     let theirs: bool = conn.query_row(
                         "SELECT COUNT(*) > 0 FROM person_keys WHERE person_id = ?1 AND removed_at IS NULL",

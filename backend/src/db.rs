@@ -1001,6 +1001,8 @@ pub(crate) fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
         ("projects", "bypass_approval", "TEXT NOT NULL DEFAULT 'same_person'"),
         // A key added with a recovery code (its person_recovery row) rather than a touch.
         ("person_keys", "recovered_with", "TEXT"),
+        // When the command line last reset the keys: a first key may come on the session after it.
+        ("person_key_policy", "reset_at", "TEXT"),
         // The touches (step_ups) a bypass was confirmed and decided with, and whether touches were
         // asked for when it was decided (the key policy then).
         ("bypasses", "confirmed_touch", "TEXT"),

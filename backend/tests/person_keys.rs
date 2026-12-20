@@ -413,4 +413,9 @@ fn the_command_line_s_reset_removes_every_key_and_stops_asking() {
         .query_row("SELECT COUNT(*) FROM journal WHERE op = 'person_keys_reset' AND source = 'cli'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(journaled, 1, "the journal keeps that it was done, and from where");
+    // A new first key, on the desktop's session: the workspace is not stuck.
+    let again = SoftKey::new();
+    first(&app, "Alice", &again);
+    let listed = run(&app, "person_keys", json!({}));
+    assert_eq!(listed["keys"].as_array().unwrap().iter().filter(|k| k["removed_at"].is_null()).count(), 1);
 }
