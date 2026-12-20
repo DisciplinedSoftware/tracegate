@@ -376,6 +376,36 @@ mod tests {
         );
     }
 
+    /// RS256 (Windows Hello's usual algorithm): a key, a message and its signature made with
+    /// openssl (the private key was not kept).
+    #[test]
+    fn an_rs256_signature_holds_and_a_changed_one_does_not() {
+        let f: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/webauthn_rs256.json")).unwrap();
+        let field = |k: &str| unhex(f[k].as_str().unwrap(), k).unwrap();
+        let (spki, message, mut signature) = (field("spki"), field("message"), field("signature"));
+        assert_eq!(raw_key(ES256, &spki).unwrap_err(), "the public key is not a key for algorithm -7");
+        verify_signature(RS256, &spki, &message, &signature).unwrap();
+        assert!(verify_signature(RS256, &spki, b"another message", &signature).is_err());
+        signature[10] ^= 1;
+        assert!(verify_signature(RS256, &spki, &message, &signature).is_err());
+    }
+
+    /// EdDSA (Ed25519), as security keys offer it: the key as SPKI, as `getPublicKey()` gives it.
+    #[test]
+    fn an_eddsa_signature_holds_and_a_changed_one_does_not() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut spki = unhex("302a300506032b6570032100", "prefix").unwrap();
+        spki.extend_from_slice(pair.public_key().as_ref());
+        let message = b"authenticator data || sha256(client data)";
+        let mut signature = pair.sign(message).as_ref().to_vec();
+        verify_signature(EDDSA, &spki, message, &signature).unwrap();
+        assert!(verify_signature(RS256, &spki, message, &signature).is_err(), "not an RSA key");
+        signature[0] ^= 1;
+        assert!(verify_signature(EDDSA, &spki, message, &signature).is_err());
+    }
+
     #[test]
     fn the_software_key_signs_as_a_browser_would() {
         let key = soft::SoftKey::new();

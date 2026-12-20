@@ -137,7 +137,7 @@ export function PersonKeys(props: { people: Person[]; actor: string }) {
       <details>
         <summary>Lost every key?</summary>
         <p className="muted small">
-          One of the person's recovery codes removes their keys and adds a new one, made now. Without codes, an owner's key adds a new one. When no key is left
+          One of the person's recovery codes removes their keys and adds a new one, made now. Without codes, an owner removes the lost key, then adds the new one with a touch of their own key. When no key is left
           at all: stop Tracegate and run <code>tracegate reset-keys</code>; the journal keeps that it was done.
         </p>
         <form

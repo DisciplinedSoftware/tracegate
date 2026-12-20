@@ -248,6 +248,13 @@ edges:
     console.log("keys: sharing under touches for everything: SKIPPED, run.sh starts the publication service (E2E_SHARE_URL)");
   }
 
+  // The run's proof, exported again now that keys have changed (Bob's removed, Ann's replaced):
+  // its touches were made with keys in use then, and it still holds.
+  fs.writeFileSync(proofPath, JSON.stringify(await json("GET", `/items/${item.id}/proof`)));
+  verified = spawnSync(bin, ["verify", proofPath], { encoding: "utf8" });
+  assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+  assert.ok(verified.stdout.includes(`Ann: ${annFirst.fingerprint} (added on the desktop's session`), verified.stdout);
+
   assert.deepEqual(errors, []);
   await browser.close();
   console.log(

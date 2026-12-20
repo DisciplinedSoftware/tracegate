@@ -1214,9 +1214,16 @@ pub fn verify_bundle(bundle: &Value, heads: &[Head]) -> Report {
             let id = e["id"].as_str().unwrap_or("");
             match rows.get(&format!("{table}:{id}")) {
                 // Its journal entries are given by hash only: it cannot be compared, which is said.
-                None if e["item_id"].as_str().is_some_and(|i| withheld_subjects_of.contains(&tag(Some(i)))) => report
-                    .notes
-                    .push(format!("{table}:{id}: its journal entries are given by hash only, so it is not checked against them")),
+                None if e["item_id"].as_str().is_some_and(|i| withheld_subjects_of.contains(&tag(Some(i)))) => {
+                    report.notes.push(format!(
+                        "{table}:{id}: its journal entries are given by hash only, so it is not checked against them{}",
+                        if table == "bypasses" {
+                            ", nor who confirmed and decided it, nor with which touches of people's keys: verify the workspace itself to check that"
+                        } else {
+                            ""
+                        }
+                    ))
+                }
                 None => report.problems.push(format!("{table}:{id}: listed in the bundle but not in its journal")),
                 Some(row) => {
                     for f in fields {

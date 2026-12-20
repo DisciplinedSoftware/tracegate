@@ -992,3 +992,66 @@ fn the_proof_carries_each_touch_and_verify_checks_it_offline_back_to_the_first_k
     // The key that let Bob's in, left out.
     fails(&|p| p["endorsements"] = json!([]), "which the proof does not give");
 }
+
+/// A limit, kept in sight: entries given by hash only (withheld, as for a reason that looks like a
+/// credential) cannot be compared, so a proof whose bypass entries are withheld does not show an
+/// edit of who decided it. It says so, and points to the workspace.
+#[test]
+fn a_bypass_whose_entries_are_withheld_is_said_to_be_unchecked() {
+    let (r, _ann, _bob) = keyed_bypass();
+    let mut p = run(&r.app, "item_proof", json!({ "item_id": r.item }));
+    for e in p["chain"].as_array_mut().unwrap() {
+        if e["body"].as_str().is_some_and(|b| b.contains("\"subject\":\"bypasses:") || b.contains("\"subject\":\"step_ups:")) {
+            e.as_object_mut().unwrap().remove("body");
+            e["withheld"] = json!(tracegate::journal::WITHHELD);
+        }
+    }
+    p["bypasses"][0]["decided_by"] = json!("Mallory");
+    p["bypasses"][0]["key_policy"] = json!("off");
+    p["bypasses"][0]["decided_touch"] = Value::Null;
+    p["bypasses"][0]["confirmed_touch"] = Value::Null;
+    p["touches"] = json!([]);
+    let checked = tracegate::journal::verify_bundle(&p, &[]);
+    assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+    assert!(
+        checked.notes.iter().any(|n| n.contains("nor who confirmed and decided it") && n.contains("verify the workspace itself")),
+        "{:?}",
+        checked.notes
+    );
+}
+
+/// Keys change around the touches: Ann confirms with a key she added with a recovery code, and Bob
+/// removes his after approving. The proof still holds, and names both keys that came in without a
+/// touch: Ann's first (which let Bob's in) and her recovered one.
+#[test]
+fn a_proof_holds_after_its_keys_change_and_names_each_root() {
+    let r = failed_check();
+    r.app.set_web_origin(keys::ORIGIN);
+    allow(&r);
+    run(&r.app, "bypass_configure", json!({ "project_id": r.project, "approval": "another_person", "actor": "ann" }));
+    for (name, role) in [("Ann", "owner"), ("Bob", "approver")] {
+        run(&r.app, "bypass_people", json!({ "name": name, "role": role, "actor": "ann" }));
+    }
+    let (ann, bob, ann_again) = (SoftKey::new(), SoftKey::new(), SoftKey::new());
+    keys::first(&r.app, "Ann", &ann);
+    keys::add_with(&r.app, "Bob", &bob, &ann);
+    let codes = keys::touched(&r.app, &ann, "person_recovery_codes", json!({ "person": "Ann" })).unwrap();
+    let mut recover = keys::made_now(&r.app, "Ann", &ann_again);
+    recover["recovery_secret"] = codes["codes"][0].clone();
+    recover.as_object_mut().unwrap().remove("actor");
+    r.app.run("person_recover", recover, "rest").unwrap();
+    keys::touched(&r.app, &ann_again, "person_keys_policy", json!({ "policy": "bypass" })).unwrap();
+    let id = request(&r, "check", "mcp");
+    keys::touched(&r.app, &ann_again, "bypass_confirm", json!({ "bypass_id": id, "typed": "Check the build" })).unwrap();
+    keys::touched(&r.app, &bob, "bypass_approve", json!({ "bypass_id": id })).unwrap();
+    let bob_key =
+        run(&r.app, "person_keys", json!({}))["keys"].as_array().unwrap().iter().find(|k| k["person"] == "Bob").unwrap()["id"]
+            .clone();
+    keys::touched(&r.app, &bob, "person_key_remove", json!({ "key_id": bob_key })).unwrap();
+
+    let checked = proof_holds(&r.app, &r.item);
+    let note = checked.notes.iter().find(|n| n.contains("touches of people's keys checked")).expect("the touches are noted");
+    let fp = |k: &SoftKey| tracegate::webauthn::fingerprint(&k.spki());
+    assert!(note.contains(&format!("Ann: {} (added on the desktop's session", fp(&ann))), "{note}");
+    assert!(note.contains(&format!("Ann: {} (added with a recovery code)", fp(&ann_again))), "{note}");
+}
