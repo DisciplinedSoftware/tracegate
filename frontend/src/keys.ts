@@ -59,6 +59,13 @@ export class KeyError extends Error {}
 const TIMEOUT = 120_000;
 
 function supported(): void {
+  // Keys belong to the desktop's own address: from another machine (`--remote`), nothing that
+  // needs a touch can be done.
+  if (typeof location !== "undefined" && location.hostname !== "localhost") {
+    throw new KeyError(
+      `A key is touched on the desktop's own machine only, at http://localhost: this page is at ${location.hostname}. Nothing was changed.`,
+    );
+  }
   if (typeof window === "undefined" || !window.PublicKeyCredential || !navigator.credentials) {
     throw new KeyError(
       "This browser cannot use passkeys or security keys here. Open Tracegate from its launcher, in a current browser, at http://localhost.",

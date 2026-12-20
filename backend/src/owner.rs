@@ -27,6 +27,10 @@ pub struct OwnerInfo {
     pub token: String,
     pub workspace_id: String,
     pub started_at: String,
+    /// Where other machines reach it (`--remote`), over TLS, as their browsers address it, e.g.
+    /// `https://pc.example.lan:8443`. None when it serves this machine only (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
 }
 
 pub fn owner_file(data_dir: &Path) -> PathBuf {
@@ -67,13 +71,19 @@ pub struct OwnerClient {
     pub base: String,
     token: String,
     agent: ureq::Agent,
+    remote: Option<String>,
 }
 
 impl OwnerClient {
     pub fn new(info: &OwnerInfo) -> OwnerClient {
         let agent =
             ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(300))).build();
-        OwnerClient { base: info.url.trim_end_matches('/').to_string(), token: info.token.clone(), agent: agent.into() }
+        OwnerClient {
+            base: info.url.trim_end_matches('/').to_string(),
+            token: info.token.clone(),
+            agent: agent.into(),
+            remote: info.remote_url.clone(),
+        }
     }
 
     /// The owner of the workspace in `data_dir`, when one runs and answers.
@@ -109,6 +119,16 @@ impl OwnerClient {
         let value: Value = answer.body_mut().read_json().map_err(|e| AppError::Internal(e.to_string()))?;
         let ticket = value["ticket"].as_str().ok_or_else(|| AppError::Internal("the desktop gave no sign-in ticket".into()))?;
         Ok(format!("{}/api/session/open?ticket={ticket}", browser_base(&self.base)))
+    }
+
+    /// The same, for a browser on another machine: at the address it reaches the desktop by
+    /// (`--remote`). None when the desktop serves this machine only.
+    pub fn remote_sign_in_link(&self) -> Option<Result<String>> {
+        let remote = self.remote.clone()?;
+        Some(self.sign_in_link().map(|link| match link.split_once("/api/session/open?") {
+            Some((_, ticket)) => format!("{remote}/api/session/open?{ticket}"),
+            None => link,
+        }))
     }
 }
 

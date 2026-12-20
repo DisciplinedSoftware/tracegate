@@ -18,6 +18,7 @@ use tracegate::owner::{self, OwnerClient, OwnerInfo};
 use tracegate::worker::{self, Client, WorkerOptions};
 
 mod local_share;
+mod remote;
 mod shell;
 mod tray;
 
@@ -39,9 +40,27 @@ struct Cli {
 #[derive(Args, Clone)]
 struct DesktopArgs {
     /// Loopback address to serve the UI, the API and MCP on. When the port is taken, another
-    /// free one is used. Tracegate never listens on other addresses.
+    /// free one is used. It is always a loopback address: other machines are answered only on
+    /// the address of --remote, and only when it is given.
     #[arg(long, env = "TRACEGATE_ADDR", default_value = "127.0.0.1:8787")]
     addr: SocketAddr,
+    /// Also answer other machines, at this address (such as 0.0.0.0:8443), over TLS only. Off by
+    /// default: Tracegate answers on this machine only. Whoever has the access token of the run
+    /// can then, from the network, do what you can do here, including running commands as you.
+    /// Needs --tls-cert, --tls-key and --public-host. Not read from the environment: it is turned
+    /// on only on the command line.
+    #[arg(long, requires_all = ["tls_cert", "tls_key", "public_hosts"])]
+    remote: Option<SocketAddr>,
+    /// The host name other machines reach Tracegate by (as in its certificate), with --remote:
+    /// requests there must be addressed to it. Repeat for several.
+    #[arg(long = "public-host", requires = "remote")]
+    public_hosts: Vec<String>,
+    /// The certificate chain (PEM) for --remote.
+    #[arg(long, requires = "remote")]
+    tls_cert: Option<PathBuf>,
+    /// The private key (PEM) of that certificate, for --remote. Keep it readable by you alone.
+    #[arg(long, requires = "remote")]
+    tls_key: Option<PathBuf>,
     /// Directory with the built UI. Default: `ui` beside the program.
     #[arg(long, env = "TRACEGATE_UI_DIR")]
     ui: Option<PathBuf>,
@@ -99,6 +118,9 @@ enum Command {
     /// asking for touches: the last way back when every key is lost. Needs the workspace not to be
     /// running. The journal keeps that it was done, and from here.
     ResetKeys,
+    /// Print a one-time link that signs a browser on another machine in, when the Tracegate that runs
+    /// this workspace answers other machines (--remote). It works once, within two minutes.
+    SignInLink,
     /// Print the OpenAPI description of the local REST API.
     Openapi,
     /// Check a proof: a run's proof bundle (exported from its page), or a copy of a workspace's
@@ -216,6 +238,19 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Some(Command::SignInLink) => {
+            let owner = OwnerClient::find(&data_dir)
+                .ok_or_else(|| anyhow::anyhow!("no Tracegate runs the workspace in {}", data_dir.display()))?;
+            match owner.remote_sign_in_link() {
+                Some(link) => {
+                    println!("{}", link.map_err(|e| anyhow::anyhow!("{e}"))?);
+                    Ok(())
+                }
+                None => anyhow::bail!(
+                    "this Tracegate answers this machine only (start it with --remote to reach it from others); here, open it from its launcher"
+                ),
+            }
+        }
         Some(Command::Verify { path, heads }) => verify(&path, heads.as_deref()),
         None => desktop(data_dir, cli.desktop).await,
     }
@@ -293,7 +328,25 @@ fn open_or_explain(data_dir: &Path) -> anyhow::Result<App> {
 
 async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
     if !args.addr.ip().is_loopback() {
-        anyhow::bail!("{} is not a loopback address: Tracegate serves this machine only", args.addr);
+        anyhow::bail!(
+            "{} is not a loopback address: --addr is for this machine only; to answer other machines too, give --remote (over TLS)",
+            args.addr
+        );
+    }
+    // Other machines, only when asked: checked before anything starts.
+    let tls = match (&args.remote, &args.tls_cert, &args.tls_key) {
+        (Some(_), Some(cert), Some(key)) => Some(remote::tls_config(cert, key)?),
+        _ => None,
+    };
+    let public_hosts: Vec<String> = {
+        let mut hosts: Vec<String> = args.public_hosts.iter().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
+        if let Some(ip) = args.remote.map(|a| a.ip()).filter(|ip| !ip.is_unspecified()) {
+            hosts.push(ip.to_string());
+        }
+        hosts
+    };
+    if args.remote.is_some() && args.public_hosts.iter().all(|h| h.trim().is_empty()) {
+        anyhow::bail!("--remote needs --public-host: the name other machines reach Tracegate by");
     }
     let shell: Arc<dyn Shell> = Arc::new(BrowserShell);
     let mut app = match App::open(&data_dir) {
@@ -360,6 +413,20 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
     };
     let addr = listener.local_addr()?;
     let url = format!("http://{addr}");
+    // The address for other machines: that port or none (it does not move to another one).
+    let remote_listener = match (args.remote, tls) {
+        (Some(at), Some(tls)) => {
+            let tcp = tokio::net::TcpListener::bind(at)
+                .await
+                .map_err(|e| anyhow::anyhow!("--remote {at}: cannot listen there: {e}"))?;
+            Some(remote::listen(tcp, tls)?)
+        }
+        _ => None,
+    };
+    let remote_url = match &remote_listener {
+        Some(l) => Some(remote::url(&public_hosts[0], axum::serve::Listener::local_addr(l)?.port())),
+        None => None,
+    };
     // Touches of people's keys are taken from the desktop's own pages only, which the browser opens at localhost.
     app.set_web_origin(&owner::browser_base(&url));
     let token = new_token();
@@ -410,7 +477,7 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
     let workers = worker::spawn(Arc::new(Client::local(app.clone())), options, args.workers, stop.clone());
     let chats = chats(&app, &data_dir, &args)?;
     let mounted = vec![("/chat", tracegate_chat::routes::router(chats.clone()))];
-    let router = http::router(app.clone(), HttpOptions { static_dir, token: token.clone(), mounted });
+    let router = http::router_with_remote(app.clone(), HttpOptions { static_dir, token: token.clone(), mounted }, &public_hosts);
     owner::write_owner_info(
         &data_dir,
         &OwnerInfo {
@@ -419,10 +486,17 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
             token: token.clone(),
             workspace_id: app.workspace_id.clone(),
             started_at: tracegate::db::now(),
+            remote_url: remote_url.clone(),
         },
     )?;
     let advertised = Advertised(data_dir.clone());
     tracing::info!("Tracegate runs the workspace in {} at {url} (API /api, MCP /mcp)", data_dir.display());
+    if let Some(remote_url) = &remote_url {
+        tracing::warn!(
+            "Tracegate also answers other machines at {remote_url} (over TLS, as {}): whoever has the access token of this run can do there what you can do here, run commands as you included. A browser there signs in with `tracegate sign-in-link`. Touches of people's keys are made on this machine only.",
+            public_hosts.join(", ")
+        );
+    }
     // Shows the UI signed in: a fresh one-time link each time.
     let open: tray::Open = {
         let (shell, data_dir) = (shell.clone(), data_dir.clone());
@@ -450,12 +524,17 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
         tokio::task::spawn_blocking(move || open());
     }
     let (asked, was_asked) = tokio::sync::oneshot::channel::<()>();
-    let stopped = async move {
+    let (stop_serving, serving) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
         tokio::select! {
             _ = shutdown_signal() => {}
             _ = quit.notified() => tracing::info!("stopped from the tray"),
         }
         let _ = asked.send(());
+        let _ = stop_serving.send(true);
+    });
+    let until_stopped = |mut serving: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = serving.wait_for(|stop| *stop).await;
     };
     // Asked to stop, it finishes what it is answering. A connection that stays open beyond that
     // (a stream someone listens on) does not keep it alive for long.
@@ -466,8 +545,18 @@ async fn desktop(data_dir: PathBuf, args: DesktopArgs) -> anyhow::Result<()> {
             std::future::pending::<()>().await;
         }
     };
+    let local = axum::serve(listener, router.clone()).with_graceful_shutdown(until_stopped(serving.clone()));
+    let others = async {
+        match remote_listener {
+            Some(l) => {
+                let marked = router.layer(axum::Extension(http::RemoteAccess { hosts: Arc::new(public_hosts.clone()) }));
+                axum::serve(l, marked).with_graceful_shutdown(until_stopped(serving.clone())).await
+            }
+            None => Ok(()),
+        }
+    };
     tokio::select! {
-        served = axum::serve(listener, router).with_graceful_shutdown(stopped) => served?,
+        served = async { tokio::try_join!(std::future::IntoFuture::into_future(local), others) } => { served?; }
         _ = patience => tracing::info!("connections still open after 3 seconds were dropped"),
     }
     chats.close_all();

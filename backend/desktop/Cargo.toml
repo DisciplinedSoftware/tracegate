@@ -25,6 +25,9 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+# TLS for the address other machines reach (`--remote`), with ring as its cryptography.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 
 # The tray icon of `tracegate --tray`: the StatusNotifierItem protocol, spoken over D-Bus without any system library.
 [target.'cfg(target_os = "linux")'.dependencies]

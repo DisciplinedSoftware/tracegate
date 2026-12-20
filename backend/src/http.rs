@@ -2,9 +2,11 @@
 //! the registry; the only hand-written routes are the two browser conveniences for documents
 //! (multipart upload, raw download) and the service endpoints (health, sign-in).
 //!
-//! It listens on a loopback address only and answers only callers that present the access
-//! token of this run: programs in an `Authorization: Bearer` header, the browser in a cookie it
-//! gets from a one-time sign-in link the desktop opens.
+//! It listens on a loopback address, and answers only callers that present the access token of
+//! this run: programs in an `Authorization: Bearer` header, the browser in a cookie it gets from a
+//! one-time sign-in link the desktop opens. Only when the desktop is told to (`--remote`) does it
+//! also answer other machines, on an address of its own and over TLS only: requests there carry
+//! [`RemoteAccess`], must name one of its public host names, and get a `Secure` cookie.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,6 +38,31 @@ pub struct HttpOptions {
 
 pub const LOCAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
+/// Marks a request that came in on the address for other machines (`--remote`), over TLS: the
+/// host names it may be addressed to there, and nothing else (a guard against DNS rebinding).
+#[derive(Clone, Debug)]
+pub struct RemoteAccess {
+    pub hosts: Arc<Vec<String>>,
+}
+
+impl RemoteAccess {
+    fn allows(&self, host: &str) -> bool {
+        self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host) || h.eq_ignore_ascii_case(host_name(host)))
+    }
+}
+
+/// On the address for other machines, every request (the UI's files and MCP too) must be addressed
+/// to one of its public host names.
+async fn remote_host_guard(request: Request, next: Next) -> Response {
+    if let Some(remote) = request.extensions().get::<RemoteAccess>() {
+        let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        if !remote.allows(host) {
+            return AppError::Forbidden(format!("host '{host}' is not one this Tracegate answers to")).into_response();
+        }
+    }
+    next.run(request).await
+}
+
 fn host_name(host: &str) -> &str {
     match host.strip_prefix('[') {
         Some(rest) => rest.split(']').next().unwrap_or(rest),
@@ -49,8 +76,12 @@ async fn guard(request: Request, next: Next) -> Response {
     let headers = request.headers();
     let text = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
     let host = text(header::HOST).unwrap_or_default();
-    if !LOCAL_HOSTS.iter().any(|a| *a == host || *a == host_name(host)) {
-        return AppError::Forbidden(format!("host '{host}' is not allowed: Tracegate answers on this machine only"))
+    let allowed = match request.extensions().get::<RemoteAccess>() {
+        Some(remote) => remote.allows(host),
+        None => LOCAL_HOSTS.iter().any(|a| *a == host || *a == host_name(host)),
+    };
+    if !allowed {
+        return AppError::Forbidden(format!("host '{host}' is not allowed: it is not an address this Tracegate answers on"))
             .into_response();
     }
     if !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
@@ -100,9 +131,11 @@ struct Sessions {
 /// How long a sign-in link works, once.
 const TICKET_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
 
-fn session_cookie(token: &str) -> Option<HeaderValue> {
+fn session_cookie(token: &str, remote: bool) -> Option<HeaderValue> {
     // No Max-Age: the token changes with every run of the desktop, so the cookie ends with the browser session.
-    HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/")).ok()
+    // From another machine, over TLS: the browser sends it over TLS only.
+    let secure = if remote { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{secure}")).ok()
 }
 
 /// The API and MCP answer only callers that present the token of this run.
@@ -116,12 +149,16 @@ async fn authenticate(State(sessions): State<Arc<Sessions>>, request: Request, n
     next.run(request).await
 }
 
-async fn session(State(sessions): State<Arc<Sessions>>, Json(body): Json<Value>) -> Response {
+async fn session(
+    State(sessions): State<Arc<Sessions>>,
+    remote: Option<axum::Extension<RemoteAccess>>,
+    Json(body): Json<Value>,
+) -> Response {
     let given = body["token"].as_str().unwrap_or_default();
     if !same_secret(given, &sessions.token) {
         return AppError::Unauthorized("that is not the access token".into()).into_response();
     }
-    match session_cookie(&sessions.token) {
+    match session_cookie(&sessions.token, remote.is_some()) {
         Some(value) => ([(header::SET_COOKIE, value)], Json(json!({ "ok": true }))).into_response(),
         None => AppError::Internal("the access token cannot be stored in a cookie".into()).into_response(),
     }
@@ -138,10 +175,14 @@ async fn ticket(State(sessions): State<Arc<Sessions>>) -> Response {
 }
 
 /// Opens a sign-in link: the ticket is used up, the browser gets the session cookie and the UI.
-async fn open_session(State(sessions): State<Arc<Sessions>>, Query(query): Query<HashMap<String, String>>) -> Response {
+async fn open_session(
+    State(sessions): State<Arc<Sessions>>,
+    remote: Option<axum::Extension<RemoteAccess>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let given = query.get("ticket").map(String::as_str).unwrap_or_default();
     let issued = sessions.tickets.lock().unwrap_or_else(|e| e.into_inner()).remove(given);
-    match (issued, session_cookie(&sessions.token)) {
+    match (issued, session_cookie(&sessions.token, remote.is_some())) {
         (Some(at), Some(cookie)) if at.elapsed() < TICKET_LIFETIME => {
             (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, HeaderValue::from_static("/"))])
                 .into_response()
@@ -246,6 +287,12 @@ pub fn health() -> tracegate_types::Health {
 }
 
 pub fn router(app: Arc<App>, options: HttpOptions) -> Router {
+    router_with_remote(app, options, &[])
+}
+
+/// The router, also for an address other machines reach (`--remote`): `remote_hosts` are the host
+/// names it may be addressed to there. The requests that come in there carry [`RemoteAccess`].
+pub fn router_with_remote(app: Arc<App>, options: HttpOptions, remote_hosts: &[String]) -> Router {
     assert!(options.token.len() >= 16, "the access token is too short");
     let sessions = Arc::new(Sessions { token: options.token.clone(), tickets: Default::default() });
     let mut api: Router<Arc<App>> = Router::new()
@@ -281,13 +328,16 @@ pub fn router(app: Arc<App>, options: HttpOptions) -> Router {
         .layer(DefaultBodyLimit::max(MAX_DOCUMENT_BYTES * 3 / 2))
         .layer(middleware::from_fn(guard));
 
-    let mut router = Router::new()
-        .nest("/api", api)
-        .with_state(app.clone())
-        .nest_service("/mcp", crate::mcp::http_service(app, LOCAL_HOSTS.iter().map(|h| h.to_string()).collect()));
+    let mut router = Router::new().nest("/api", api).with_state(app.clone()).nest_service(
+        "/mcp",
+        crate::mcp::http_service(app, LOCAL_HOSTS.iter().map(|h| h.to_string()).chain(remote_hosts.iter().cloned()).collect()),
+    );
     if let Some(dir) = options.static_dir {
         let index = dir.join("index.html");
         router = router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
     }
-    router.layer(middleware::from_fn_with_state(sessions, authenticate)).layer(tower_http::trace::TraceLayer::new_for_http())
+    router
+        .layer(middleware::from_fn_with_state(sessions, authenticate))
+        .layer(middleware::from_fn(remote_host_guard))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
 }

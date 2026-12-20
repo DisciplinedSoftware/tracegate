@@ -201,6 +201,10 @@ fn a_touch_holds_for_its_one_request_on_the_desktop_s_page_by_a_present_person()
     let mut with = input.clone();
     with["step_up"] = touch_for(&alice, &asked(&app, "person_key_add", &input), "http://localhost:9999");
     assert!(fails(&app, "person_key_add", with).contains("another page"));
+    // Signed on the desktop's address for other machines (--remote): keys are touched here only.
+    let mut with = input.clone();
+    with["step_up"] = touch_for(&alice, &asked(&app, "person_key_add", &input), "https://tracegate.test:8443");
+    assert!(fails(&app, "person_key_add", with).contains("another page"));
     // A signature that is not the key's.
     let mut with = input.clone();
     let asked_now = asked(&app, "person_key_add", &input);

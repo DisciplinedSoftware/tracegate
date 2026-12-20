@@ -30,9 +30,14 @@ impl Drop for Running {
 }
 
 fn start(dir: &Path) -> (Running, Value) {
+    start_with(dir, &[])
+}
+
+fn start_with(dir: &Path, extra: &[&str]) -> (Running, Value) {
     let child = Command::new(BIN)
         .args(["--no-open", "--workers", "1", "--addr", "127.0.0.1:0", "--data-dir"])
         .arg(dir)
+        .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -122,6 +127,7 @@ fn the_desktop_owns_its_workspace_alone_and_leaves_nothing_running() {
     assert_eq!(opened.status().as_u16(), 303);
     let cookie = opened.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "{cookie}");
+    assert!(!cookie.contains("Secure"), "on this machine, over HTTP: {cookie}");
     let session = cookie.split(';').next().unwrap().to_string();
     assert_eq!(status_of(a.get(format!("{base}/api/projects")).header("cookie", &session).call()), 200);
     assert_eq!(status_of(a.get(&link).call()), 401, "a sign-in link works once");
@@ -210,4 +216,122 @@ fn the_desktop_listens_on_loopback_only() {
     let out = Command::new(BIN).args(["--no-open", "--addr", "0.0.0.0:0", "--data-dir"]).arg(&dir.0).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a loopback address"));
+}
+
+/// A certificate for `tracegate.test` and 127.0.0.1, made by openssl for this test only (its key is
+/// in the test's scratch folder, gone with it). None where openssl is not installed.
+fn test_certificate(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(dir).unwrap();
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let made = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=tracegate.test",
+        ])
+        .args(["-addext", "subjectAltName=DNS:tracegate.test,IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE"])
+        .args(["-addext", "keyUsage=digitalSignature", "-addext", "extendedKeyUsage=serverAuth", "-keyout"])
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    made.success().then_some((cert, key))
+}
+
+#[test]
+fn other_machines_are_answered_only_when_asked_over_tls_and_at_the_names_given() {
+    let dir = scratch();
+    // Not without TLS and a name: refused before anything starts.
+    let out = Command::new(BIN).args(["--no-open", "--remote", "127.0.0.1:0", "--data-dir"]).arg(&dir.0).output().unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("--tls-cert") && said.contains("--public-host"), "{said}");
+    // Not from the environment either: only the command line turns it on.
+    let out = Command::new(BIN)
+        .args(["--no-open", "--data-dir"])
+        .arg(&dir.0)
+        .env("TRACEGATE_REMOTE", "0.0.0.0:0")
+        .args(["openapi"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // A default run answers this machine only, and says no address for others.
+    let (running, info) = start(&dir.0);
+    assert!(info.get("remote_url").is_none(), "{info}");
+    let link = Command::new(BIN).args(["sign-in-link", "--data-dir"]).arg(&dir.0).output().unwrap();
+    assert!(!link.status.success());
+    assert!(String::from_utf8_lossy(&link.stderr).contains("answers this machine only"));
+    drop(running);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let Some((cert, key)) = test_certificate(&dir.0.join("tls")) else {
+        eprintln!("SKIPPED the TLS part: openssl is not installed");
+        return;
+    };
+    let data = dir.0.join("remote");
+    let (cert_arg, key_arg) = (cert.to_str().unwrap(), key.to_str().unwrap());
+    let (_running, info) = start_with(
+        &data,
+        &["--remote", "127.0.0.1:0", "--public-host", "tracegate.test", "--tls-cert", cert_arg, "--tls-key", key_arg],
+    );
+    let remote_url = info["remote_url"].as_str().unwrap().to_string();
+    assert!(remote_url.starts_with("https://tracegate.test:"), "{remote_url}");
+    let port = remote_url.rsplit(':').next().unwrap().to_string();
+    let token = info["token"].as_str().unwrap().to_string();
+    assert!(info["url"].as_str().unwrap().starts_with("http://127.0.0.1:"), "programs here keep the loopback address");
+    // A client that trusts the certificate, reaching it at its address (also a name it answers to).
+    let pem = std::fs::read(&cert).unwrap();
+    let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(&pem)
+        .filter_map(|item| match item.unwrap() {
+            ureq::tls::PemItem::Certificate(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::new_with_certs(&certs)).build();
+    let a: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).tls_config(tls).build().into();
+    let base = format!("https://127.0.0.1:{port}");
+    let health = a.get(format!("{base}/api/health")).call();
+    assert_eq!(health.as_ref().map(|r| r.status().as_u16()).map_err(|e| e.to_string()), Ok(200));
+    // The token is needed there as here.
+    assert_eq!(status_of(a.get(format!("{base}/api/projects")).call()), 401);
+    let bearer = format!("Bearer {token}");
+    assert_eq!(status_of(a.get(format!("{base}/api/projects")).header("authorization", &bearer).call()), 200);
+    // Addressed to another name: refused, the UI's files and MCP included.
+    for path in ["/api/projects", "/mcp", "/"] {
+        let other = a.get(format!("{base}{path}")).header("authorization", &bearer).header("host", "rebound.example").call();
+        assert_eq!(status_of(other), 403, "{path}");
+    }
+    // Nor as this machine's names, which are for its own address.
+    let local_name = a.get(format!("{base}/api/projects")).header("authorization", &bearer).header("host", "localhost").call();
+    assert_eq!(status_of(local_name), 403);
+    // Plain HTTP there gets no answer.
+    assert_eq!(status_of(agent().get(format!("http://127.0.0.1:{port}/api/health")).call()), 0);
+    // A browser there signs in with a one-time link, and gets a cookie sent over TLS only.
+    let link = Command::new(BIN).args(["sign-in-link", "--data-dir"]).arg(&data).output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let link = String::from_utf8_lossy(&link.stdout).trim().to_string();
+    assert!(link.starts_with(&format!("{remote_url}/api/session/open?ticket=")), "{link}");
+    let ticket = link.split_once("?").unwrap().1;
+    let opened = a.get(format!("{base}/api/session/open?{ticket}")).call().unwrap();
+    assert_eq!(opened.status().as_u16(), 303);
+    let cookie = opened.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+    assert!(cookie.contains("Secure") && cookie.contains("HttpOnly"), "{cookie}");
+    assert_eq!(status_of(a.get(format!("{base}/api/session/open?{ticket}")).call()), 401, "once");
+    // The address of this machine is as it was: localhost names only.
+    let local = info["url"].as_str().unwrap();
+    let here =
+        agent().get(format!("{local}/api/projects")).header("authorization", &bearer).header("host", "tracegate.test").call();
+    assert_eq!(status_of(here), 403);
 }
