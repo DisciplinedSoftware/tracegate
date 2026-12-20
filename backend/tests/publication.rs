@@ -159,7 +159,10 @@ fn viewer_heads(svc: &Service, link_address: &str, project: &str) -> Vec<tracega
 }
 
 fn memory_secrets() {
-    secrets::use_store(Arc::new(secrets::MemoryStore::default()));
+    // One store for the whole test binary: it is global, and tests run side by side (each keeps its
+    // credential under its own service's address).
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| secrets::use_store(Arc::new(secrets::MemoryStore::default())));
 }
 
 const PROCESS: &str = r#"

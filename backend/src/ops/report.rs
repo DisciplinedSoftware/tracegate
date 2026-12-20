@@ -405,7 +405,8 @@ fn report_dependencies(ctx: &Ctx, input: DependenciesInput) -> Result<Value> {
                     need("program", interpreter, &program, by(&node.id, &node.label(), "runs a script"));
                 }
                 let dir = run.dir.trim();
-                if !dir.is_empty() && !dir.contains("${") && std::path::Path::new(dir).is_absolute() {
+                // From a root: on Windows, `/x` (the current drive's root) is not "absolute" but is still a place here.
+                if !dir.is_empty() && !dir.contains("${") && std::path::Path::new(dir).has_root() {
                     need("directory", dir.to_string(), &directory, by(&node.id, &node.label(), "runs its command there"));
                 }
             }

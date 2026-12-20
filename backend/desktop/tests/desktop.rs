@@ -34,13 +34,15 @@ fn start(dir: &Path) -> (Running, Value) {
 }
 
 fn start_with(dir: &Path, extra: &[&str]) -> (Running, Value) {
+    // What it says goes beside its folder (inside, the folder would no longer be empty).
+    let said = dir.with_extension("stderr");
     let child = Command::new(BIN)
         .args(["--no-open", "--workers", "1", "--addr", "127.0.0.1:0", "--data-dir"])
         .arg(dir)
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&said).unwrap())
         .spawn()
         .unwrap();
     let running = Running(child);
@@ -51,7 +53,7 @@ fn start_with(dir: &Path, extra: &[&str]) -> (Running, Value) {
         {
             return (running, info);
         }
-        assert!(Instant::now() < until, "the desktop did not start");
+        assert!(Instant::now() < until, "the desktop did not start: {}", std::fs::read_to_string(&said).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -218,35 +220,20 @@ fn the_desktop_listens_on_loopback_only() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a loopback address"));
 }
 
-/// A certificate for `tracegate.test` and 127.0.0.1, made by openssl for this test only (its key is
-/// in the test's scratch folder, gone with it). None where openssl is not installed.
-fn test_certificate(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+/// A certificate for `tracegate.test` and 127.0.0.1, made for this test only (its key is in the
+/// test's scratch folder, gone with it).
+fn test_certificate(dir: &Path) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(dir).unwrap();
-    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
-    let made = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-days",
-            "2",
-            "-subj",
-            "/CN=tracegate.test",
-        ])
-        .args(["-addext", "subjectAltName=DNS:tracegate.test,IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE"])
-        .args(["-addext", "keyUsage=digitalSignature", "-addext", "extendedKeyUsage=serverAuth", "-keyout"])
-        .arg(&key)
-        .arg("-out")
-        .arg(&cert)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    made.success().then_some((cert, key))
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["tracegate.test".to_string(), "127.0.0.1".to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let cert = params.self_signed(&key).unwrap();
+    let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    (cert_path, key_path)
 }
 
 #[test]
@@ -275,10 +262,7 @@ fn other_machines_are_answered_only_when_asked_over_tls_and_at_the_names_given()
     drop(running);
     std::thread::sleep(Duration::from_millis(300));
 
-    let Some((cert, key)) = test_certificate(&dir.0.join("tls")) else {
-        eprintln!("SKIPPED the TLS part: openssl is not installed");
-        return;
-    };
+    let (cert, key) = test_certificate(&dir.0.join("tls"));
     let data = dir.0.join("remote");
     let (cert_arg, key_arg) = (cert.to_str().unwrap(), key.to_str().unwrap());
     let (_running, info) = start_with(

@@ -116,7 +116,10 @@ fn numbers(report: &Value) -> Value {
 
 #[test]
 fn a_campaign_is_counted_once_the_same_locally_and_published() {
-    secrets::use_store(Arc::new(secrets::MemoryStore::default()));
+    // One store for the whole test binary: it is global, and tests run side by side (each keeps its
+    // credential under its own service's address).
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| secrets::use_store(Arc::new(secrets::MemoryStore::default())));
     let dir = std::env::temp_dir().join(format!("tg-campaign-{}", uuid::Uuid::new_v4().simple()));
     let app = App::open(&dir).unwrap();
     let project = run(&app, "project_create", json!({ "name": "Campaigns" }))["id"].as_str().unwrap().to_string();

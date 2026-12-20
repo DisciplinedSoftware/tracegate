@@ -97,7 +97,10 @@ fn close(app: &App, item: &str, node: &str) {
 
 #[test]
 fn a_nested_process_round_trips_runs_pinned_and_is_read_one_scope_at_a_time() {
-    secrets::use_store(Arc::new(secrets::MemoryStore::default()));
+    // One store for the whole test binary: it is global, and tests run side by side (each keeps its
+    // credential under its own service's address).
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| secrets::use_store(Arc::new(secrets::MemoryStore::default())));
     let dir = std::env::temp_dir().join(format!("tg-nested-{}", uuid::Uuid::new_v4().simple()));
     let app = App::open(&dir).unwrap();
     let project = run(&app, "project_create", json!({ "name": "Nested" }))["id"].as_str().unwrap().to_string();

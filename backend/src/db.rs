@@ -836,9 +836,13 @@ fn refuse_foreign(dir: &Path) -> anyhow::Result<()> {
 
 /// Writes a file so that a reader sees either nothing or all of it.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::File::open(&temporary)?.sync_all()?;
+    // Flushed through the handle that wrote it: Windows refuses to flush a file opened to read.
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&temporary, path)
 }
 
