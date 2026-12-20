@@ -40,7 +40,7 @@ For frontend development, run `tracegate --no-open` and start `npm run dev` in `
 
 | Command | What it does |
 | --- | --- |
-| `tracegate` | The desktop: owns the workspace, runs its commands with `--workers N` workers (default 2) for the pools named with `--pool` (default `default`), serves the REST API under `/api`, MCP at `/mcp` and the UI at `/` (`--ui DIR`, default `ui` beside the program, or in `Tracegate.app`'s `Resources`), and opens the UI in the browser (not with `--no-open`). Started while it already runs the workspace, it only opens the UI of the one that runs; while the app runs it, the app shows its window. The tray icon is the app's (`--tray` is no longer used: it is taken and ignored, with a warning). |
+| `tracegate` | The desktop: owns the workspace, runs its commands with `--workers N` workers (default 2) for every pool, or only the pools named with `--pool`, serves the REST API under `/api`, MCP at `/mcp` and the UI at `/` (`--ui DIR`, default `ui` beside the program, or in `Tracegate.app`'s `Resources`), and opens the UI in the browser (not with `--no-open`). Started while it already runs the workspace, it only opens the UI of the one that runs; while the app runs it, the app shows its window. The tray icon is the app's (`--tray` is no longer used: it is taken and ignored, with a warning). |
 | `tracegate-app` | The app: the same desktop, in a window of its own, with a tray icon (see *The app* above). `--hidden` starts it in the tray only |
 | `tracegate mcp` | MCP on stdin/stdout, for clients that start their server themselves: it attaches to the desktop that runs the workspace, and refuses when none does |
 | `tracegate seed` | Adds the example templates when they are missing (while the desktop is stopped) |
@@ -602,7 +602,7 @@ Two more elements can create the item. A receive task with `instantiate: true` a
 
 Tracegate runs where you are. The desktop program owns its workspace (one owner at a time: a second start on the same workspace only opens the first one's UI), and only its own workers run commands, on this machine, as you. Nothing else can take a job: the operations workers use (`job_claim`, `job_heartbeat`, `job_complete`, `job_fail`) are internal, offered neither over REST nor over MCP. Timers, waits and messages are kept in the workspace and go on when the desktop is started again, also after it was stopped for longer than they had to wait.
 
-Pools still say which work runs where: the desktop's workers serve the pools named with `--pool` (`*` for all), and a job for a pool nobody serves waits, which the status report shows. `GET /api/workers` reports per pool how many jobs are queued and running and how many workers are online.
+Pools still say which work runs where: the desktop's workers serve every pool unless Tracegate is started with `--pool` (repeatable; `*` for all), and a job for a pool nobody serves waits, which the status report shows and says how to fix. `GET /api/workers` reports per pool how many jobs are queued and running and how many workers are online.
 
 **What this machine lacks.** `report_dependencies` (`GET /api/reports/dependencies`) lists what the processes need from this machine and whether it is there: the interpreters of scripts and scripted conditions, looked up on the PATH the workers have; the directories commands are written to run in; the pools their actions use, served by this desktop's workers or not. Templates and archived projects are left out. The status page says what is missing, and which processes need it, before an item gets there.
 

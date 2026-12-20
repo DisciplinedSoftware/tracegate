@@ -45,7 +45,8 @@ SHARE_PID=$!
 
 # A secret the desktop holds, named like one: the checks before publication find it wherever it is.
 export E2E_SAMPLE_SECRET="lantern-quiet-orchard-$RANDOM"
-ARGS=(--data-dir "$WORK/data" --addr "127.0.0.1:$PORT" --ui "$ROOT/frontend/dist" --workers 1 --no-open
+# Only the pool "default": the checks also see jobs of a pool nobody serves wait (by default every pool is served).
+ARGS=(--data-dir "$WORK/data" --addr "127.0.0.1:$PORT" --ui "$ROOT/frontend/dist" --workers 1 --pool default --no-open
       --copilot "$ROOT/e2e/fake-copilot.mjs")
 # How a check that crashes the desktop starts it again (desktop.mjs): the same program and arguments.
 export E2E_BIN="$BIN" E2E_DATA_DIR="$WORK/data"

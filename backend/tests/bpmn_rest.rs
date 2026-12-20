@@ -746,7 +746,7 @@ fn a_gate_with_conditions_in_a_scripting_language_asks_a_worker() {
     assert_eq!(names(&waiting["tracking"]["current"]), ["How big?"]);
     let said = waiting["tracking"]["problems"].to_string();
     assert!(
-        said.contains("No worker is online") && !said.contains("cannot decide"),
+        said.contains("No worker of this desktop is running") && !said.contains("cannot decide"),
         "it waits for a worker like any command: {said}"
     );
     // Another look does not ask twice.

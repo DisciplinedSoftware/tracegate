@@ -385,7 +385,7 @@ fn report_dependencies(ctx: &Ctx, input: DependenciesInput) -> Result<Value> {
         if serves(name) {
             (true, String::new())
         } else {
-            (false, "no worker of this desktop serves it (start Tracegate with --pool for it)".to_string())
+            (false, "no worker of this desktop serves it: Tracegate was started with --pool for other pools only, or with --workers 0 (start it again without them: it then serves every pool)".to_string())
         }
     };
     for process in db::list_processes(ctx.tx, Some("process"), input.project_id.as_deref())? {

@@ -458,7 +458,11 @@ fn engine_hands_out_jobs_and_decides_gates() {
     assert_eq!(created["tracking"]["actions"][0]["performer"], "worker");
     assert_eq!(created["tracking"]["actions"][0]["job"]["status"], "queued");
     // No worker has shown up yet, and the item says so instead of just sitting there.
-    assert!(created["tracking"]["problems"][0].as_str().unwrap().contains("No worker is online for the pool 'default'"));
+    assert!(created["tracking"]["problems"][0].as_str().unwrap().contains("No worker of this desktop is running, so the pool 'default'"));
+    // Workers that serve other pools only: the item says how the desktop was started.
+    assert!(run(&app, "job_claim", json!({ "worker": "elsewhere", "pools": ["farm"] }))["job"].is_null());
+    let said = item(&app, &id)["tracking"]["problems"][0].as_str().unwrap().to_string();
+    assert!(said.contains("No worker of this desktop serves the pool 'default'") && said.contains("--pool"), "{said}");
 
     let job = claim(&app, "w1");
     assert!(item(&app, &id)["tracking"]["problems"].as_array().unwrap().is_empty(), "a worker is there now");

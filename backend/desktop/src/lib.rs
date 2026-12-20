@@ -102,7 +102,8 @@ pub struct DesktopArgs {
     /// the current user.
     #[arg(long, default_value_t = 2)]
     pub workers: usize,
-    /// Pools the workers serve. Repeatable. Default: `default`. `*` serves every pool.
+    /// Pools the workers serve. Repeatable. Default: every pool (`*`): the desktop runs all the
+    /// workspace's commands. Name pools only to leave the others' jobs waiting.
     #[arg(long = "pool")]
     pub pools: Vec<String>,
     /// Where each command gets its scratch directory. Default: <data-dir>/work.
@@ -362,7 +363,7 @@ pub async fn desktop(data_dir: PathBuf, args: DesktopArgs, host: Host) -> anyhow
     };
     let options = WorkerOptions {
         name: "desktop".into(),
-        pools: if args.pools.is_empty() { vec!["default".into()] } else { args.pools.clone() },
+        pools: if args.pools.is_empty() { vec!["*".into()] } else { args.pools.clone() },
         workdir: args.workdir.clone().unwrap_or_else(|| data_dir.join("work")),
         poll: Duration::from_millis(500),
         lease_seconds: 60.0,

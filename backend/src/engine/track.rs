@@ -269,10 +269,19 @@ pub fn tracking(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Tracking> {
         }
         let taken = served.iter().flatten().any(|pools| pools.iter().any(|p| p == "*" || *p == job.pool));
         if !taken {
-            let problem = format!(
-                "No worker is online for the pool '{}'. Start one (tracegate worker --pool {}), or close the state by hand.",
-                job.pool, job.pool
-            );
+            // The desktop's own workers are the only ones: either it runs none, or it was told
+            // to serve other pools only.
+            let problem = if served.iter().flatten().next().is_none() {
+                format!(
+                    "No worker of this desktop is running, so the pool '{}' is not served: Tracegate was started with --workers 0. Start it again without that option, or close the state by hand.",
+                    job.pool
+                )
+            } else {
+                format!(
+                    "No worker of this desktop serves the pool '{}': Tracegate was started with --pool for other pools only. Start it again without --pool (it then serves every pool) or with --pool {} too, or close the state by hand.",
+                    job.pool, job.pool
+                )
+            };
             tracking.problems.push(format!("{}: {problem}", action.node_name));
             action.problem = Some(problem);
         }

@@ -175,8 +175,8 @@ function WorkersPanel({ data }: { data: Workers }) {
       <section className="workers-panel quiet">
         <h2>Workers</h2>
         <p className="muted small">
-          No worker is connected. Actions with a command wait until one is: run the server with <code>--workers 1</code>, or start{" "}
-          <code>tracegate worker --server …</code> on the machine that should run the commands.
+          No worker has asked for work yet. The commands of actions run on this computer, by Tracegate&rsquo;s own workers (every pool,
+          unless Tracegate was started with <code>--pool</code>); none run when it was started with <code>--workers 0</code>.
         </p>
       </section>
     );
@@ -188,13 +188,15 @@ function WorkersPanel({ data }: { data: Workers }) {
       </h2>
       {online.length === 0 && (
         <p className="hint danger small">
-          <Icon name="warn" size={13} /> No worker is online{queued > 0 ? `: ${queued} queued job${queued > 1 ? "s" : ""} will not run until one connects` : ""}.
+          <Icon name="warn" size={13} /> No worker of Tracegate is running{queued > 0 ? `: ${queued} queued job${queued > 1 ? "s" : ""} will not run until Tracegate is started with workers (not with --workers 0)` : ""}.
         </p>
       )}
       {online.length > 0 &&
         unserved.map((p) => (
           <p key={p.pool} className="hint danger small">
-            <Icon name="warn" size={13} /> {p.queued} job{p.queued > 1 ? "s are" : " is"} queued for pool <code>{p.pool}</code>, which no online worker serves.
+            <Icon name="warn" size={13} /> {p.queued} job{p.queued > 1 ? "s are" : " is"} queued for pool <code>{p.pool}</code>, which no worker serves: Tracegate was started with{" "}
+            <code>--pool</code> for other pools only. Start it again without <code>--pool</code> (it then serves every pool), or with{" "}
+            <code>--pool {p.pool}</code> too.
           </p>
         ))}
       <div className="workers-grid">
@@ -215,7 +217,7 @@ function WorkersPanel({ data }: { data: Workers }) {
             <li key={w.name} className={w.online ? "online" : "offline"} title={`${w.host || "unknown host"} · version ${w.version || "?"} · last seen ${ago(w.last_seen_at)}`}>
               <span className="dot" />
               <span className="strong">{w.name}</span>
-              <span className="muted">{w.pools.join(", ")}</span>
+              <span className="muted">{w.pools.includes("*") ? "every pool" : w.pools.join(", ")}</span>
               <span className="muted">{w.online ? (w.running.length ? `running ${w.running.map((r) => r.node_name).join(", ")}` : "idle") : `offline, last seen ${ago(w.last_seen_at)}`}</span>
             </li>
           ))}

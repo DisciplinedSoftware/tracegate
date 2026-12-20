@@ -1,8 +1,8 @@
 //! Execution: the jobs the engine hands out and the workers that run them.
 //!
-//! A worker is any program that calls `job_claim`, does the work, and reports
-//! with `job_complete` or `job_fail`. `tracegate worker` is one; `tracegate
-//! serve --workers N` runs the same loop inside the server.
+//! A worker calls `job_claim`, does the work, and reports with `job_complete` or `job_fail`.
+//! The only workers are the desktop's own (`--workers N`, every pool unless `--pool` names
+//! some): these operations are not offered outside it.
 
 use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;

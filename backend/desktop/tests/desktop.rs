@@ -399,3 +399,40 @@ fn a_second_start_asks_the_running_desktop_to_show_itself() {
     let _ = std::fs::remove_dir_all(&bin);
     let _ = std::fs::remove_file(&noted);
 }
+
+/// The workers that asked for work lately, as the desktop at `info` lists them.
+fn workers_of(info: &Value) -> Vec<Value> {
+    let (base, token) = (info["url"].as_str().unwrap(), info["token"].as_str().unwrap());
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed: Value = agent()
+            .get(format!("{base}/api/workers"))
+            .header("authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        let workers = listed["workers"].as_array().cloned().unwrap_or_default();
+        if !workers.is_empty() {
+            return workers;
+        }
+        assert!(Instant::now() < until, "no worker asked for work: {listed}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn the_desktops_workers_serve_every_pool_unless_told_otherwise() {
+    let dir = scratch();
+    let (running, info) = start(&dir.0);
+    let workers = workers_of(&info);
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    assert_eq!(workers[0]["pools"], json!(["*"]), "by default the desktop runs the commands of every pool");
+    assert_eq!(workers[0]["online"], true);
+    drop(running);
+
+    let dir = scratch();
+    let (_running, info) = start_with(&dir.0, &["--pool", "default", "--pool", "build"]);
+    assert_eq!(workers_of(&info)[0]["pools"], json!(["default", "build"]), "--pool names the only pools served");
+}
