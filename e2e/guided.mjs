@@ -2,7 +2,7 @@
 // example starts a run and opens it; a step tells what to do and cannot be closed before what it
 // asks for is handed in; a gate shows what an earlier step handed in and asks for its own. A run
 // that waits for a person shows no pause or stop; one that waits at a timer is paused, resumed
-// and stopped for good, from its page, its row of the Items tab and its process's card. Run asks
+// and stopped for good, from its page, its row of the Runs tab and its process's card. Run asks
 // for the variables a process reads, and the editor shows what a step asks for.
 //   node --import ./auth.mjs guided.mjs
 import { chromium } from "playwright-core";
@@ -36,7 +36,7 @@ assert.deepEqual(proc.warnings ?? [], []);
 
 const browser = await chromium.launch({ channel: process.env.E2E_BROWSER_CHANNEL ?? "chrome", headless: true });
 const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
-await signIn(context);
+await signIn(context, { allSettings: false });
 const page = await context.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -119,7 +119,7 @@ assert.equal(view.variables.files_mapped.evidence[0].role, "mapping_review");
 
 // Where the runs are listed, a run that waits for a person has no controls either.
 await page.goto(`${base}/processes/${proc.id}`);
-await page.getByRole("tab", { name: /^Items \(/ }).click();
+await page.getByRole("tab", { name: /^Runs \(/ }).click();
 const manual = page.getByRole("row", { name: /Run 1/ });
 await manual.getByRole("link", { name: "Step by step" }).waitFor();
 assert.equal(await manual.getByRole("button").count(), 0, "no controls on a run that waits for a person");
@@ -162,10 +162,10 @@ await page.getByRole("link", { name: "Details" }).click();
 await page.waitForURL(/\/items\//);
 await page.getByRole("heading", { name: "Stopped" }).waitFor();
 
-// The Items tab: such a run is paused and resumed from its row, and opens step by step from there.
+// The Runs tab: such a run is paused and resumed from its row, and opens step by step from there.
 const second = await ok("POST", "/items", { process_id: timed.id, name: "Second run" });
 await page.goto(`${base}/processes/${timed.id}`);
-await page.getByRole("tab", { name: /^Items \(/ }).click();
+await page.getByRole("tab", { name: /^Runs \(/ }).click();
 const row = page.getByRole("row", { name: /Second run/ });
 await row.getByRole("button", { name: "Pause Second run" }).click();
 await row.getByText("Paused").waitFor();
@@ -242,26 +242,73 @@ await card.getByRole("button", { name: "Done" }).click();
 await page.getByRole("heading", { name: "Finished" }).waitFor();
 await page.getByRole("button", { name: "Run it again" }).waitFor();
 
-// The editor shows what a step asks for, and takes one more.
+// The editor: clicking a step opens its panel, which leads with what to do and what is asked of
+// the person; the settings few steps need are folded away.
 await page.goto(`${base}/processes/${proc.id}`);
 await page.locator(".tg-node", { hasText: "Take the inventory" }).first().click();
-const fields = page.locator(".props .ask-fields");
+const panel = page.locator(".props");
+assert.match(await panel.locator(".field", { hasText: "What to do" }).locator("textarea").inputValue(), /List every source file/);
+assert.equal(await panel.locator(".more-settings").getAttribute("open"), null, "the other settings are folded away");
+assert.equal(await panel.locator(".field", { hasText: "Kind" }).isVisible(), false);
+const fields = panel.locator(".ask-fields");
 await fields.scrollIntoViewIfNeeded();
-assert.equal(await fields.getByLabel("Artifact 1 name").inputValue(), "file_map");
-await fields.getByRole("button", { name: "Ask for an artifact" }).click();
-await fields.getByLabel("Artifact 2 name").fill("Dependency Graph");
-assert.equal(await fields.getByLabel("Artifact 2 name").inputValue(), "dependency_graph", "a name is brought to an artifact name");
-await fields.getByLabel("Artifact 2 description").fill("The dependencies between the files");
+assert.equal(await fields.getByLabel("Ask 1 name").inputValue(), "file_map");
+assert.equal(await fields.getByLabel("Ask 1 kind").inputValue(), "artifact");
+// One more artifact, a box to tick and a short answer.
+await fields.getByRole("button", { name: "a file or a link" }).click();
+await fields.getByLabel("Ask 2 name").fill("Dependency Graph");
+assert.equal(await fields.getByLabel("Ask 2 name").inputValue(), "dependency_graph", "a name is brought to an artifact name");
+await fields.getByLabel("Ask 2 description").fill("The dependencies between the files");
+await fields.getByRole("button", { name: "a box to tick" }).click();
+await fields.getByLabel("Ask 3 description").fill("Every file is in the list");
+await fields.getByRole("button", { name: "a short answer" }).click();
+await fields.getByLabel("Ask 4 description").fill("How many files?");
 await fields.screenshot({ path: `${shots}/guided-editor.png` });
 const asked = async () => (await ok("GET", `/processes/${proc.id}`)).graph.nodes.find((n) => n.id === "inventory").data.asks;
-for (let i = 0; i < 100 && (await asked()).length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+for (let i = 0; i < 100 && (await asked()).length < 4; i++) await new Promise((r) => setTimeout(r, 100));
 assert.deepEqual(await asked(), [
   { name: "file_map", description: "The list of source files with their target modules" },
   { name: "dependency_graph", description: "The dependencies between the files" },
+  { name: "every_file_is_in_the_list", type: "confirm", description: "Every file is in the list" },
+  { name: "how_many_files", type: "text", description: "How many files?" },
 ]);
-// A later step can be shown it.
+// A later step can be shown the artifact, not the tick or the answer.
 await page.locator(".tg-node", { hasText: "Port the code" }).first().click();
 await page.locator(".props .ask-uses").getByText("dependency_graph").waitFor();
+assert.equal(await page.locator(".props .ask-uses").getByText("every_file_is_in_the_list").count(), 0);
+// The folded settings open, and stay open.
+await page.locator(".props .more-settings > summary").click();
+await page.locator(".props .field", { hasText: "Kind" }).waitFor();
+await page.locator(".tg-node", { hasText: "All files mapped?" }).first().click();
+await page.locator(".props .field", { hasText: "Kind" }).waitFor();
+await page.locator(".props").getByText(/A person decides here: each outgoing flow is a button/).waitFor();
+
+// A new run of the edited process: the step asks for the tick and the answer with its artifacts,
+// in the panel beside the diagram, and cannot be closed before.
+const third = await ok("POST", "/items", { process_id: proc.id, name: "Third run" });
+await page.goto(`${base}/runs/${third.id}`);
+await page.locator(".canvas-wrap .tg-node", { hasText: "Take the inventory" }).first().waitFor();
+card = step("Take the inventory");
+await card.getByLabel("File for file_map").setInputFiles(`${work}/file-map.md`);
+await card.getByLabel("File for dependency_graph").setInputFiles(`${work}/golden.txt`);
+await card.getByRole("link", { name: "golden.txt" }).waitFor();
+const finish = card.getByRole("button", { name: "Done" });
+assert.equal(await finish.isDisabled(), true, "the box is not ticked");
+await card.getByText("Tick what is asked first.").waitFor();
+await card.getByLabel("Every file is in the list").check();
+await card.getByText(/Answer first: How many files\?/).waitFor();
+await card.getByLabel("How many files?").fill("2");
+await page.screenshot({ path: `${shots}/guided-run.png` });
+await finish.click();
+await step("All files mapped?").waitFor();
+assert.deepEqual((await ok("GET", `/items/${third.id}`)).variables.inventory.answers, { every_file_is_in_the_list: true, how_many_files: "2" });
+// A step clicked on the diagram shows in the panel: one that is done, with what was handed in there.
+await page.locator(".canvas-wrap .tg-node", { hasText: "Take the inventory" }).first().click();
+const info = page.getByRole("complementary", { name: "The step" });
+await info.getByText(/Done in this run/).waitFor();
+await info.locator(".step-uses").getByRole("link", { name: "file-map.md" }).waitFor();
+await info.getByRole("button", { name: /Back to what is to do now/ }).click();
+await step("All files mapped?").waitFor();
 
 assert.deepEqual(errors, []);
 await browser.close();

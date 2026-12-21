@@ -1,6 +1,6 @@
-# A port followed step by step, by hand: every action says what to do, every gate asks for the
-# artifact its decision rests on, and what one step hands in is shown to the later steps that
-# use it. Nothing here runs a command. Press Run on a process made from this template.
+# A port followed step by step, by hand: every action says what to do, every gate asks for what
+# its decision rests on (an artifact to hand in, a box to tick, a short answer), and what one
+# step hands in is shown to the later steps that use it. Nothing here runs a command. Press Run on a process made from this template.
 #
 # This is the first stage of a process that will be automated: when a step gets a command
 # (`run`), the artifact it asked a person for becomes the evidence of that name in the
@@ -60,6 +60,7 @@ nodes:
     data:
       uses: [golden_outputs, commit]
       asks:
+        - { name: same_inputs, type: confirm, description: "The port was run on the same inputs as the original" }
         - { name: comparison_report, description: "The comparison of the port's outputs with the reference outputs" }
   - id: approved
     kind: bpmn:exclusiveGateway
@@ -69,7 +70,9 @@ nodes:
     data:
       uses: [comparison_report, commit]
       asks:
-        - { name: sign_off, description: "The owner's approval: a signed note, or a link to it" }
+        - { name: report_read, type: confirm, description: "I read the comparison report" }
+        - { name: approved_by, type: text, description: "Who approves or sends back?" }
+        - { name: sign_off, description: "A signed note, or a link to it, if there is one", required: false }
   - id: accepted
     kind: bpmn:endEvent
     name: Port accepted

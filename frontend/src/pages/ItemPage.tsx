@@ -807,7 +807,8 @@ function ActionCard(props: {
   const result = (ok: boolean): Variables => ({ [a.node_id]: { ok, manual: true, actor } });
   const tone = a.problem ? "problem" : a.action;
   // What the step asks a person to hand in and has not been given yet: closing is refused until then.
-  const missing = (a.asks ?? []).filter((k) => k.required && k.documents.length === 0).map((k) => k.name);
+  // Artifacts not handed in yet, and what is ticked or answered with the close (on the run's page).
+  const missing = (a.asks ?? []).filter((k) => k.required && ((k.type ?? "artifact") !== "artifact" || k.documents.length === 0)).map((k) => k.name);
 
   return (
     <div className={`action-card ${tone}`}>
@@ -835,7 +836,7 @@ function ActionCard(props: {
       {(a.asks ?? []).length > 0 && (
         <WaitsFor icon={<Icon name="upload" size={14} />} tone={missing.length > 0 ? "warn" : undefined}>
           {missing.length > 0 ? `Asks for ${missing.join(", ")} before it is closed` : `What it asks for (${(a.asks ?? []).map((k) => k.name).join(", ")}) is handed in`}:{" "}
-          <Link to={`/runs/${item.id}`}>{missing.length > 0 ? "hand it in step by step" : "see it step by step"}</Link>.
+          <Link to={`/runs/${item.id}`}>{missing.length > 0 ? "give it on the run's page" : "see it on the run's page"}</Link>.
         </WaitsFor>
       )}
       {a.action === "close" && command?.status === "queued" && (

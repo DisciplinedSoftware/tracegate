@@ -187,12 +187,12 @@ await page.waitForSelector(".save-saved");
 assert.equal((await api(`/processes/${auto.id}`)).resolved.prepare.performer, "worker");
 
 // --- execution: register an item with a variable; the engine runs it to the manual action
-await page.getByRole("tab", { name: /Items/ }).click();
-await page.getByLabel("Item name").fill("ui-auto-1");
+await page.getByRole("tab", { name: /Runs/ }).click();
+await page.getByLabel("Run name").fill("ui-auto-1");
 await page.getByRole("button", { name: "Add a variable" }).click();
 await page.getByLabel("Variable name").fill("owner");
 await page.getByLabel("Variable value").fill("ui");
-await page.getByRole("button", { name: "Register item" }).click();
+await page.getByRole("button", { name: "Start a run" }).click();
 await page.getByRole("link", { name: "ui-auto-1" }).click();
 await page.waitForSelector(".tg-node");
 // The example loops once through a 3 s timer before it reaches the manual action.

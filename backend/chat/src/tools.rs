@@ -69,12 +69,15 @@ pub fn briefing() -> String {
          of commands, values people set; conditions read them.\n\n\
          The pages of the desktop. Status: where every item of the chosen project is, and what needs attention. \
          Processes: the processes of the chosen project, and the ways to create one. Templates: the templates of the \
-         workspace. The page of a process: its diagram, where it is edited, its code, its items, a report and its \
+         workspace. The page of a process: its diagram, where it is edited, its code, its runs (the Runs tab), a report and its \
          audit log; the page of a template has the diagram and the code. The page of an item: the item on the diagram \
          of its process, where it is now and what can be done next, its variables, its history and its timeline. \
-         A run of a process is an item going through it: Run on a process starts one and opens it step by step \
-         (what is to do now, what each step asks to be handed in, what was handed in before), with Pause, Resume \
-         and Stop for the whole run. \
+         A run of a process is an item going through it (the pages say run, the tools and the files say item: the \
+         same thing): Run on a process starts one and opens it on its diagram, with the step that is to do now in \
+         the panel beside it (what to do, what the step asks to be handed in, ticked or answered, what was handed \
+         in before); a step clicked on the diagram shows there. Pause, Resume and Stop are for the whole run, and \
+         show while something of it goes by itself. In the editor, clicking a step opens its panel: what to do, \
+         what is asked of the person, and under More settings the rest. \
          Decisions: the DMN files whose decisions a business-rule task can name. Campaigns: the campaign reports of \
          the chosen project. Sharing: whether the chosen project is published to the optional sharing service. Bypass: \
          who may let an item past a mandatory step, and who approves. What these two pages settle is the person's \

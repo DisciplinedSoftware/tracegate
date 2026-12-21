@@ -50,8 +50,11 @@ export async function startAgain(previousPid) {
   assert.fail("the desktop did not start again");
 }
 
-/** Signs a browser context in, as opening Tracegate from its launcher does. */
-export async function signIn(context) {
+/** Signs a browser context in, as opening Tracegate from its launcher does. The editor's panel
+ * shows every setting of a step, as someone who opened "More settings" once has it, unless
+ * `allSettings` is false (the panel as it is the first time). */
+export async function signIn(context, { allSettings = true } = {}) {
+  if (allSettings) await context.addInitScript(() => localStorage.setItem("tracegate.moreSettings", "open"));
   const response = await fetch(`${base}/api/session/ticket`, { method: "POST" });
   assert.equal(response.status, 200);
   const { ticket } = await response.json();

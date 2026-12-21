@@ -183,7 +183,7 @@ export function OpenRuns({ processId, open, most = 3 }: { processId: string; ope
           <RunControls run={run} automated={run.automated === true} labels={false} />
         </li>
       ))}
-      {runs.length > most && <li className="muted small">and {runs.length - most} more on the Items tab</li>}
+      {runs.length > most && <li className="muted small">and {runs.length - most} more on the Runs tab</li>}
     </ul>
   );
 }

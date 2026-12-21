@@ -828,11 +828,28 @@ ul.plain { padding-left: 18px; margin: 4px 0; }
 .step-why { margin-left: 4px; }
 .run-trace summary { cursor: pointer; font-weight: 600; font-size: 13.5px; }
 .run-trace ol { margin: 8px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
-.ask-edit { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 8px; align-items: center; margin-bottom: 10px; }
-.ask-edit > input:nth-of-type(2) { grid-column: 1 / -1; grid-row: 2; }
-.ask-edit small { grid-column: 1 / -1; }
+.ask-edit { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 8px; align-items: center; margin-bottom: 10px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.ask-edit > input, .ask-edit small { grid-column: 1 / -1; }
+.ask-edit > select { min-width: 0; }
+.ask-add { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.more-settings { border-top: 1px solid var(--border); margin: 10px 0; padding-top: 8px; }
+.more-settings > summary { cursor: pointer; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; margin-bottom: 10px; }
+.decided-by { margin: 0 0 10px; }
 .ask-uses { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-top: 8px; font-size: 12.5px; }
 .ask-uses .field-label { font-weight: 550; flex: 1 1 100%; }
 .open-runs { list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
 .open-runs li { display: flex; align-items: center; gap: 8px; }
 .open-runs li > a { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* A run on its diagram, with the step beside it. */
+.run-workspace .run-note { margin: 8px 16px 0; }
+.side.run-side { width: 460px; }
+.run-side .props { display: flex; flex-direction: column; gap: 14px; }
+.run-side .step-card { padding: 12px 13px; }
+.step-card.info { border-left-color: var(--border-strong); }
+.step-card ul.plain { list-style: disc; padding-left: 18px; gap: 3px; }
+.step-confirms { display: flex; flex-direction: column; gap: 6px; }
+.check.confirm { display: flex; gap: 8px; align-items: flex-start; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 13.5px; cursor: pointer; }
+.check.confirm.there { border-color: var(--ok); }
+.check.confirm input { margin-top: 3px; }
+.step-questions .field { margin-bottom: 0; }

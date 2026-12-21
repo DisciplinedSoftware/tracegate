@@ -67,12 +67,12 @@ await api(`/processes/${intake[0].id}`, {
   body: JSON.stringify({ graph: { nodes: [{ id: "start", kind: "bpmn:startEvent", name: "Received" }], edges: [] } }),
 });
 await page.reload();
-await page.getByRole("tab", { name: /Items/ }).click();
+await page.getByRole("tab", { name: /Runs/ }).click();
 page.once("dialog", (d) => d.accept("Spring run"));
 await page.getByLabel("Campaign").selectOption("+");
 await page.waitForFunction(() => document.querySelector("select[aria-label=Campaign] option:checked")?.textContent === "Spring run");
-await page.getByLabel("Item name").fill("mesh-1");
-await page.getByRole("button", { name: "Register item" }).click();
+await page.getByLabel("Run name").fill("mesh-1");
+await page.getByRole("button", { name: "Start a run" }).click();
 await page.getByRole("link", { name: "mesh-1" }).waitFor();
 const [campaign] = await api(`/projects/${made.id}/campaigns`).then((r) => r.campaigns);
 assert.equal(campaign.name, "Spring run");

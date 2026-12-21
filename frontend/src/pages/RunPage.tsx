@@ -1,8 +1,9 @@
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
-import { api, type ArtifactDoc, type AskedArtifact, type AvailableAction, type ItemView, type Target } from "../api";
+import { api, type ArtifactDoc, type AskedArtifact, type AvailableAction, type GNode, type ItemView, type Process, type Target } from "../api";
 import { PlayButton, RunControls } from "../components/RunControls";
+import { Canvas, type Selection } from "../diagram/Canvas";
 import { ErrorBox, Icon, ItemPill, Spinner, ago, dateTime, until, useActor } from "../util";
 
 /** Where a document opens from: its content kept by Tracegate, or the link it is. */
@@ -119,23 +120,44 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
   const { item, action: a, actor } = props;
   const [note, setNote] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
+  const [answers, setAnswers] = useState<Record<string, boolean | string>>({});
   const who = actor || undefined;
   const start = useMutation({ mutationFn: () => api.stateStart(item.id, a.visit_id, who), onSuccess: props.onDone });
   const close = useMutation({
-    mutationFn: (outcomes: string[]) => api.stateClose(item.id, a.visit_id, outcomes, who, note.trim() || undefined),
+    mutationFn: (outcomes: string[]) => api.stateClose(item.id, a.visit_id, outcomes, who, note.trim() || undefined, undefined, given()),
     onSuccess: props.onDone,
   });
   const paused = !!item.paused;
   const busy = start.isPending || close.isPending;
-  const asks = a.asks ?? [];
+  const all = a.asks ?? [];
+  // What is handed in (files and links), what is ticked, and what is typed.
+  const asks = all.filter((k) => (k.type ?? "artifact") === "artifact");
+  const confirms = all.filter((k) => k.type === "confirm");
+  const questions = all.filter((k) => k.type === "text");
   const uses = a.uses ?? [];
   const missing = asks.filter((k) => k.required && k.documents.length === 0).map((k) => k.name);
+  const unticked = confirms.filter((k) => k.required && answers[k.name] !== true).length;
+  const unanswered = questions.filter((k) => k.required && String(answers[k.name] ?? "").trim() === "").map((k) => k.description || k.name);
+  const given = (): Record<string, boolean | string> | undefined => {
+    const out: Record<string, boolean | string> = {};
+    for (const k of confirms) if (answers[k.name] === true) out[k.name] = true;
+    for (const k of questions) if (String(answers[k.name] ?? "").trim() !== "") out[k.name] = String(answers[k.name]).trim();
+    return Object.keys(out).length ? out : undefined;
+  };
   const mine = a.performer === "person" && !a.problem;
   const gate = a.choose !== "none";
   // Anything a person can settle here is a plain manual step; the rest is settled on the details page.
   const needsDetails = !!a.problem || (a.steps ?? []).length > 0 || (a.performer === "person" && !!a.job);
-  const blocked = paused || busy || missing.length > 0;
-  const why = paused ? "The run is paused" : missing.length > 0 ? `Hand in ${missing.join(", ")} first` : undefined;
+  const blocked = paused || busy || missing.length > 0 || unticked > 0 || unanswered.length > 0;
+  const why = paused
+    ? "The run is paused"
+    : missing.length > 0
+      ? `Hand in ${missing.join(", ")} first`
+      : unticked > 0
+        ? "Tick what is asked first"
+        : unanswered.length > 0
+          ? `Answer first: ${unanswered.join(", ")}`
+          : undefined;
   const label = (o: AvailableAction["outcomes"][number]) => o.name || `to ${o.target_name}`;
 
   return (
@@ -184,6 +206,33 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
               <AskRow key={k.name} itemId={item.id} visitId={a.visit_id} ask={k} actor={actor} disabled={paused} onChanged={props.onChanged} />
             ))}
           </ul>
+        </div>
+      )}
+      {mine && a.action === "close" && !needsDetails && confirms.length > 0 && (
+        <div className="step-confirms">
+          <h4>{gate ? "Before you decide, confirm" : "Confirm"}</h4>
+          {confirms.map((k) => (
+            <label key={k.name} className={`check confirm ${answers[k.name] === true ? "there" : ""}`}>
+              <input type="checkbox" checked={answers[k.name] === true} disabled={paused} onChange={(e) => setAnswers((v) => ({ ...v, [k.name]: e.target.checked }))} />
+              <span>
+                {k.description || k.name}
+                {!k.required && <span className="muted small"> (optional)</span>}
+              </span>
+            </label>
+          ))}
+        </div>
+      )}
+      {mine && a.action === "close" && !needsDetails && questions.length > 0 && (
+        <div className="step-questions">
+          {questions.map((k) => (
+            <label key={k.name} className="field">
+              <span>
+                {k.description || k.name}
+                {!k.required && <span className="muted small"> (optional)</span>}
+              </span>
+              <input value={String(answers[k.name] ?? "")} disabled={paused} aria-label={k.description || k.name} onChange={(e) => setAnswers((v) => ({ ...v, [k.name]: e.target.value }))} />
+            </label>
+          ))}
         </div>
       )}
       {mine && a.action === "start" && (
@@ -235,47 +284,118 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
   );
 }
 
-/** A run, step by step: what is to do now, what it asks for, and play, pause and stop for the whole.
- * The item's own page has everything else (the diagram, variables, jobs, checks). */
+/** A step of the diagram that is not open in this run: what it is, and what this run left there. */
+function StepInfo({ item, node, process }: { item: ItemView; node: GNode; process: Process }) {
+  const track = item.tracking.nodes[node.id];
+  const asks = Array.isArray(node.data?.asks) ? (node.data?.asks as { name: string; type?: string; description?: string; required?: boolean }[]) : [];
+  const handed = (item.artifacts ?? []).filter((d) => d.node_id === node.id);
+  const performer = process.resolved[node.id]?.performer;
+  const state = !track
+    ? item.status === "completed"
+      ? "This run did not come here."
+      : "This run has not reached it yet."
+    : track.status === "visited"
+      ? `Done in this run${track.visits > 1 ? `, ${track.visits} times` : ""}${track.last_closed_at ? `, last ${ago(track.last_closed_at)}` : ""}.`
+      : track.status === "waiting"
+        ? "The run waits here for its other paths."
+        : "The run is here.";
+  const kinds: Record<string, string> = { artifact: "a file or a link", confirm: "a statement to confirm", text: "a short answer" };
+  return (
+    <article className="step-card waiting info" aria-label={`Step ${node.name || node.id}`}>
+      <header>
+        <span className="step-kind">{track?.status === "visited" ? "Done" : track ? "Under way" : "Not reached"}</span>
+        <h3>{node.name || node.id}</h3>
+      </header>
+      {node.description && <p className="step-text">{node.description}</p>}
+      <p className="step-wait muted">{state}</p>
+      {performer && performer !== "person" && <p className="muted small">It is not a person's: {performer === "worker" ? "a command runs it" : `it is done by ${performer === "engine" ? "Tracegate" : `a${/^[aeiou]/.test(performer) ? "n" : ""} ${performer}`}`}.</p>}
+      {asks.length > 0 && (
+        <div className="step-asks">
+          <h4>It asks for</h4>
+          <ul className="plain">
+            {asks.map((k) => (
+              <li key={k.name}>
+                <strong>{k.description || k.name}</strong> <span className="muted small">{kinds[k.type ?? "artifact"] ?? k.type}{k.required === false ? ", optional" : ""}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {handed.length > 0 && (
+        <div className="step-uses">
+          <h4>Handed in here</h4>
+          <ul>
+            {handed.map((d) => (
+              <li key={d.id}>
+                <strong>{d.ask}</strong> <ArtifactLink doc={d} /> <span className="muted small">{ago(d.created_at)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <p className="muted small">
+        <Link to={`/processes/${item.process.id}`}>Edit this step in the process</Link>
+      </p>
+    </article>
+  );
+}
+
+/** A run on its diagram: where it is, and beside it the step that is to do now, with what it
+ * tells the person, what it asks for and its buttons. A step clicked on the diagram shows in the
+ * same panel. Pause, resume and stop act on the whole run, while something of it goes by itself.
+ * The item's own page (Details) has everything else: variables, jobs, checks, the full history. */
 export function RunPage() {
   const { itemId = "" } = useParams();
   const client = useQueryClient();
   const [actor] = useActor();
+  const meta = useQuery({ queryKey: ["meta"], queryFn: api.meta, staleTime: Infinity });
   const item = useQuery({
     queryKey: ["item", itemId],
     queryFn: () => api.item(itemId),
     refetchInterval: (query) => (query.state.data?.status === "completed" ? false : 2_000),
   });
+  const processId = item.data?.process_id;
+  const process = useQuery({ queryKey: ["process", processId], queryFn: () => api.process(processId!), enabled: !!processId });
   const history = useQuery({
     queryKey: ["history", itemId, item.data?.updated_at],
     queryFn: () => api.itemHistory(itemId),
     enabled: !!item.data,
   });
+  const [selection, setSelection] = useState<Selection | null>(null);
   const refresh = () => {
     void client.invalidateQueries({ queryKey: ["item", itemId] });
     for (const key of ["history", "items", "overview", "documents"]) void client.invalidateQueries({ queryKey: [key] });
   };
   const done = (view: ItemView) => {
     client.setQueryData(["item", itemId], view);
+    // The run moved on: the panel follows it to what is to do next.
+    setSelection(null);
     refresh();
   };
   const rename = useMutation({ mutationFn: (name: string) => api.itemUpdate(itemId, { name, actor: actor || undefined }), onSuccess: done });
 
-  if (item.error) {
+  const error = item.error ?? process.error ?? meta.error;
+  if (error) {
     return (
       <div className="page">
-        <ErrorBox error={item.error} />
+        <ErrorBox error={error} />
         <Link to="/processes">Back to processes</Link>
       </div>
     );
   }
-  if (!item.data) return <div className="page muted">Loading…</div>;
+  if (!item.data || !process.data || !meta.data) return <div className="page muted">Loading…</div>;
   const it = item.data;
   const t = it.tracking;
-  const actions = t.actions;
+  // A pinned run goes by its own snapshot of the diagram.
+  const shown: Process = it.snapshot ? { ...process.data, graph: it.snapshot.graph } : process.data;
   const ended = it.status === "completed";
   const artifacts = it.artifacts ?? [];
   const closed = (history.data?.events ?? []).filter((e) => e.kind === "closed");
+  // The step picked on the diagram; without one, the panel shows everything that is to do now.
+  const picked = selection?.type === "node" ? shown.graph.nodes.find((n) => n.id === selection.id) : undefined;
+  const here = picked ? t.actions.filter((a) => a.node_id === picked.id) : [];
+  const actions = picked && here.length > 0 ? here : t.actions;
+  const only = t.actions.length === 1 ? t.actions[0].node_id : undefined;
   const title = ended
     ? it.outcome === "stopped"
       ? "Stopped"
@@ -288,11 +408,11 @@ export function RunPage() {
       ? "Paused"
       : it.status === "not_started"
         ? "Not started"
-        : "Now";
+        : "To do now";
 
   return (
-    <div className="page run-page">
-      <div className="run-head">
+    <div className="workspace run-workspace">
+      <div className="workspace-head">
         <div className="title-row">
           <Link to={`/processes/${it.process.id}`} className="crumb">
             {it.process.name}
@@ -311,16 +431,16 @@ export function RunPage() {
             <Icon name="note" size={14} />
           </button>
           <ItemPill status={it.status} outcome={it.outcome} paused={it.paused} />
+          <span className="muted small" title={`${t.progress.visited} of ${t.progress.total} steps passed`}>
+            {t.progress.percent}%
+          </span>
         </div>
         <div className="head-actions">
           <RunControls run={it} automated={it.tracking.automated === true} onChanged={done} />
-          <Link className="btn small" to={`/items/${it.id}`} title="The diagram, variables, jobs, checks and the full history of this run">
+          <Link className="btn small" to={`/items/${it.id}`} title="Variables, jobs, checks and the full history of this run">
             Details
           </Link>
         </div>
-      </div>
-      <div className="run-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={t.progress.percent} title={`${t.progress.visited} of ${t.progress.total} steps passed`}>
-        <span style={{ width: `${t.progress.percent}%` }} />
       </div>
       <ErrorBox error={rename.error} />
       {it.paused && (
@@ -333,68 +453,103 @@ export function RunPage() {
         </div>
       )}
 
-      <section className="run-now" aria-label="What is to do now">
-        <h2>{title}</h2>
-        {it.status === "not_started" && <p className="muted">This run is registered but has not started. Press Start.</p>}
-        {ended && (
-          <div className="run-ended">
-            <p>
-              {it.outcome === "stopped"
-                ? `Stopped ${dateTime(it.completed_at)}. What was open was cancelled; nothing it left open counts as done.`
-                : it.outcome === "cancelled"
-                  ? `Ended ${dateTime(it.completed_at)}: the step that called this run was interrupted.`
-                  : it.outcome?.startsWith("error:")
-                    ? `Ended ${dateTime(it.completed_at)} in an error (${it.outcome.slice(6) || "no code"}) that nothing caught.`
-                    : `Finished ${dateTime(it.completed_at)}.`}
-            </p>
-            <PlayButton processId={it.process.id} label="Run it again" />
+      <div className="split">
+        <div className="canvas-wrap">
+          <Canvas
+            graph={shown.graph}
+            meta={meta.data}
+            resolved={process.data.resolved}
+            mode="track"
+            reworkEdges={process.data.rework_edges}
+            tracking={t}
+            attachments={it.attachments}
+            selection={selection ?? (only ? { type: "node", id: only } : null)}
+            onSelect={setSelection}
+          />
+        </div>
+        <aside className="side run-side" aria-label="The step">
+          <div className="props">
+            {picked && here.length === 0 ? (
+              <>
+                <StepInfo item={it} node={picked} process={shown} />
+                {t.actions.length > 0 && (
+                  <button className="link" onClick={() => setSelection(null)}>
+                    Back to what is to do now ({t.actions.map((a) => a.node_name).join(", ")})
+                  </button>
+                )}
+              </>
+            ) : (
+              <section className="run-now" aria-label="What is to do now">
+                <h2>{title}</h2>
+                {it.status === "not_started" && <p className="muted">This run is registered but has not started. Press Start.</p>}
+                {ended && (
+                  <div className="run-ended">
+                    <p>
+                      {it.outcome === "stopped"
+                        ? `Stopped ${dateTime(it.completed_at)}. What was open was cancelled; nothing it left open counts as done.`
+                        : it.outcome === "cancelled"
+                          ? `Ended ${dateTime(it.completed_at)}: the step that called this run was interrupted.`
+                          : it.outcome?.startsWith("error:")
+                            ? `Ended ${dateTime(it.completed_at)} in an error (${it.outcome.slice(6) || "no code"}) that nothing caught.`
+                            : `Finished ${dateTime(it.completed_at)}.`}
+                    </p>
+                    <PlayButton processId={it.process.id} label="Run it again" />
+                  </div>
+                )}
+                {it.status === "in_progress" && t.actions.length === 0 && t.waiting.length === 0 && t.inside.length === 0 && <p className="muted">Nothing is open right now.</p>}
+                {actions.map((a) => (
+                  <StepCard key={a.visit_id} item={it} action={a} actor={actor} onDone={done} onChanged={refresh} />
+                ))}
+                {picked && here.length > 0 && t.actions.length > here.length && (
+                  <button className="link" onClick={() => setSelection(null)}>
+                    Show everything that is to do now
+                  </button>
+                )}
+                {t.waiting.length > 0 && <p className="muted small">Waiting at a join: {[...new Set(t.waiting.map((w) => w.node_name))].join(", ")} (goes on when the other paths arrive).</p>}
+                {t.problems.length > 0 && t.actions.every((a) => !a.problem) && (
+                  <p className="step-problem" role="alert">
+                    <Icon name="warn" size={14} /> {t.problems[0]} <Link to={`/items/${it.id}`}>Open the details</Link>
+                  </p>
+                )}
+              </section>
+            )}
+
+            {artifacts.length > 0 && (
+              <section className="run-artifacts" aria-label="Artifacts of this run">
+                <h2>Handed in so far</h2>
+                <ul>
+                  {artifacts.map((d) => (
+                    <li key={d.id}>
+                      <strong>{d.ask}</strong> <ArtifactLink doc={d} />
+                      <span className="muted small">
+                        {" "}
+                        at {d.node_name ?? "a step"}, {ago(d.created_at)}
+                        {d.author ? `, by ${d.author}` : ""}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {closed.length > 0 && (
+              <details className="run-trace">
+                <summary>
+                  Done so far ({closed.length} step{closed.length === 1 ? "" : "s"})
+                </summary>
+                <ol>
+                  {closed.map((e, i) => (
+                    <li key={i}>
+                      <span className="muted small">{dateTime(e.at)}</span> {e.text}
+                      {e.actor && e.actor !== "engine" ? <span className="muted small"> · {e.actor}</span> : null}
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            )}
           </div>
-        )}
-        {it.status === "in_progress" && actions.length === 0 && t.waiting.length === 0 && t.inside.length === 0 && <p className="muted">Nothing is open right now.</p>}
-        {actions.map((a) => (
-          <StepCard key={a.visit_id} item={it} action={a} actor={actor} onDone={done} onChanged={refresh} />
-        ))}
-        {t.waiting.length > 0 && <p className="muted small">Waiting at a join: {[...new Set(t.waiting.map((w) => w.node_name))].join(", ")} (goes on when the other paths arrive).</p>}
-        {t.problems.length > 0 && actions.every((a) => !a.problem) && (
-          <p className="step-problem" role="alert">
-            <Icon name="warn" size={14} /> {t.problems[0]} <Link to={`/items/${it.id}`}>Open the details</Link>
-          </p>
-        )}
-      </section>
-
-      {artifacts.length > 0 && (
-        <section className="run-artifacts" aria-label="Artifacts of this run">
-          <h2>Handed in so far</h2>
-          <ul>
-            {artifacts.map((d) => (
-              <li key={d.id}>
-                <strong>{d.ask}</strong> <ArtifactLink doc={d} />
-                <span className="muted small">
-                  {" "}
-                  at {d.node_name ?? "a step"}, {ago(d.created_at)}
-                  {d.author ? `, by ${d.author}` : ""}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {closed.length > 0 && (
-        <details className="run-trace">
-          <summary>
-            Done so far ({closed.length} step{closed.length === 1 ? "" : "s"})
-          </summary>
-          <ol>
-            {closed.map((e, i) => (
-              <li key={i}>
-                <span className="muted small">{dateTime(e.at)}</span> {e.text}
-                {e.actor && e.actor !== "engine" ? <span className="muted small"> · {e.actor}</span> : null}
-              </li>
-            ))}
-          </ol>
-        </details>
-      )}
+        </aside>
+      </div>
     </div>
   );
 }

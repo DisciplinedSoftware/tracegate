@@ -1,5 +1,5 @@
 import { AsOfPicker, asOfNote, useAsOf } from "../execution/AsOf";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import CodeMirror from "@uiw/react-codemirror";
@@ -342,7 +342,7 @@ function Editor(props: {
     : [
         ["diagram", "Diagram"],
         ["code", "Code"],
-        ["items", `Items (${process.item_count})`],
+        ["items", `Runs (${process.item_count})`],
         ["report", "Report"],
         ["audit", "Audit log"],
       ];
@@ -781,6 +781,40 @@ function parseEnv(text: string): Record<string, string> | undefined {
 }
 
 /** Who performs an action: a person, or a worker that runs a command. */
+const MORE_KEY = "tracegate.moreSettings";
+
+/** The settings of a step that few steps need (its BPMN kind, how it starts and closes, repeats,
+ * variables of its own…): folded away for a plain task or gate, and shown as they are for the
+ * other kinds. Whether the fold is open is remembered. */
+function MoreSettings({ fold, children }: { fold: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(() => {
+    try {
+      return localStorage.getItem(MORE_KEY) === "open";
+    } catch {
+      return false;
+    }
+  });
+  if (!fold) return <>{children}</>;
+  return (
+    <details
+      className="more-settings"
+      open={open}
+      onToggle={(e) => {
+        const now = (e.target as HTMLDetailsElement).open;
+        setOpen(now);
+        try {
+          localStorage.setItem(MORE_KEY, now ? "open" : "closed");
+        } catch {
+          // Private mode: the choice lasts as long as the page.
+        }
+      }}
+    >
+      <summary>More settings</summary>
+      {children}
+    </details>
+  );
+}
+
 function RunFields({ node, onNode }: { node: GNode; onNode: (change: Partial<GNode>) => void }) {
   const run = node.run;
   const external = node.data?.external !== undefined;
@@ -958,6 +992,13 @@ function Properties(props: {
       }
       props.onGraph(g);
     };
+    const isGate = kind?.category === "gate";
+    // A step a person closes: what to do, and what is asked of them, lead the panel.
+    const byPerson = resolved ? resolved.performer === "person" : (kind?.category === "action" || isGate) && !commanded && !ownWork;
+    // A plain task or gate: the settings few steps need are folded away. Other kinds show all of
+    // theirs, since those are what makes them what they are.
+    const plainTask = isTask && ["", "manual", "user", "service"].includes(String(data.task_type ?? "")) && !ownWork;
+    const plainStep = plainTask || ["bpmn:exclusiveGateway", "bpmn:inclusiveGateway", "bpmn:parallelGateway"].includes(node.kind);
     // Attachments belong to saved nodes; a node added seconds ago may not be on the server yet.
     const savedOnServer = !!process.graph.nodes.find((n) => n.id === node.id);
     return (
@@ -969,14 +1010,31 @@ function Properties(props: {
         <Field label="Name">
           <input value={node.name ?? ""} onChange={(e) => patchNode(node.id, { name: e.target.value || undefined })} />
         </Field>
-        <Field label="Description">
-          <textarea value={node.description ?? ""} rows={3} onChange={(e) => patchNode(node.id, { description: e.target.value || undefined })} />
+        <Field
+          label={byPerson ? "What to do" : "Description"}
+          hint={byPerson ? (isGate ? "Shown to the person who decides here, above the gate's ways out." : "Shown to the person when a run reaches this step.") : undefined}
+        >
+          <textarea
+            value={node.description ?? ""}
+            rows={byPerson ? 4 : 3}
+            placeholder={byPerson ? (isGate ? "What to check before deciding" : "What the person has to do") : undefined}
+            onChange={(e) => patchNode(node.id, { description: e.target.value || undefined })}
+          />
         </Field>
-        {(resolved ? resolved.performer === "person" : (kind?.category === "action" || kind?.category === "gate") && !commanded && !ownWork) ||
-        Array.isArray(data.asks) ||
-        Array.isArray(data.uses) ? (
-          <AskFields key={`asks-${node.id}`} node={node} graph={graph} onNode={(change) => patchNode(node.id, change)} />
+        {kind?.category === "action" && !ownWork && <RunFields key={`run-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />}
+        {isGate && plainStep && (
+          <p className="muted small decided-by">
+            {resolved?.performer === "person" || !resolved
+              ? outgoing > 1
+                ? "A person decides here: each outgoing flow is a button, named after the flow (select a flow to name it or to give it a condition)."
+                : "A person passes the run on here. Draw several flows out of it to offer a choice."
+              : "Decided by the conditions on its outgoing flows. Without conditions, a person decides."}
+          </p>
+        )}
+        {byPerson || Array.isArray(data.asks) || Array.isArray(data.uses) ? (
+          <AskFields key={`asks-${node.id}`} node={node} graph={graph} gate={isGate} onNode={(change) => patchNode(node.id, change)} />
         ) : null}
+        <MoreSettings fold={plainStep}>
         <Field label="Kind">
           <select value={node.kind} disabled={boundary} title={boundary ? "A boundary event stays a boundary event; remove it and add another element instead." : undefined} onChange={(e) => changeKind(e.target.value)}>
             <optgroup label="BPMN 2.0">
@@ -1023,9 +1081,6 @@ function Properties(props: {
             <input value={String(data[key] ?? "")} onChange={(e) => setData(key, e.target.value)} />
           </Field>
         ))}
-        {kind?.category === "action" && !ownWork && (
-          <RunFields key={`run-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />
-        )}
         {kind?.category === "action" && data.triggered_by_event !== true && <RepeatFields node={node} onNode={(change) => patchNode(node.id, change)} />}
         {kind?.category === "action" && data.triggered_by_event !== true && <MappingFields key={`mapping-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />}
         {kind?.category === "action" && data.triggered_by_event !== true && !data.multi_instance && !data.loop && (
@@ -1073,6 +1128,7 @@ function Properties(props: {
             )}
           </>
         )}
+        </MoreSettings>
         <p className="muted small">
           Id <code>{node.id}</code>
         </p>
@@ -1460,7 +1516,7 @@ function ItemsTab({ process }: { process: Process }) {
         }}
       >
         <div className="inline-form">
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Item name, e.g. solver-core" aria-label="Item name" />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name of the run, e.g. solver-core" aria-label="Run name" />
           <input value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Reference (repository URL…), optional" aria-label="External reference" />
           {process.project_id && (
             <CampaignPicker
@@ -1471,7 +1527,7 @@ function ItemsTab({ process }: { process: Process }) {
             />
           )}
           <button className="btn primary" disabled={!name.trim() || create.isPending}>
-            <Icon name="plus" /> Register item
+            <Icon name="play" /> Start a run
           </button>
         </div>
         {showVariables && (

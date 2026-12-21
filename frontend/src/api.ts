@@ -727,6 +727,9 @@ export interface ArtifactDoc {
 /** One artifact a step asks for (an entry of its `asks`). */
 export interface AskedArtifact {
   name: string;
+  /** What kind of thing is asked: an artifact to hand in (default), a statement to confirm, or
+   * a short answer to type. The last two come with the close, as `answers`. */
+  type?: "artifact" | "confirm" | "text";
   description: string;
   required: boolean;
   /** Handed in for it during this stay in the step. */
@@ -1820,6 +1823,7 @@ export const api = {
     actor?: string,
     note?: string,
     variables?: Variables,
+    answers?: Record<string, boolean | string>,
   ) =>
     call<ItemView>("POST", `/items/${id}/states/close`, {
       visit_id: visitId,
@@ -1827,6 +1831,7 @@ export const api = {
       actor,
       note,
       variables,
+      answers,
     }),
   /** Fires a boundary event of an open state by hand: the item takes that event's path. */
   boundaryTake: (

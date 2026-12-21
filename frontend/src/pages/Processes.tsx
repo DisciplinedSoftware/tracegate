@@ -165,7 +165,7 @@ export function Processes({ kind }: { kind: "process" | "template" }) {
               <span>{p.node_count} elements</span>
               {!isTemplate && (
                 <>
-                  <span>{p.item_count} items</span>
+                  <span>{p.item_count} runs</span>
                   <span>{p.items_in_progress} in progress</span>
                   <span>{p.items_completed} completed</span>
                 </>

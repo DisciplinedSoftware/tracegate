@@ -21,8 +21,8 @@ cd backend && cargo run --release -- --ui ../frontend/dist --seed
 
 It opens Tracegate in the browser, signed in (see *Access*). Its workspace is in your application data: `~/.local/share/tracegate/workspace` on Linux, `~/Library/Application Support/Tracegate/workspace` on macOS, `%LOCALAPPDATA%\Tracegate\workspace` on Windows (`--data-dir` names another). Everything you create belongs to a **project**; the workspace starts with one, *First project*, and the selector at the top switches between them.
 
-- **Step by step:** under **Templates**, open *Guided port (example)*, choose **Create process from template**, and press **Run**. The run opens step by step: each step says what to do and what to hand in, a gate shows what was handed in before and asks for what its decision rests on, and **Pause**, **Resume** and **Stop** act on the whole run (see *Runs: play, pause and stop* and *Asking for artifacts*). **Details** opens the item's page, with everything else.
-- **Tracking by hand:** under **Templates**, open *Codebase port*, choose **Create process from template**, register an item on the **Items** tab and open it. Every step waits for you.
+- **Step by step:** under **Templates**, open *Guided port (example)*, choose **Create process from template**, and press **Run**. The run opens on its diagram, with the step that is to do now in the panel beside it: what to do, what to hand in, tick or answer, and its buttons; a gate shows what was handed in before and asks for what its decision rests on. Clicking a step of the diagram shows that step in the panel. In the editor, clicking a step opens the same things to fill in (see *Runs: play, pause and stop* and *Asking of the person at a step*). **Details** opens the run's other page, with everything else.
+- **Tracking by hand:** under **Templates**, open *Codebase port*, choose **Create process from template**, start a run on the **Runs** tab and open it. Every step waits for you.
 - **Execution:** do the same with *Automated checks (example)*. The item runs by itself: a command fails once, the gate sends it back, a timer waits, the second run passes, and it stops at the manual action *Sign-off* for you. The commands of that example only print and write small files.
 - **More BPMN:** *Module checks (example)* adds a script task, an action that runs once per module, a sub-process, and a manual action with two boundary events: a reminder after 10 seconds and a message that withdraws the item.
 - **The rest of BPMN:** *Change review (example)* has a script run by a worker, a decision table, an ad-hoc sub-process, a complex gate (two of three reviews), a transaction that is cancelled and undone when the item has the variable `breaks = true`, and two event sub-processes. Name the item something with "solver" in it to take the deep lane.
@@ -379,9 +379,15 @@ curl -s -X POST $API/items/<item_id>/states/close -H 'content-type: application/
      -d '{"actor":"pl","note":"Reviewed with the owner.","variables":{"review":{"approved":true}}}'
 ```
 
-### Asking for artifacts
+### Asking of the person at a step
 
-A step a person closes (a manual action, a manual gate) can ask for artifacts: named files or links the person hands in while it is open. The step's `description` is the instruction; `data.asks` lists what it asks for, and `data.uses` what it needs to see of what was handed in before:
+A step a person closes (a manual action, a manual gate) can ask things of them before it is closed. The step's `description` is the instruction (*What to do* in the editor); `data.asks` lists what it asks for, each of one `type`, and `data.uses` what it needs to see of what was handed in before:
+
+| `type` | The person | Given with |
+|---|---|---|
+| `artifact` (default) | hands in a named file or link while the step is open | `document_add` with `item_id` and `ask` |
+| `confirm` | ticks a box: the `description` is the statement confirmed | `state_close` with `answers: { <name>: true }` |
+| `text` | types a short answer to the `description` | `state_close` with `answers: { <name>: "..." }` |
 
 ```yaml
 - id: inventory
@@ -392,6 +398,8 @@ A step a person closes (a manual action, a manual gate) can ask for artifacts: n
     asks:
       - { name: file_map, description: "The list of source files with their target modules" }
       - { name: notes, description: "Anything worth knowing", required: false }
+      - { name: all_listed, type: confirm, description: "Every source file is in the list" }
+      - { name: file_count, type: text, description: "How many files?" }
 - id: files_mapped
   kind: bpmn:exclusiveGateway
   name: All files mapped?
@@ -401,16 +409,18 @@ A step a person closes (a manual action, a manual gate) can ask for artifacts: n
       - { name: mapping_review, description: "Who reviewed the map and what they found" }
 ```
 
-- **Handing in** is `document_add` with the `item_id` and `ask` (the artifact's name), a file or a link; the run's page has a button per artifact, and the editor has the fields under *Artifacts*. The document is bound to the open stay of the step that asks for that name.
-- **Closing** (`state_close`) is refused until every required artifact of the stay is there, whoever closes it: the pages, the API, MCP, the chat. Each stay asks anew, so a step reached again by a rework loop asks again. A hand-in can be taken back while its step is open, not after.
-- **What was handed in** is kept as `<node id>.evidence` (`role` the artifact's name, the document, its SHA-256 for a file), the shape a result contract leaves, and is listed on the item (`artifacts`). A step that `uses` a name is shown the latest artifact of that name, wherever it was handed in.
+- **Handing in** is `document_add` with the `item_id` and `ask` (the artifact's name), a file or a link; the run's page has a button per artifact. In the editor, clicking a step opens its panel, which leads with *What to do* and the list of what is asked (a file or a link, a box to tick, a short answer); the settings few steps need are under *More settings*. The document is bound to the open stay of the step that asks for that name.
+- **Closing** (`state_close`) is refused until every required artifact of the stay is there, every required statement is confirmed (`true`) and every required answer is given (a non-empty text of at most 4000 bytes), whoever closes it: the pages, the API, MCP, the chat. An answer to something the step does not ask is refused. Each stay asks anew, so a step reached again by a rework loop asks again. A hand-in can be taken back while its step is open, not after.
+- **What was handed in** is kept as `<node id>.evidence` (`role` the artifact's name, the document, its SHA-256 for a file), the shape a result contract leaves, and is listed on the item (`artifacts`). What was ticked and answered is kept as `<node id>.answers` (`{ all_listed: true, file_count: "12" }`), which a later condition can read, and is said in the history. A step that `uses` a name is shown the latest artifact of that name, wherever it was handed in.
 - **Later, with a command.** These steps are the first stage of a process that gets automated. When a step is given a command with a result contract (see *Results with a contract*) whose outcomes name evidence of the same roles, the steps after it go on reading `<node id>.evidence` and `uses` under the same names. A step with a command cannot have `asks` (saving it is refused): its artifacts come from its result. Commands are not yet handed the artifacts of earlier steps as files; see *Limits*.
 
-A name is lower-case letters, digits and `_`. Saving refuses `asks` on a step no person closes, a name asked twice by one step, and a `uses` of a name no step asks for and no result contract names as evidence.
+A name is lower-case letters, digits and `_`. Saving refuses `asks` on a step no person closes, a name asked twice by one step, a `confirm` without its statement, and a `uses` of a name no step asks for as an artifact and no result contract names as evidence (a tick or an answer is not an artifact).
+
+A hand-in checked by a script is not there yet: today a gate after the step decides on it, by a person or by a command of its own. See *Limits*.
 
 ### Runs: play, pause and stop
 
-A run is an item going through its process. **Run** on a process (its card and its page) registers and starts a new run and opens it step by step (`/runs/<item id>`): the open steps with their instructions, what they ask for and their buttons, what was handed in so far, and what is done. A process that reads variables asks for them first; otherwise the run starts at once, named *Run N*. The item's page (**Details**) stays the place for the diagram, variables, jobs and checks, and has the same controls, as has each row of the **Items** tab.
+A run is an item going through its process. **Run** on a process (its card and its page) registers and starts a new run and opens it (`/runs/<item id>`): the run on its diagram, and beside it the steps that are to do now with their instructions, what they ask for and their buttons, what was handed in so far, and what is done. A step clicked on the diagram shows in that panel: one that is open with its buttons, another with what it asks and what this run handed in there. A process that reads variables asks for them first; otherwise the run starts at once, named *Run N*. The run's other page (**Details**, `/items/<item id>`) stays the place for variables, jobs, checks and the full history, and has the same controls, as has each row of the **Runs** tab of the process. In the API and in files a run is an `item` (`item_create`, `item_id`): the same thing under its older name.
 
 The controls show while the run has something that goes by itself (`tracking.automated`: a command queued or running, a timer, an event or an answer awaited, a run it called that has), and on a paused run. A run whose open steps all wait for a person has nothing to pause: its steps have their own buttons, and the pages show no Pause or Stop for it (the operations take it all the same; a run nobody will finish is deleted from its page).
 
