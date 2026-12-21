@@ -3,6 +3,8 @@
 // stdin/stdout like GitHub Copilot does, and on each prompt it starts the MCP server Tracegate
 // handed it in session/new (the real `tracegate mcp --chat <conversation>`) and calls Tracegate
 // through it: it reads the processes, then creates the one the prompt names ("... called <name>").
+// It also says what Tracegate told it ahead of the person's words: that it was briefed, and what
+// the person has on screen.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -66,6 +68,9 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       const sessionId = m.params.sessionId;
       const text = m.params.prompt.map((p) => p.text ?? "").join("");
       const name = /called (.+)$/.exec(text)?.[1]?.trim();
+      if (text.startsWith("<tracegate_briefing>")) say(sessionId, "Briefed on Tracegate. ");
+      const onScreen = /^On screen: (.+?)(?: \(|\.$)/m.exec(text)?.[1];
+      if (onScreen) say(sessionId, `Looking at ${onScreen}. `);
       const mcp = startMcp();
       try {
         await mcp.ready();

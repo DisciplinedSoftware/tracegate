@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, oneshot};
 use tracegate::ops::Runner;
 
 use crate::tools;
+use crate::view::{self, View};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -68,11 +69,21 @@ pub enum Event {
     Done,
 }
 
+/// What the model is given at the start of a turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turn {
+    /// What the person said.
+    pub text: String,
+    /// What they have on screen, in words (see [`view::describe`]): given when it is not what the
+    /// model was last told in this conversation. It is for the model only, never shown as said.
+    pub view: Option<String>,
+}
+
 /// One provider's side of a conversation.
 pub trait Backend: Send + Sync {
     /// Takes what the person said and answers it, calling tools through `chat.call_tool` (or
     /// asking `chat.allowed` for changes made by the provider's own tool calls).
-    fn send<'a>(&'a self, chat: &'a ChatSession, text: String) -> BoxFuture<'a, anyhow::Result<()>>;
+    fn send<'a>(&'a self, chat: &'a ChatSession, turn: Turn) -> BoxFuture<'a, anyhow::Result<()>>;
     /// Ends the conversation: stops what the provider runs for it.
     fn close(&self) {}
 }
@@ -104,6 +115,8 @@ pub struct ChatSession {
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     allow_changes: AtomicBool,
     busy: AtomicBool,
+    /// The view the model was last told, as it was told.
+    told: Mutex<Option<String>>,
 }
 
 impl ChatSession {
@@ -118,6 +131,7 @@ impl ChatSession {
             approvals: Mutex::new(HashMap::new()),
             allow_changes: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            told: Mutex::new(None),
         }
     }
 
@@ -214,6 +228,16 @@ impl ChatSession {
         (ok, output)
     }
 
+    /// What the person has on screen, read now, when it is news to the model: nothing when the
+    /// browser named nothing, or when the model was told the very same at an earlier turn.
+    async fn look(&self, view: Option<View>) -> Option<String> {
+        let view = view?;
+        let runner = self.runner.clone();
+        // Reading operations, as the chat's own: they leave no audit record, as no reading does.
+        let seen = tokio::task::spawn_blocking(move || view::describe(runner.as_ref(), &view)).await.ok().flatten()?;
+        (self.told.lock().unwrap().as_deref() != Some(seen.as_str())).then_some(seen)
+    }
+
     fn close(&self) {
         // Pending approvals are declined: their senders are dropped.
         self.approvals.lock().unwrap().clear();
@@ -269,18 +293,28 @@ impl Chats {
         self.sessions.lock().unwrap().get(id).cloned()
     }
 
-    /// Starts a turn: what the person said goes to the model, which answers in the events.
-    /// Refused while the previous turn is still going.
-    pub fn send(&self, session: &Arc<ChatSession>, text: String) -> anyhow::Result<()> {
+    /// Starts a turn: what the person said goes to the model, which answers in the events. With
+    /// it goes what they have on screen (`view`), read at this moment; only what they said is
+    /// shown as theirs. Refused while the previous turn is still going.
+    pub fn send(&self, session: &Arc<ChatSession>, text: String, view: Option<View>) -> anyhow::Result<()> {
         if session.busy.swap(true, Ordering::SeqCst) {
             anyhow::bail!("the previous answer is not finished yet");
         }
         let session = session.clone();
         tokio::spawn(async move {
             session.emit(Event::User { text: text.clone() });
-            if let Err(e) = session.backend.send(&session, text).await {
-                tracing::warn!("chat {}: {e:#}", session.id);
-                session.emit(Event::Error { message: format!("{e:#}") });
+            let seen = session.look(view).await;
+            match session.backend.send(&session, Turn { text, view: seen.clone() }).await {
+                // A turn that failed may not have reached the model: it is told again next time.
+                Ok(()) => {
+                    if let Some(seen) = seen {
+                        *session.told.lock().unwrap() = Some(seen);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("chat {}: {e:#}", session.id);
+                    session.emit(Event::Error { message: format!("{e:#}") });
+                }
             }
             session.emit(Event::Done);
             session.busy.store(false, Ordering::SeqCst);

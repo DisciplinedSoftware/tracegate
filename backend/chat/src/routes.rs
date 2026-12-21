@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::session::{Chats, Event};
+use crate::view::View;
 
 /// Errors look like the rest of the API's: `{"error": {"code", "message"}}`.
 fn problem(status: StatusCode, message: impl Into<String>) -> Response {
@@ -95,6 +96,10 @@ async fn close(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> Respo
 #[derive(Deserialize)]
 struct Message {
     text: String,
+    /// What the person has on screen as they say it: the model is told, the conversation shows
+    /// only `text`.
+    #[serde(default)]
+    view: Option<View>,
 }
 
 async fn send(State(chats): State<Arc<Chats>>, Path(id): Path<String>, Json(body): Json<Message>) -> Response {
@@ -102,7 +107,7 @@ async fn send(State(chats): State<Arc<Chats>>, Path(id): Path<String>, Json(body
     if body.text.trim().is_empty() {
         return problem(StatusCode::BAD_REQUEST, "say something");
     }
-    match chats.send(&session, body.text) {
+    match chats.send(&session, body.text, body.view) {
         Ok(()) => (StatusCode::ACCEPTED, Json(chats.describe(&session))).into_response(),
         Err(e) => problem(StatusCode::CONFLICT, format!("{e:#}")),
     }

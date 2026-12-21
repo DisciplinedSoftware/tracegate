@@ -1,11 +1,75 @@
 // The authoring chat: Claude or GitHub Copilot, working on this workspace through Tracegate's
 // public operations. Each change it wants to make waits here for the person to allow it.
+// With each message goes what the person has on screen, so that "this process" means it.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, type ChatEvent, type ChatSession } from "./api";
+import { matchPath, useLocation } from "react-router-dom";
+import {
+  api,
+  ApiError,
+  type ChatEvent,
+  type ChatSession,
+  type ChatView,
+} from "./api";
+import { useProject } from "./project";
 
 const STORED = "tracegate.chat";
+
+/** The pages that show no single process or item, by their address: named as in the menu. */
+const PAGES: Record<string, string> = {
+  "/": "Status",
+  "/processes": "Processes",
+  "/templates": "Templates",
+  "/decisions": "Decisions",
+  "/campaigns": "Campaigns",
+  "/sharing": "Sharing",
+  "/bypass": "Bypass",
+};
+
+/** What the person has on screen, read from the address and the chosen project: `view` is sent
+ * with each message, `about` says it in words. */
+function useChatView(): { view: ChatView; about: string } {
+  const { pathname } = useLocation();
+  const { projectId, project, projects } = useProject();
+  const processId = matchPath("/processes/:id", pathname)?.params.id;
+  const itemId = matchPath("/items/:id", pathname)?.params.id;
+  // The same queries as the pages': their names come from what the page has already loaded.
+  const item = useQuery({
+    queryKey: ["item", itemId],
+    queryFn: () => api.item(itemId!),
+    enabled: !!itemId,
+  });
+  const shownProcess = processId ?? item.data?.process_id;
+  const process = useQuery({
+    queryKey: ["process", shownProcess],
+    queryFn: () => api.process(shownProcess!),
+    enabled: !!shownProcess,
+  });
+  const page = PAGES[pathname];
+
+  const view: ChatView = { project_id: projectId ?? undefined };
+  if (itemId) view.item_id = itemId;
+  else if (processId) view.process_id = processId;
+  else if (page) view.page = page;
+
+  // A process may be of another project than the chosen one; a template is of none.
+  const template = process.data?.kind === "template";
+  const owner =
+    projects.find((p) => p.id === process.data?.project_id) ?? project;
+  const parts: string[] = [];
+  if (template) parts.push("Templates");
+  else if (owner) parts.push(owner.name);
+  if (itemId) {
+    parts.push(item.data?.process.name ?? "a process");
+    parts.push(item.data?.name ?? "this item");
+  } else if (processId) {
+    parts.push(process.data?.name ?? "this process");
+  } else if (page) {
+    parts.push(page);
+  }
+  return { view, about: parts.join(" › ") };
+}
 
 function brief(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -110,6 +174,7 @@ function Conversation({
   const [text, setText] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const end = useRef<HTMLDivElement>(null);
+  const { view, about } = useChatView();
 
   useEffect(() => {
     // The stream replays the conversation from its start each time it connects.
@@ -148,7 +213,7 @@ function Conversation({
     if (!said) return;
     setProblem(null);
     try {
-      await api.chatSend(session.id, said);
+      await api.chatSend(session.id, said, view);
       setText("");
       setBusy(true);
     } catch (e) {
@@ -266,6 +331,14 @@ function Conversation({
           void send();
         }}
       >
+        {about && (
+          <div
+            className="chat-about"
+            title="What “this process”, “this item” or “here” mean to the chat: with each message it is told what this page shows"
+          >
+            About: {about}
+          </div>
+        )}
         <textarea
           aria-label="Message"
           value={text}

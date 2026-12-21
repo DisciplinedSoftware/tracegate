@@ -6,24 +6,32 @@
 //! and runs every call through the conversation: a change waits for the person's approval there,
 //! whatever Copilot itself asks, and is recorded as the chat's. Copilot's own shell, file-writing
 //! and web tools are denied.
+//!
+//! The protocol has no system prompt, and Copilot runs without custom instructions. So what it is
+//! to know of Tracegate (`tools::briefing`) comes ahead of the first thing the person says, and
+//! what the person has on screen ahead of what they say whenever it changed; what they said is
+//! always last.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use crate::session::{Backend, BoxFuture, ChatSession, Event, Provider, ProviderStatus};
+use crate::session::{Backend, BoxFuture, ChatSession, Event, Provider, ProviderStatus, Turn};
 use crate::tools;
 
 /// The name Copilot knows Tracegate's MCP server by.
 pub const SERVER: &str = "tracegate";
 const PROTOCOL_VERSION: u64 = 1;
+/// The briefing is told between these two lines.
+pub const BRIEFING_OPEN: &str = "<tracegate_briefing>";
+pub const BRIEFING_CLOSE: &str = "</tracegate_briefing>";
 /// JSON-RPC error of an ACP agent that wants a sign-in first.
 const AUTH_REQUIRED: i64 = -32000;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -157,6 +165,8 @@ pub struct AcpBackend {
     next_id: AtomicU64,
     incoming: Mutex<mpsc::UnboundedReceiver<Incoming>>,
     session_id: String,
+    /// Whether the agent was sent the briefing: it goes with the first prompt that reaches it.
+    briefed: AtomicBool,
     child: Mutex<Option<tokio::process::Child>>,
     /// The conversation's own folder, removed when it ends.
     folder: Mutex<Option<PathBuf>>,
@@ -179,6 +189,7 @@ impl AcpBackend {
             next_id: AtomicU64::new(1),
             incoming: Mutex::new(incoming),
             session_id: String::new(),
+            briefed: AtomicBool::new(false),
             child: Mutex::new(None),
             folder: Mutex::new(None),
         };
@@ -226,8 +237,10 @@ impl AcpBackend {
         self.write(json!({ "jsonrpc": "2.0", "id": id, "result": result })).await
     }
 
-    async fn turn(&self, chat: &ChatSession, text: String) -> anyhow::Result<()> {
+    async fn turn(&self, chat: &ChatSession, turn: Turn) -> anyhow::Result<()> {
         let mut incoming = self.incoming.lock().await;
+        let briefing = (!self.briefed.load(Ordering::SeqCst)).then(tools::briefing);
+        let text = prompt_text(briefing.as_deref(), turn.view.as_deref(), &turn.text);
         let prompt = json!({ "sessionId": self.session_id, "prompt": [{ "type": "text", "text": text }] });
         let (message, mut answer) = self.start_request("session/prompt", prompt);
         self.write(message).await?;
@@ -243,6 +256,8 @@ impl AcpBackend {
             self.handle(chat, next).await?;
         }
         let result = outcome.map_err(explain)?;
+        // The prompt was taken: the agent has the briefing. A prompt that failed is briefed again.
+        self.briefed.store(true, Ordering::SeqCst);
         match result["stopReason"].as_str() {
             Some("refusal") => chat.emit(Event::Notice { text: "Copilot declined to answer this.".into() }),
             Some("max_tokens") => chat.emit(Event::Notice { text: "Copilot's answer was cut short.".into() }),
@@ -295,8 +310,8 @@ impl AcpBackend {
 }
 
 impl Backend for AcpBackend {
-    fn send<'a>(&'a self, chat: &'a ChatSession, text: String) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(self.turn(chat, text))
+    fn send<'a>(&'a self, chat: &'a ChatSession, turn: Turn) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(self.turn(chat, turn))
     }
 
     fn close(&self) {
@@ -311,6 +326,20 @@ impl Backend for AcpBackend {
             let _ = std::fs::remove_dir_all(folder);
         }
     }
+}
+
+/// One prompt for the agent: the briefing when it has none yet, the view when it is news, then
+/// what the person said, which is always the end of it.
+pub fn prompt_text(briefing: Option<&str>, view: Option<&str>, said: &str) -> String {
+    let mut text = String::new();
+    if let Some(briefing) = briefing {
+        text.push_str(&format!("{BRIEFING_OPEN}\n{briefing}\n{BRIEFING_CLOSE}\n\n"));
+    }
+    if let Some(view) = view {
+        text.push_str(&format!("{view}\n\n"));
+    }
+    text.push_str(said);
+    text
 }
 
 /// The Tracegate operation a tool call's title names, as Copilot shows MCP tools

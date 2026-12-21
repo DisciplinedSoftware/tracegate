@@ -4,6 +4,8 @@
 // stand-in reaches Tracegate the way Copilot does: through the `tracegate mcp --chat` it is given.
 // Its reads run at once; its change waits for the person in the chat, runs once allowed, does not
 // run when declined, and is recorded as the chat's. Internal operations are not offered.
+// It is briefed once, and told what the person has on screen when that changes; the conversation
+// shows only what the person typed.
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { signIn } from "./desktop.mjs";
@@ -39,6 +41,11 @@ const panel = page.getByRole("complementary", { name: "Chat" });
 await panel.getByLabel("Chat with").selectOption("copilot");
 await panel.getByRole("button", { name: "Start a conversation" }).click();
 
+// The chat says what it is about: the chosen project and the page.
+const projects = await api("/projects");
+const project = projects.projects.find((p) => p.id === projects.default_project_id).name;
+await panel.getByText(`About: ${project} › Processes`, { exact: true }).waitFor();
+
 const suffix = Date.now().toString(36);
 const allowed = `Chat made ${suffix}`;
 const declined = `Chat declined ${suffix}`;
@@ -49,6 +56,9 @@ await panel.getByRole("button", { name: "Send" }).click();
 const approval = panel.getByRole("group", { name: "Change: process_create" });
 await approval.waitFor();
 await panel.getByText("Read the processes.").waitFor();
+// The agent was told about Tracegate and the page; the person's message shows as they typed it.
+await panel.getByText('Briefed on Tracegate. Looking at the page "Processes".').waitFor();
+assert.deepEqual(await panel.locator(".chat-msg.user").allTextContents(), [`Make a process called ${allowed}`]);
 assert.ok(!(await names()).includes(allowed), "created before the person allowed it");
 await page.screenshot({ path: `${shots}/chat-approval.png` });
 await approval.getByRole("button", { name: "Allow" }).click();
@@ -69,6 +79,18 @@ await second.getByRole("button", { name: "Decline" }).click();
 await panel.getByText(/Not created: .*declined/).waitFor();
 assert.ok(!(await names()).includes(declined), "a declined change was made");
 assert.equal(await panel.getByText("job_claim is offered").count(), 0, "an internal operation was offered over MCP");
+// Still on the same page, it was not told again what is on screen; briefed, once only.
+assert.equal(await panel.getByText("Looking at").count(), 1);
+assert.equal(await panel.getByText("Briefed on Tracegate.").count(), 1);
+
+// On the page of a process, "this process" is that one.
+await page.getByRole("link", { name: allowed }).first().click();
+await panel.getByText(`About: ${project} › ${allowed}`, { exact: true }).waitFor();
+await panel.getByLabel("Message").fill("What does this process do?");
+await panel.getByRole("button", { name: "Send" }).click();
+await panel.getByText(`Looking at the process "${allowed}".`).waitFor();
+assert.equal(await panel.getByText("Briefed on Tracegate.").count(), 1);
+assert.equal((await panel.locator(".chat-msg.user").allTextContents()).at(-1), "What does this process do?");
 
 // The conversation survives a reload.
 await page.reload();
@@ -76,4 +98,4 @@ await page.getByRole("complementary", { name: "Chat" }).getByText(`Created ${all
 await page.screenshot({ path: `${shots}/chat.png` });
 assert.deepEqual(errors, []);
 await browser.close();
-console.log("chat: ok (Copilot's stand-in read freely through `tracegate mcp --chat`; its change waited for the person, ran when allowed and not when declined, recorded as the chat's)");
+console.log("chat: ok (Copilot's stand-in read freely through `tracegate mcp --chat`; its change waited for the person, ran when allowed and not when declined, recorded as the chat's; it was briefed once and told the page, then the process, the person had on screen)");

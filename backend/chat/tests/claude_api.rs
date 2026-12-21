@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use tracegate::db::App;
 use tracegate::ops::Runner;
 use tracegate_chat::claude::{ClaudeBackend, ClaudeModel};
-use tracegate_chat::{Backend, BoxFuture, Chats, Event, Provider, ProviderStatus};
+use tracegate_chat::view::{CLOSE, OPEN};
+use tracegate_chat::{Backend, BoxFuture, Chats, Event, Provider, ProviderStatus, View};
 
 fn stream(content: Vec<Value>, stop: &str) -> Vec<(&'static str, Value)> {
     let mut events = vec![(
@@ -77,7 +78,7 @@ async fn the_claude_chat_asks_opus_with_tracegates_tools_and_carries_a_fallback_
     let chats = Chats::new(runner, vec![Arc::new(Mocked(mock.clone()))]);
     let chat = chats.start("claude").await.unwrap();
     chat.set_allow_changes(true);
-    chats.send(&chat, "Make a process called From Claude".into()).unwrap();
+    chats.send(&chat, "Make a process called From Claude".into(), None).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !chat.events().contains(&Event::Done) {
         assert!(tokio::time::Instant::now() < deadline, "{:#?}", chat.events());
@@ -110,7 +111,10 @@ async fn the_claude_chat_asks_opus_with_tracegates_tools_and_carries_a_fallback_
     assert_eq!(first["fallbacks"], "default");
     assert!(first.get("tool_choice").is_none(), "a tool was forced");
     assert!(requests[0].header("anthropic-beta").unwrap_or_default().contains("server-side-fallback-2026-07-01"));
-    assert!(first["system"].to_string().contains("Tracegate"));
+    // The briefing: one block, marked so that it is cached together with the tools before it.
+    assert_eq!(first["system"].as_array().map(Vec::len), Some(1), "{}", first["system"]);
+    assert_eq!(first["system"][0]["text"], tracegate_chat::tools::briefing());
+    assert_eq!(first["system"][0]["cache_control"], json!({ "type": "ephemeral" }));
     let tools: Vec<&str> = first["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tools.contains(&"process_create") && tools.contains(&"node_add"));
     assert!(
@@ -134,7 +138,7 @@ async fn the_claude_chat_asks_opus_with_tracegates_tools_and_carries_a_fallback_
 
 async fn turn(chats: &Chats, chat: &Arc<tracegate_chat::ChatSession>, text: &str) {
     let before = chat.events().iter().filter(|e| **e == Event::Done).count();
-    chats.send(chat, text.into()).unwrap();
+    chats.send(chat, text.into(), None).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while chat.events().iter().filter(|e| **e == Event::Done).count() == before || chat.busy() {
         assert!(tokio::time::Instant::now() < deadline, "{:#?}", chat.events());
@@ -221,4 +225,62 @@ async fn a_conversation_goes_on_after_the_step_limit() {
     assert_eq!(last["content"][0]["tool_use_id"], format!("toolu_{}", steps - 1));
     assert_eq!(last["content"][0]["is_error"], true);
     assert_eq!(last["content"].as_array().unwrap().last().unwrap()["text"], "Go on");
+}
+
+/// What changes from turn to turn goes in the conversation, after everything that was already
+/// sent: the tools and the briefing stay the same bytes, and so does every earlier message.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_goes_with_what_the_person_says_and_leaves_what_can_be_cached_alone() {
+    let mock = MockHttpClient::new();
+    for answer in ["It has no node yet.", "Still none.", "A page of lists."] {
+        mock.push_events(stream(vec![json!({ "type": "text", "text": answer })], "end_turn"));
+    }
+    let app = Arc::new(App::temporary().unwrap());
+    let project = app.run("project_create", json!({ "name": "Solver port" }), "cli").unwrap();
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let process = app.run("process_create", json!({ "name": "Codebase port", "project_id": project_id }), "cli").unwrap();
+    let runner: Arc<dyn Runner> = app.clone();
+    let chats = Chats::new(runner, vec![Arc::new(Mocked(mock.clone()))]);
+    let chat = chats.start("claude").await.unwrap();
+    let say = async |text: &str, view: View| {
+        let before = chat.events().iter().filter(|e| **e == Event::Done).count();
+        chats.send(&chat, text.into(), Some(view)).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while chat.events().iter().filter(|e| **e == Event::Done).count() == before || chat.busy() {
+            assert!(tokio::time::Instant::now() < deadline, "{:#?}", chat.events());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let on_process =
+        View { project_id: Some(project_id.clone()), process_id: process["id"].as_str().map(str::to_string), ..View::default() };
+    say("What is in this process?", on_process.clone()).await;
+    say("And now?", on_process).await;
+    say("Where am I?", View { project_id: Some(project_id), page: Some("Processes".into()), ..View::default() }).await;
+    assert!(!chat.events().iter().any(|e| matches!(e, Event::Error { .. })), "{:#?}", chat.events());
+
+    let requests: Vec<Value> = mock.requests().iter().map(|r| r.json()).collect();
+    assert_eq!(requests.len(), 3);
+    // The view is a block of the person's turn, ahead of what they said.
+    let first = requests[0]["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(first.len(), 2, "{first:#?}");
+    let told = first[0]["text"].as_str().unwrap();
+    assert!(told.starts_with(OPEN) && told.ends_with(CLOSE) && told.contains("the process \"Codebase port\""), "{told}");
+    assert_eq!(first[1], json!({ "type": "text", "text": "What is in this process?" }));
+    // Unchanged, it is not sent again; changed, it is added, and the earlier one stays as it was sent.
+    let messages = |n: usize| requests[n]["messages"].as_array().unwrap().clone();
+    assert_eq!(messages(1).len(), 3);
+    assert!(!messages(1)[2].to_string().contains("tracegate_view"), "{:#}", messages(1)[2]);
+    let third = messages(2)[4]["content"].as_array().unwrap().clone();
+    assert!(third[0]["text"].as_str().unwrap().contains("the page \"Processes\""), "{third:#?}");
+    assert_eq!(third[1]["text"], "Where am I?");
+    // Each request starts with the one before it, to the byte: nothing already sent is rewritten.
+    assert_eq!(messages(1)[..1], messages(0)[..]);
+    assert_eq!(messages(2)[..3], messages(1)[..]);
+    for request in &requests {
+        assert_eq!(request["system"], requests[0]["system"]);
+        assert_eq!(request["tools"], requests[0]["tools"]);
+        assert!(!request["system"].to_string().contains("Codebase port"), "the view is in the briefing");
+    }
+    // The page was shown only what the person said.
+    assert!(!serde_json::to_string(&chat.events()).unwrap().contains("tracegate_view"));
 }

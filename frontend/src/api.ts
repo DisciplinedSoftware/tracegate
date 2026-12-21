@@ -1362,6 +1362,19 @@ export interface ChatSession {
   events?: ChatEvent[];
 }
 
+/** What the person has on screen as they say something to the chat (see the chat crate's
+ * `View`): the chat's model is told, so that "this process" or "here" means what is shown. */
+export interface ChatView {
+  /** The project chosen in the menu bar. */
+  project_id?: string;
+  /** The process or template whose page is open. */
+  process_id?: string;
+  /** The item whose page is open. */
+  item_id?: string;
+  /** Any other page, by the name of its menu entry. */
+  page?: string;
+}
+
 /** What a conversation shows, in order (see the chat crate's `Event`). */
 export type ChatEvent =
   | { type: "user"; text: string }
@@ -1511,8 +1524,8 @@ export const api = {
   chatStart: (provider: string) =>
     call<ChatSession>("POST", "/chat/sessions", { provider }),
   chatSession: (id: string) => call<ChatSession>("GET", `/chat/sessions/${id}`),
-  chatSend: (id: string, text: string) =>
-    call<ChatSession>("POST", `/chat/sessions/${id}/messages`, { text }),
+  chatSend: (id: string, text: string, view?: ChatView) =>
+    call<ChatSession>("POST", `/chat/sessions/${id}/messages`, { text, view }),
   chatDecide: (id: string, approval: string, allow: boolean) =>
     call<unknown>("POST", `/chat/sessions/${id}/approvals/${approval}`, {
       allow,

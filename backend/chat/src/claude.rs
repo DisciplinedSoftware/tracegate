@@ -11,13 +11,14 @@ use std::sync::Mutex;
 
 use anthropic::types::beta::AnthropicBeta;
 use anthropic::types::beta::messages::{
-    BetaEffortLevel, BetaFallbacksParam, BetaMessage, BetaMessageParam, BetaOutputConfig, BetaStopReason,
-    BetaThinkingConfigAdaptive, BetaTool, BetaToolInputSchema, BetaToolResultBlockParam, MessageCreateParams,
+    BetaCacheControl, BetaEffortLevel, BetaFallbacksParam, BetaMessage, BetaMessageParam, BetaOutputConfig, BetaStopReason,
+    BetaTextBlockParam, BetaThinkingConfigAdaptive, BetaTool, BetaToolInputSchema, BetaToolResultBlockParam, MessageCreateParams,
+    MessageCreateSystem,
 };
 use anthropic::types::messages::Model as ModelId;
 use serde_json::{Value, json};
 
-use crate::session::{Backend, BoxFuture, ChatSession, Event, Provider, ProviderStatus};
+use crate::session::{Backend, BoxFuture, ChatSession, Event, Provider, ProviderStatus, Turn};
 use crate::tools;
 
 /// The model the chat asks.
@@ -29,7 +30,8 @@ const MAX_TOKENS: i64 = 32_000;
 /// What the model is sent next.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
-    User(String),
+    /// What the person said, and what they have on screen when that is news to the model.
+    User(Turn),
     /// The results of the tool calls of its last reply: id, whether it worked, the output.
     ToolResults(Vec<(String, bool, String)>),
 }
@@ -65,9 +67,9 @@ pub trait Model: Send + Sync {
 
 /// Runs a turn: the model answers, its tool calls run (changes after the person allows them),
 /// their results go back, until it stops calling tools.
-pub async fn run_turn(model: &dyn Model, chat: &ChatSession, text: String) -> anyhow::Result<()> {
+pub async fn run_turn(model: &dyn Model, chat: &ChatSession, turn: Turn) -> anyhow::Result<()> {
     let delta = |piece: &str| chat.emit(Event::Text { text: piece.to_string() });
-    let mut input = Input::User(text);
+    let mut input = Input::User(turn);
     for step in 1..=MAX_STEPS {
         let reply = model.next(input, &delta).await?;
         for notice in &reply.notices {
@@ -112,8 +114,8 @@ impl<M: Model> ClaudeBackend<M> {
 }
 
 impl<M: Model> Backend for ClaudeBackend<M> {
-    fn send<'a>(&'a self, chat: &'a ChatSession, text: String) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(run_turn(&self.model, chat, text))
+    fn send<'a>(&'a self, chat: &'a ChatSession, turn: Turn) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(run_turn(&self.model, chat, turn))
     }
 }
 
@@ -150,6 +152,8 @@ impl Provider for ClaudeProvider {
 pub struct ClaudeModel {
     client: anthropic::Client,
     tools: Vec<BetaTool>,
+    /// The briefing: the same in every request of every conversation, so that it can be cached
+    /// with the tools. What changes (the view) goes in the conversation instead.
     system: String,
     /// The conversation, appended to only.
     history: Mutex<Vec<BetaMessageParam>>,
@@ -169,7 +173,7 @@ impl ClaudeModel {
         Ok(ClaudeModel {
             client,
             tools: defined,
-            system: tools::system_prompt(),
+            system: tools::briefing(),
             history: Mutex::new(Vec::new()),
             unanswered: Mutex::new(Vec::new()),
         })
@@ -177,7 +181,9 @@ impl ClaudeModel {
 
     fn params(&self, messages: Vec<BetaMessageParam>) -> MessageCreateParams {
         let mut params = MessageCreateParams::new(ModelId::ClaudeOpus5_5, messages, MAX_TOKENS)
-            .system(self.system.clone())
+            .system(MessageCreateSystem::Blocks(vec![
+                BetaTextBlockParam::new(self.system.clone()).cache_control(BetaCacheControl::ephemeral()),
+            ]))
             .thinking(BetaThinkingConfigAdaptive::new())
             .output_config(BetaOutputConfig::new().effort(BetaEffortLevel::High))
             .fallbacks(BetaFallbacksParam::Default)
@@ -194,8 +200,8 @@ impl Model for ClaudeModel {
         Box::pin(async move {
             let unanswered = std::mem::take(&mut *self.unanswered.lock().unwrap());
             let message = match input {
-                Input::User(text) if unanswered.is_empty() => BetaMessageParam::user(text),
-                Input::User(text) => {
+                Input::User(Turn { text, view: None }) if unanswered.is_empty() => BetaMessageParam::user(text),
+                Input::User(Turn { text, view }) => {
                     let mut content: Vec<Value> = unanswered
                         .iter()
                         .map(|id| {
@@ -203,6 +209,9 @@ impl Model for ClaudeModel {
                                     "content": "Not run: the turn stopped before this call." })
                         })
                         .collect();
+                    // The view is a block of its own, ahead of what the person said. It stays in
+                    // the conversation as sent: a later view is added, none is replaced.
+                    content.extend(view.map(|view| json!({ "type": "text", "text": view })));
                     content.push(json!({ "type": "text", "text": text }));
                     BetaMessageParam::try_from(json!({ "role": "user", "content": content }))?
                 }
