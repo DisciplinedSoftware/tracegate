@@ -1,9 +1,9 @@
 //! Automatic placement, so a process written as code (or built through the
 //! API/MCP without coordinates) still renders as a readable diagram.
 
-use std::collections::HashMap;
-
-use std::collections::BTreeMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -649,7 +649,7 @@ fn obstacles<'g>(g: &'g Graph, source: &str, target: &str) -> Vec<&'g Node> {
 
 /// What a flow keeps out of: the nodes it has nothing to do with, their names where those are
 /// written beside the shape (on the sides given, else the usual one), and the titles of the frames.
-fn walls(g: &Graph, e: &Edge, sides: &NameSides) -> Vec<Wall> {
+fn walls(g: &Graph, e: &Edge, sides: &NameSides, titles: &[Rect]) -> Vec<Wall> {
     let mut out = Vec::new();
     for n in obstacles(g, &e.source, &e.target) {
         let Some(p) = n.position else { continue };
@@ -658,8 +658,41 @@ fn walls(g: &Graph, e: &Edge, sides: &NameSides) -> Vec<Wall> {
             out.push(Wall::text(name));
         }
     }
-    out.extend(title_boxes(g).into_iter().map(|(_, r)| Wall::text(r)));
+    out.extend(titles.iter().map(|r| Wall::text(*r)));
     out
+}
+
+/// What one flow keeps out of, held by every search made for it.
+type Walls = Rc<Vec<Wall>>;
+
+/// What is worked out once while the lines of a picture are led, and asked for again and again:
+/// what each flow keeps out of and where the badges hang (the sides of the flows have no part
+/// in either), and the ways already found. Good for one graph with its nodes where they are,
+/// and for one choice of where the names are written and the badges hang.
+struct Seen<'w> {
+    /// By the source of a flow, then by its target.
+    walls: RefCell<HashMap<String, HashMap<String, Walls>>>,
+    wings: OnceCell<Vec<Rect>>,
+    titles: OnceCell<Vec<Rect>>,
+    ways: &'w Ways,
+}
+
+impl<'w> Seen<'w> {
+    fn new(ways: &'w Ways) -> Self {
+        Seen { walls: RefCell::default(), wings: OnceCell::new(), titles: OnceCell::new(), ways }
+    }
+    fn walls(&self, g: &Graph, e: &Edge, names: &NameSides) -> Walls {
+        if let Some(known) = self.walls.borrow().get(&e.source).and_then(|from| from.get(&e.target)) {
+            return known.clone();
+        }
+        let titles = self.titles.get_or_init(|| title_boxes(g).into_iter().map(|(_, r)| r).collect());
+        let found = Rc::new(walls(g, e, names, titles));
+        self.walls.borrow_mut().entry(e.source.clone()).or_default().insert(e.target.clone(), found.clone());
+        found
+    }
+    fn wings(&self, g: &Graph, names: &NameSides) -> &[Rect] {
+        self.wings.get_or_init(|| wings(g, &names.inward))
+    }
 }
 
 /// The corners of a node its badges hang on.
@@ -836,9 +869,14 @@ fn detours(s: Block, t: Block, below: bool, walls: &[Wall]) -> Vec<f64> {
 
 /// The sides, and for a line around something how far out it runs, that take a flow from one
 /// node to the other past as few other nodes as possible. The usual sides win when they are clear.
-fn clear_sides(g: &Graph, e: &Edge, usual: (&'static str, &'static str)) -> ((&'static str, &'static str), Option<f64>) {
+fn clear_sides(
+    g: &Graph,
+    e: &Edge,
+    usual: (&'static str, &'static str),
+    seen: &Seen,
+) -> ((&'static str, &'static str), Option<f64>) {
     let Some((s, t)) = ends(g, e) else { return (usual, None) };
-    let walls = walls(g, e, &NameSides::new());
+    let walls = seen.walls(g, e, &NameSides::new());
     let through = |sides: (&str, &str), detour: Option<f64>| {
         let line = route(s, t, sides.0, sides.1, detour);
         walls.iter().filter(|w| w.hit(&line)).count()
@@ -886,11 +924,21 @@ fn normal(side: &str) -> (f64, f64) {
     }
 }
 
-/// A line that is already drawn, as the flow being led past it sees it: its stretches, and
-/// whether the flow may run along each (out of a common start, or into a common end).
+/// A line that is already drawn, as the flow being led past it sees it.
 struct Laid<'a> {
     line: &'a [(f64, f64)],
-    stretches: Vec<(Stretch, bool)>,
+    stretches: Vec<Run>,
+}
+
+/// One stretch of a line that is already drawn.
+#[derive(Clone, Copy)]
+struct Run {
+    stretch: Stretch,
+    /// The flow may run along it: out of a common start, or into a common end.
+    free: bool,
+    /// At its start, at its end: the line turns there, off a stretch the flow may run along or
+    /// into one. The flow that runs on past that corner does not cross the line: the two part.
+    parts: [bool; 2],
 }
 
 /// What a line is asked to keep to.
@@ -916,14 +964,55 @@ const NO_WAY: u64 = u64::MAX / 8;
 /// How far beside a line that is already drawn another one runs.
 const BESIDE: f64 = 12.0;
 
+/// How far around its two ends a way for a flow is looked for at first. In a large picture
+/// most nodes and most lines are far from any one flow.
+const REACH: f64 = 300.0;
+
+/// What the search for a way comes to within a fence around the two ends.
+#[derive(Clone)]
+enum Led {
+    /// The way the search over the whole picture finds: nothing beyond the fence had a part in it.
+    Way(Vec<(f64, f64)>),
+    /// A way, but one that leaves the fence could be as cheap: not with the fence this far out.
+    Dearer(f64),
+    /// No way inside the fence.
+    NoWay,
+}
+
+/// What is kept from one search for a way to the next while the lines of a picture are led.
+#[derive(Default)]
+struct Ways {
+    /// What each search came to, by all it looked at (two hashes of it, taken for the thing
+    /// itself): the lines of a picture are led again and again with little changed in between,
+    /// when sides are tried and when names move.
+    found: RefCell<HashMap<(u64, u64), Led>>,
+    /// How far out the way between two points was found the last time: looked for there first.
+    reached: RefCell<HashMap<[u64; 4], f64>>,
+    tables: RefCell<Tables>,
+}
+
+/// The tables of a search, as large as its grid: not made anew for each.
+#[derive(Default)]
+struct Tables {
+    level_cost: Vec<u64>,
+    upright_cost: Vec<u64>,
+    best: Vec<u64>,
+    from: Vec<usize>,
+}
+
 /// A right-angled line from one node side to another that keeps out of every wall and off the
 /// two nodes themselves, does not run along a line that is already drawn and crosses as few of
 /// them as it can, with as few corners and as little length as that allows: the cheapest way
 /// over the grid of lines that pass beside each box and each drawn line. None when there is no
 /// such way (a side that is walled in).
-fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask) -> Option<Vec<(f64, f64)>> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
+///
+/// The search is the same over the whole grid or over the part of it inside a fence around the
+/// two ends, as long as it never comes to look at a step that leaves the fence: every step it
+/// looks at costs less in all than any way over the fence would. So the way is looked for
+/// within `REACH` of the two ends first, and further out only when that cannot be said, in the
+/// end over the whole picture. What a flow costs to lead then grows with what is around it,
+/// not with the size of the picture.
+fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask, ways: &Ways) -> Option<Vec<(f64, f64)>> {
     let (a, b) = (side_point(s.0, s.1, sides.0), side_point(t.0, t.1, sides.1));
     let (da, db) = (normal(sides.0), normal(sides.1));
     let a1 = (a.0 + da.0 * ask.stub, a.1 + da.1 * ask.stub);
@@ -946,205 +1035,327 @@ fn way_around(s: Block, t: Block, sides: (&str, &str), ask: &Ask) -> Option<Vec<
     } else {
         ask.walls.iter().filter(|w| w.kind == WallKind::Node).map(|w| grow(w.rect, BAND)).collect()
     };
-    let dear_places: Vec<Rect> = bands.iter().chain(ask.wings).copied().collect();
     let inside = |p: (f64, f64)| boxes.iter().any(|(w, _)| p.0 > w.0 && p.0 < w.2 && p.1 > w.1 && p.1 < w.3);
     if !ask.soft && (inside(a1) || inside(b1)) {
         return None;
     }
-    // The grid: the two ends, halfway between them (where the usual line turns), beside every
-    // box, and beside every line that is already drawn.
-    let (mut xs, mut ys) = (vec![a1.0, b1.0, (a.0 + b.0) / 2.0], vec![a1.1, b1.1, (a.1 + b.1) / 2.0]);
-    for (r, beyond) in &boxes {
-        xs.extend([r.0 - beyond, r.2 + beyond]);
-        ys.extend([r.1 - beyond, r.3 + beyond]);
-    }
-    for r in &bands {
-        xs.extend([r.0 - 8.0, r.2 + 8.0]);
-        ys.extend([r.1 - 8.0, r.3 + 8.0]);
-    }
-    for r in ask.wings {
-        xs.extend([r.0 - 4.0, r.2 + 4.0]);
-        ys.extend([r.1 - 4.0, r.3 + 4.0]);
-    }
-    for (stretch, _) in ask.laid.iter().flat_map(|l| &l.stretches) {
-        if level(stretch) {
-            ys.extend([stretch.0.1 - BESIDE, stretch.0.1 + BESIDE]);
-        } else {
-            xs.extend([stretch.0.0 - BESIDE, stretch.0.0 + BESIDE]);
+    let join = |r: Rect, q: Rect| (r.0.min(q.0), r.1.min(q.1), r.2.max(q.2), r.3.max(q.3));
+    let ends = [b, a1, b1].iter().fold((a.0, a.1, a.0, a.1), |r, p| join(r, (p.0, p.1, p.0, p.1)));
+    // All there is to lead the line past: a fence around all of it is none.
+    let mut all = boxes.iter().map(|(r, _)| r).chain(&bands).chain(ask.wings).fold(ends, |r, q| join(r, *q));
+    all = ask.laid.iter().flat_map(|l| &l.stretches).fold(all, |r, run| join(r, span(&run.stretch)));
+    // The grid has lines up to 20 beside the things it is made of.
+    let all = grow(all, 40.0);
+    let search = Search { a, b, a1, b1, da, db, boxes, bands, ask };
+    let between = [a.0, a.1, b.0, b.1].map(f64::to_bits);
+    let mut reach = ways.reached.borrow().get(&between).copied().unwrap_or(REACH);
+    loop {
+        let fence = grow(ends, reach);
+        let whole = fence.0 < all.0 && fence.1 < all.1 && fence.2 > all.2 && fence.3 > all.3;
+        match search.within((!whole).then_some(fence), ways) {
+            Led::Way(line) => {
+                ways.reached.borrow_mut().insert(between, reach);
+                return Some(line);
+            }
+            Led::NoWay if whole => return None,
+            Led::NoWay => reach *= 4.0,
+            Led::Dearer(further) => reach = further.max(reach * 2.0),
         }
     }
-    for v in [&mut xs, &mut ys] {
-        v.sort_by(|p, q| p.partial_cmp(q).unwrap());
-        v.dedup_by(|p, q| (*p - *q).abs() < 0.5);
-    }
-    let index = |v: &[f64], at: f64| v.iter().position(|x| (*x - at).abs() < 0.5);
-    let (nx, ny) = (xs.len(), ys.len());
-    let start = (index(&xs, a1.0)?, index(&ys, a1.1)?);
-    let goal = (index(&xs, b1.0)?, index(&ys, b1.1)?);
+}
 
-    // What each step of the grid costs beyond its length: `level[ix * ny + iy]` for the step from
-    // column ix to the next in row iy, `upright[ix * ny + iy]` for the step from row iy to the next.
-    let mut level_cost = vec![0u64; nx * ny];
-    let mut upright_cost = vec![0u64; nx * ny];
-    // The steps of one direction that overlap a span: those from index `from` up to `to`.
-    let steps = |v: &[f64], low: f64, high: f64| {
-        let from = v.partition_point(|x| *x <= low).saturating_sub(1);
-        let to = v.partition_point(|x| *x < high).min(v.len().saturating_sub(1));
-        from..to
-    };
-    // The grid lines strictly within a span.
-    let within =
-        |v: &[f64], low: f64, high: f64| v.partition_point(|x| *x <= low + 0.25)..v.partition_point(|x| *x < high - 0.25);
-    let dear = |cost: &mut u64, by: u64| *cost = cost.saturating_add(by).min(NO_WAY);
-    for (w, _) in &boxes {
-        for iy in within(&ys, w.1, w.3) {
-            for ix in steps(&xs, w.0, w.2) {
-                let inside = xs[ix + 1].min(w.2) - xs[ix].max(w.0);
-                dear(&mut level_cost[ix * ny + iy], if ask.soft { (inside * 500.0) as u64 } else { NO_WAY });
+/// The box a stretch of a line runs in.
+fn span(s: &Stretch) -> Rect {
+    (s.0.0.min(s.1.0), s.0.1.min(s.1.1), s.0.0.max(s.1.0), s.0.1.max(s.1.1))
+}
+
+/// A flow to lead from one node side to another: where it starts and ends, and what it is led past.
+struct Search<'a> {
+    a: (f64, f64),
+    b: (f64, f64),
+    /// Where the line may first turn, and last.
+    a1: (f64, f64),
+    b1: (f64, f64),
+    da: (f64, f64),
+    db: (f64, f64),
+    boxes: Vec<(Rect, f64)>,
+    bands: Vec<Rect>,
+    ask: &'a Ask<'a>,
+}
+
+impl Search<'_> {
+    /// The cheapest way over the part of the grid inside a fence; over all of it without one.
+    fn within(&self, fence: Option<Rect>, ways: &Ways) -> Led {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+        let Search { a, b, a1, b1, da, db, ask, .. } = *self;
+        // What makes a step inside the fence dear: only what lies inside it, or right at it.
+        let near = |r: &Rect| fence.is_none_or(|f| overlap(grow(*r, 24.0), f));
+        let boxes: Vec<(Rect, f64)> = self.boxes.iter().filter(|(r, _)| near(r)).copied().collect();
+        let bands: Vec<Rect> = self.bands.iter().filter(|r| near(r)).copied().collect();
+        let wings: Vec<Rect> = ask.wings.iter().filter(|r| near(r)).copied().collect();
+        let laid: Vec<Run> =
+            ask.laid.iter().flat_map(|l| &l.stretches).filter(|run| !run.free && near(&span(&run.stretch))).copied().collect();
+        let dear_places: Vec<Rect> = bands.iter().chain(&wings).copied().collect();
+
+        // The grid: the two ends, halfway between them (where the usual line turns), beside every
+        // box, and beside every line that is already drawn.
+        let (mut xs, mut ys) = (vec![a1.0, b1.0, (a.0 + b.0) / 2.0], vec![a1.1, b1.1, (a.1 + b.1) / 2.0]);
+        for (r, beyond) in &self.boxes {
+            xs.extend([r.0 - beyond, r.2 + beyond]);
+            ys.extend([r.1 - beyond, r.3 + beyond]);
+        }
+        for r in &self.bands {
+            xs.extend([r.0 - 8.0, r.2 + 8.0]);
+            ys.extend([r.1 - 8.0, r.3 + 8.0]);
+        }
+        for r in ask.wings {
+            xs.extend([r.0 - 4.0, r.2 + 4.0]);
+            ys.extend([r.1 - 4.0, r.3 + 4.0]);
+        }
+        for Run { stretch, .. } in ask.laid.iter().flat_map(|l| &l.stretches) {
+            if level(stretch) {
+                ys.extend([stretch.0.1 - BESIDE, stretch.0.1 + BESIDE]);
+            } else {
+                xs.extend([stretch.0.0 - BESIDE, stretch.0.0 + BESIDE]);
             }
         }
-        for ix in within(&xs, w.0, w.2) {
-            for iy in steps(&ys, w.1, w.3) {
-                let inside = ys[iy + 1].min(w.3) - ys[iy].max(w.1);
-                dear(&mut upright_cost[ix * ny + iy], if ask.soft { (inside * 500.0) as u64 } else { NO_WAY });
+        for v in [&mut xs, &mut ys] {
+            v.sort_by(|p, q| p.partial_cmp(q).unwrap());
+            v.dedup_by(|p, q| (*p - *q).abs() < 0.5);
+        }
+        // Of that grid, the lines inside the fence. The fence itself stands for all that lies
+        // beyond: it is the outermost line on each side, and the way stays off it.
+        if let Some(f) = fence {
+            for (v, low, high) in [(&mut xs, f.0, f.2), (&mut ys, f.1, f.3)] {
+                v.retain(|x| *x > low && *x < high);
+                v.insert(0, low);
+                v.push(high);
             }
         }
-    }
-    for w in &dear_places {
-        for iy in within(&ys, w.1, w.3) {
-            for ix in steps(&xs, w.0, w.2) {
-                dear(&mut level_cost[ix * ny + iy], ((xs[ix + 1].min(w.2) - xs[ix].max(w.0)) * 40.0) as u64);
+        let index = |v: &[f64], at: f64| v.iter().position(|x| (*x - at).abs() < 0.5);
+        let (nx, ny) = (xs.len(), ys.len());
+        let (Some(start), Some(goal)) = (index(&xs, a1.0).zip(index(&ys, a1.1)), index(&xs, b1.0).zip(index(&ys, b1.1))) else {
+            return Led::NoWay;
+        };
+
+        // All the search looks at: the same again gives the same way.
+        let mut mark = [DefaultHasher::new(), DefaultHasher::new()];
+        mark[1].write_u8(1);
+        let mut note = |words: &[f64]| mark.iter_mut().for_each(|m| words.iter().for_each(|w| m.write_u64(w.to_bits())));
+        note(&[a.0, a.1, b.0, b.1, a1.0, a1.1, b1.0, b1.1, da.0, da.1, db.0, db.1]);
+        note(&[fence.is_some() as u8 as f64, ask.soft as u8 as f64, ask.shares as u8 as f64]);
+        for v in [&xs, &ys] {
+            note(&[v.len() as f64]);
+            note(v);
+        }
+        note(&[boxes.len() as f64]);
+        boxes.iter().for_each(|(r, _)| note(&[r.0, r.1, r.2, r.3]));
+        note(&[dear_places.len() as f64]);
+        dear_places.iter().for_each(|r| note(&[r.0, r.1, r.2, r.3]));
+        for Run { stretch: (p, q), parts, .. } in &laid {
+            note(&[p.0, p.1, q.0, q.1, parts[0] as u8 as f64, parts[1] as u8 as f64]);
+        }
+        let mark = (mark[0].finish(), mark[1].finish());
+        if let Some(led) = ways.found.borrow().get(&mark) {
+            return led.clone();
+        }
+
+        // What each step of the grid costs beyond its length: `level[ix * ny + iy]` for the step from
+        // column ix to the next in row iy, `upright[ix * ny + iy]` for the step from row iy to the next.
+        let mut tables = ways.tables.borrow_mut();
+        let Tables { level_cost, upright_cost, best, from } = &mut *tables;
+        for costs in [&mut *level_cost, &mut *upright_cost] {
+            costs.clear();
+            costs.resize(nx * ny, 0);
+        }
+        // The steps of one direction that overlap a span: those from index `from` up to `to`.
+        let steps = |v: &[f64], low: f64, high: f64| {
+            let from = v.partition_point(|x| *x <= low).saturating_sub(1);
+            let to = v.partition_point(|x| *x < high).min(v.len().saturating_sub(1));
+            from..to
+        };
+        // The grid lines strictly within a span.
+        let within =
+            |v: &[f64], low: f64, high: f64| v.partition_point(|x| *x <= low + 0.25)..v.partition_point(|x| *x < high - 0.25);
+        let dear = |cost: &mut u64, by: u64| *cost = cost.saturating_add(by).min(NO_WAY);
+        for (w, _) in &boxes {
+            for iy in within(&ys, w.1, w.3) {
+                for ix in steps(&xs, w.0, w.2) {
+                    let inside = xs[ix + 1].min(w.2) - xs[ix].max(w.0);
+                    dear(&mut level_cost[ix * ny + iy], if ask.soft { (inside * 500.0) as u64 } else { NO_WAY });
+                }
+            }
+            for ix in within(&xs, w.0, w.2) {
+                for iy in steps(&ys, w.1, w.3) {
+                    let inside = ys[iy + 1].min(w.3) - ys[iy].max(w.1);
+                    dear(&mut upright_cost[ix * ny + iy], if ask.soft { (inside * 500.0) as u64 } else { NO_WAY });
+                }
             }
         }
-        for ix in within(&xs, w.0, w.2) {
-            for iy in steps(&ys, w.1, w.3) {
-                dear(&mut upright_cost[ix * ny + iy], ((ys[iy + 1].min(w.3) - ys[iy].max(w.1)) * 40.0) as u64);
+        for w in &dear_places {
+            for iy in within(&ys, w.1, w.3) {
+                for ix in steps(&xs, w.0, w.2) {
+                    dear(&mut level_cost[ix * ny + iy], ((xs[ix + 1].min(w.2) - xs[ix].max(w.0)) * 40.0) as u64);
+                }
+            }
+            for ix in within(&xs, w.0, w.2) {
+                for iy in steps(&ys, w.1, w.3) {
+                    dear(&mut upright_cost[ix * ny + iy], ((ys[iy + 1].min(w.3) - ys[iy].max(w.1)) * 40.0) as u64);
+                }
             }
         }
-    }
-    let along = if ask.shares { SHARE } else { NO_WAY };
-    for (stretch, free) in ask.laid.iter().flat_map(|l| &l.stretches) {
-        let (x0, x1) = (stretch.0.0.min(stretch.1.0), stretch.0.0.max(stretch.1.0));
-        let (y0, y1) = (stretch.0.1.min(stretch.1.1), stretch.0.1.max(stretch.1.1));
-        if *free {
-            continue;
-        }
-        if level(stretch) {
-            for iy in within(&ys, y0 - NEAR, y0 + NEAR) {
-                for ix in steps(&xs, x0, x1) {
-                    if xs[ix + 1].min(x1) - xs[ix].max(x0) > 1.0 {
-                        dear(&mut level_cost[ix * ny + iy], along);
+        let along = if ask.shares { SHARE } else { NO_WAY };
+        for Run { stretch, parts, .. } in &laid {
+            let (x0, y0, x1, y1) = span(stretch);
+            // Where the line parts from the flow, along and across.
+            let parting = |at: f64, across: bool| {
+                let end = |p: (f64, f64)| if across { p.1 } else { p.0 };
+                (parts[0] && (end(stretch.0) - at).abs() < NEAR) || (parts[1] && (end(stretch.1) - at).abs() < NEAR)
+            };
+            if level(stretch) {
+                for iy in within(&ys, y0 - NEAR, y0 + NEAR) {
+                    for ix in steps(&xs, x0, x1) {
+                        if xs[ix + 1].min(x1) - xs[ix].max(x0) > 1.0 {
+                            dear(&mut level_cost[ix * ny + iy], along);
+                        }
+                    }
+                }
+                // The step that takes a line across: the one that ends on it or passes over it.
+                let above = ys.partition_point(|y| *y < y0);
+                if above >= 1 && above < ny {
+                    for ix in xs.partition_point(|x| *x < x0 - 0.5)..xs.partition_point(|x| *x <= x1 + 0.5) {
+                        if !parting(xs[ix], false) {
+                            dear(&mut upright_cost[ix * ny + above - 1], CROSS);
+                        }
+                    }
+                }
+            } else {
+                for ix in within(&xs, x0 - NEAR, x0 + NEAR) {
+                    for iy in steps(&ys, y0, y1) {
+                        if ys[iy + 1].min(y1) - ys[iy].max(y0) > 1.0 {
+                            dear(&mut upright_cost[ix * ny + iy], along);
+                        }
+                    }
+                }
+                let before = xs.partition_point(|x| *x < x0);
+                if before >= 1 && before < nx {
+                    for iy in ys.partition_point(|y| *y < y0 - 0.5)..ys.partition_point(|y| *y <= y1 + 0.5) {
+                        if !parting(ys[iy], true) {
+                            dear(&mut level_cost[(before - 1) * ny + iy], CROSS);
+                        }
                     }
                 }
             }
-            // The step that takes a line across: the one that ends on it or passes over it.
-            let above = ys.partition_point(|y| *y < y0);
-            if above >= 1 && above < ny {
-                for ix in xs.partition_point(|x| *x < x0 - 0.5)..xs.partition_point(|x| *x <= x1 + 0.5) {
-                    dear(&mut upright_cost[ix * ny + above - 1], CROSS);
-                }
-            }
-        } else {
-            for ix in within(&xs, x0 - NEAR, x0 + NEAR) {
-                for iy in steps(&ys, y0, y1) {
-                    if ys[iy + 1].min(y1) - ys[iy].max(y0) > 1.0 {
-                        dear(&mut upright_cost[ix * ny + iy], along);
-                    }
-                }
-            }
-            let before = xs.partition_point(|x| *x < x0);
-            if before >= 1 && before < nx {
-                for iy in ys.partition_point(|y| *y < y0 - 0.5)..ys.partition_point(|y| *y <= y1 + 0.5) {
-                    dear(&mut level_cost[(before - 1) * ny + iy], CROSS);
-                }
-            }
         }
-    }
 
-    // Directions: right, down, left, up.
-    const STEP: [(i64, i64); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
-    let dir_of = |d: (f64, f64)| STEP.iter().position(|s| (s.0 as f64, s.1 as f64) == d).unwrap_or(0);
-    let state = |ix: usize, iy: usize, dir: usize| (ix * ny + iy) * 4 + dir;
-    let mut best = vec![u64::MAX; nx * ny * 4];
-    let mut from = vec![usize::MAX; nx * ny * 4];
-    let first = state(start.0, start.1, dir_of(da));
-    best[first] = 0;
-    // The straight way to the goal is the least any way from here still costs: looked at first.
-    let least = |ix: usize, iy: usize| (((xs[ix] - b1.0).abs() + (ys[iy] - b1.1).abs()) * 10.0).floor() as u64;
-    let mut heap = BinaryHeap::from([Reverse((least(start.0, start.1), 0u64, first))]);
-    // The line arrives against the way the target side faces.
-    let arriving = (dir_of(db) + 2) % 4;
-    let mut end = None;
-    while let Some(Reverse((_, cost, at))) = heap.pop() {
-        if cost > best[at] {
-            continue;
-        }
-        let (cell, dir) = (at / 4, at % 4);
-        let (ix, iy) = (cell / ny, cell % ny);
-        if (ix, iy) == goal && dir == arriving {
-            end = Some(at);
-            break;
-        }
-        for (next, step) in STEP.iter().enumerate() {
-            if next == (dir + 2) % 4 {
+        // Directions: right, down, left, up.
+        const STEP: [(i64, i64); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+        let dir_of = |d: (f64, f64)| STEP.iter().position(|s| (s.0 as f64, s.1 as f64) == d).unwrap_or(0);
+        let state = |ix: usize, iy: usize, dir: usize| (ix * ny + iy) * 4 + dir;
+        best.clear();
+        best.resize(nx * ny * 4, u64::MAX);
+        from.clear();
+        from.resize(nx * ny * 4, usize::MAX);
+        let first = state(start.0, start.1, dir_of(da));
+        best[first] = 0;
+        // The straight way to the goal is the least any way from here still costs: looked at first.
+        let least = |ix: usize, iy: usize| (((xs[ix] - b1.0).abs() + (ys[iy] - b1.1).abs()) * 10.0).floor() as u64;
+        let mut heap = BinaryHeap::from([Reverse((least(start.0, start.1), 0u64, first))]);
+        // The line arrives against the way the target side faces.
+        let arriving = (dir_of(db) + 2) % 4;
+        let mut end = None;
+        // The most a step the search came to look at costs in all, and the least a step over
+        // the fence would: the search over the whole grid looks at the cheaper steps first.
+        let (mut dearest, mut over) = (0, u64::MAX);
+        while let Some(Reverse((in_all, cost, at))) = heap.pop() {
+            dearest = dearest.max(in_all);
+            if cost > best[at] {
                 continue;
             }
-            let turn = if next == dir { 0 } else { BEND };
-            if (ix, iy) == goal && next == arriving && turn > 0 {
-                // Turning on the spot, to arrive the right way round.
-                let to = state(ix, iy, next);
-                if cost + turn < best[to] {
-                    best[to] = cost + turn;
-                    from[to] = at;
-                    heap.push(Reverse((cost + turn, cost + turn, to)));
-                }
-                continue;
-            }
-            let (jx, jy) = (ix as i64 + step.0, iy as i64 + step.1);
-            if jx < 0 || jy < 0 || jx >= nx as i64 || jy >= ny as i64 {
-                continue;
-            }
-            let (jx, jy) = (jx as usize, jy as usize);
-            let extra = if jy == iy { level_cost[ix.min(jx) * ny + iy] } else { upright_cost[ix * ny + iy.min(jy)] };
-            if extra >= NO_WAY {
-                continue;
-            }
-            let (p, q) = ((xs[ix], ys[iy]), (xs[jx], ys[jy]));
-            let length = (((q.0 - p.0).abs() + (q.1 - p.1).abs()) * 10.0).round() as u64;
-            let to = state(jx, jy, next);
-            let reached = cost + length + turn + extra;
-            if reached < best[to] {
-                best[to] = reached;
-                from[to] = at;
-                heap.push(Reverse((reached + least(jx, jy), reached, to)));
-            }
-        }
-    }
-    let mut pts = vec![b, b1];
-    let mut at = end?;
-    while from[at] != usize::MAX {
-        at = from[at];
-        let cell = at / 4;
-        pts.push((xs[cell / ny], ys[cell % ny]));
-    }
-    pts.push(a);
-    pts.reverse();
-    // Only the corners stay.
-    pts.dedup_by(|p, q| (p.0 - q.0).abs() < 0.5 && (p.1 - q.1).abs() < 0.5);
-    let mut corners: Vec<(f64, f64)> = Vec::new();
-    for p in pts {
-        while corners.len() >= 2 {
-            let (m, l) = (corners[corners.len() - 1], corners[corners.len() - 2]);
-            let straight =
-                ((l.0 - m.0).abs() < 0.5 && (m.0 - p.0).abs() < 0.5) || ((l.1 - m.1).abs() < 0.5 && (m.1 - p.1).abs() < 0.5);
-            if !straight {
+            let (cell, dir) = (at / 4, at % 4);
+            let (ix, iy) = (cell / ny, cell % ny);
+            if (ix, iy) == goal && dir == arriving {
+                end = Some(at);
                 break;
             }
-            corners.pop();
+            for (next, step) in STEP.iter().enumerate() {
+                if next == (dir + 2) % 4 {
+                    continue;
+                }
+                let turn = if next == dir { 0 } else { BEND };
+                if (ix, iy) == goal && next == arriving && turn > 0 {
+                    // Turning on the spot, to arrive the right way round.
+                    let to = state(ix, iy, next);
+                    if cost + turn < best[to] {
+                        best[to] = cost + turn;
+                        from[to] = at;
+                        heap.push(Reverse((cost + turn, cost + turn, to)));
+                    }
+                    continue;
+                }
+                let (jx, jy) = (ix as i64 + step.0, iy as i64 + step.1);
+                if jx < 0 || jy < 0 || jx >= nx as i64 || jy >= ny as i64 {
+                    continue;
+                }
+                let (jx, jy) = (jx as usize, jy as usize);
+                let (p, q) = ((xs[ix], ys[iy]), (xs[jx], ys[jy]));
+                let length = (((q.0 - p.0).abs() + (q.1 - p.1).abs()) * 10.0).round() as u64;
+                if fence.is_some() && (jx == 0 || jy == 0 || jx == nx - 1 || jy == ny - 1) {
+                    // A step onto the fence, at the least: what lies beyond is further still.
+                    over = over.min(cost + length + turn + least(jx, jy));
+                    continue;
+                }
+                let extra = if jy == iy { level_cost[ix.min(jx) * ny + iy] } else { upright_cost[ix * ny + iy.min(jy)] };
+                if extra >= NO_WAY {
+                    continue;
+                }
+                let to = state(jx, jy, next);
+                let reached = cost + length + turn + extra;
+                if reached < best[to] {
+                    best[to] = reached;
+                    from[to] = at;
+                    heap.push(Reverse((reached + least(jx, jy), reached, to)));
+                }
+            }
         }
-        corners.push(p);
+        let led = match end {
+            None => Led::NoWay,
+            // A step this far beyond the two ends costs more in all than any the search looked at.
+            Some(_) if over <= dearest => Led::Dearer((dearest - least(start.0, start.1)) as f64 / 20.0 + 40.0),
+            Some(end) => {
+                let mut pts = vec![b, b1];
+                let mut at = end;
+                while from[at] != usize::MAX {
+                    at = from[at];
+                    let cell = at / 4;
+                    pts.push((xs[cell / ny], ys[cell % ny]));
+                }
+                pts.push(a);
+                pts.reverse();
+                // Only the corners stay.
+                pts.dedup_by(|p, q| (p.0 - q.0).abs() < 0.5 && (p.1 - q.1).abs() < 0.5);
+                let mut corners: Vec<(f64, f64)> = Vec::new();
+                for p in pts {
+                    while corners.len() >= 2 {
+                        let (m, l) = (corners[corners.len() - 1], corners[corners.len() - 2]);
+                        let straight = ((l.0 - m.0).abs() < 0.5 && (m.0 - p.0).abs() < 0.5)
+                            || ((l.1 - m.1).abs() < 0.5 && (m.1 - p.1).abs() < 0.5);
+                        if !straight {
+                            break;
+                        }
+                        corners.pop();
+                    }
+                    corners.push(p);
+                }
+                Led::Way(corners)
+            }
+        };
+        ways.found.borrow_mut().insert(mark, led.clone());
+        led
     }
-    Some(corners)
 }
 
 /// Whether a line of the usual shape between these sides is one to draw: it leaves and arrives
@@ -1162,26 +1373,33 @@ fn tidy_line(line: &[(f64, f64)], s: Block, t: Block, sides: (&str, &str), walls
 /// Where there is no clear way at all (a side that is walled in), the way that runs through the
 /// least. Connections that are not flows (message flows, associations) may cross what they like,
 /// but get a line around their own two nodes when their sides do not face each other.
-fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f64)>)]) -> Option<Vec<(f64, f64)>> {
+fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f64)>)], seen: &Seen) -> Option<Vec<(f64, f64)>> {
     let (s, t) = ends(g, e)?;
     let sides = sides_of(e);
     let flow = e.is_flow();
-    let walls = if flow { walls(g, e, names) } else { Vec::new() };
-    let wings = if flow { wings(g, &names.inward) } else { Vec::new() };
+    let walls = if flow { seen.walls(g, e, names) } else { Rc::default() };
+    let wings: &[Rect] = if flow { seen.wings(g, names) } else { &[] };
     let laid: Vec<Laid> = drawn
         .iter()
         .filter(|_| flow)
         .map(|(i, line)| {
             let other = &g.edges[*i];
-            let mut stretches: Vec<(Stretch, bool)> = line.windows(2).map(|w| ((w[0], w[1]), false)).collect();
+            let mut stretches: Vec<Run> =
+                line.windows(2).map(|w| Run { stretch: (w[0], w[1]), free: false, parts: [false; 2] }).collect();
             let last = stretches.len().saturating_sub(1);
             // Flows that leave a node by the same side run out of it as one line, and flows that
-            // arrive by the same side run into it as one.
+            // arrive by the same side run into it as one. Where the other line turns off, the two part.
             if other.source == e.source && sides_of(other).0 == sides.0 {
-                stretches[0].1 = true;
+                stretches[0].free = true;
+                if last > 0 {
+                    stretches[1].parts[0] = true;
+                }
             }
             if other.target == e.target && sides_of(other).1 == sides.1 {
-                stretches[last].1 = true;
+                stretches[last].free = true;
+                if last > 0 {
+                    stretches[last - 1].parts[1] = true;
+                }
             }
             // A flow that arrives where another leaves (the sides were set so by hand) cannot but
             // run along it for the first steps.
@@ -1190,18 +1408,18 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
                 let part = (20.0 / length.max(1.0)).min(1.0);
                 (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part)
             };
-            if other.source == e.target && sides_of(other).0 == sides.1 && !stretches[0].1 {
-                let (from, to) = stretches[0].0;
+            if other.source == e.target && sides_of(other).0 == sides.1 && !stretches[0].free {
+                let (from, to) = stretches[0].stretch;
                 let cut = short(from, to);
-                stretches[0].0 = (cut, to);
-                stretches.insert(0, ((from, cut), true));
+                stretches[0].stretch = (cut, to);
+                stretches.insert(0, Run { stretch: (from, cut), free: true, parts: [false; 2] });
             }
             let last = stretches.len() - 1;
-            if other.target == e.source && sides_of(other).1 == sides.0 && !stretches[last].1 {
-                let (from, to) = stretches[last].0;
+            if other.target == e.source && sides_of(other).1 == sides.0 && !stretches[last].free {
+                let (from, to) = stretches[last].stretch;
                 let cut = short(to, from);
-                stretches[last].0 = (from, cut);
-                stretches.push(((cut, to), true));
+                stretches[last].stretch = (from, cut);
+                stretches.push(Run { stretch: (cut, to), free: true, parts: [false; 2] });
             }
             Laid { line, stretches }
         })
@@ -1217,13 +1435,13 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
     if e.source != e.target {
         for detour in [kept, None] {
             let line = usual(detour);
-            if tidy_line(&line, s, t, sides, &walls, &wings) && apart(&line) {
+            if tidy_line(&line, s, t, sides, &walls, wings) && apart(&line) {
                 return Some(line);
             }
         }
         if flow && sides.0 == sides.1 && matches!(sides.0, "bottom" | "top") {
             let further = detours(s, t, sides.0 == "bottom", &walls).into_iter().map(|d| usual(Some(d)));
-            if let Some(line) = further.into_iter().find(|line| tidy_line(line, s, t, sides, &walls, &wings) && apart(line)) {
+            if let Some(line) = further.into_iter().find(|line| tidy_line(line, s, t, sides, &walls, wings) && apart(line)) {
                 return Some(line);
             }
         }
@@ -1238,8 +1456,8 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
         }
         for (room, stubs) in rooms {
             for stub in stubs {
-                let ask = Ask { walls: &walls, wings: &wings, laid: &laid, room, shares, soft: false, stub: *stub };
-                if let Some(line) = way_around(s, t, sides, &ask) {
+                let ask = Ask { walls: &walls, wings, laid: &laid, room, shares, soft: false, stub: *stub };
+                if let Some(line) = way_around(s, t, sides, &ask, seen.ways) {
                     return Some(line);
                 }
             }
@@ -1249,8 +1467,8 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
     // another runs through less.
     let through = |line: &[(f64, f64)]| walls.iter().filter(|w| w.hit(line)).count();
     let plain = usual(kept);
-    let ask = Ask { walls: &walls, wings: &wings, laid: &laid, room: Room::None, shares: true, soft: true, stub: 3.0 };
-    match way_around(s, t, sides, &ask) {
+    let ask = Ask { walls: &walls, wings, laid: &laid, room: Room::None, shares: true, soft: true, stub: 3.0 };
+    match way_around(s, t, sides, &ask, seen.ways) {
         Some(line) if through(&line) < through(&plain) => Some(line),
         _ => Some(plain),
     }
@@ -1258,9 +1476,9 @@ fn line_for(g: &Graph, e: &Edge, names: &NameSides, drawn: &[(usize, Vec<(f64, f
 
 /// The line of every edge. Each flow alone first; then, the shortest first, every flow that
 /// would run along another or cross one is led past those that are already drawn.
-fn all_lines(g: &Graph, names: &NameSides, again: usize) -> Vec<(usize, Vec<(f64, f64)>)> {
+fn all_lines(g: &Graph, names: &NameSides, again: usize, seen: &Seen) -> Vec<(usize, Vec<(f64, f64)>)> {
     let mut lines: Vec<(usize, Vec<(f64, f64)>)> =
-        g.edges.iter().enumerate().filter_map(|(i, e)| line_for(g, e, names, &[]).map(|l| (i, l))).collect();
+        g.edges.iter().enumerate().filter_map(|(i, e)| line_for(g, e, names, &[], seen).map(|l| (i, l))).collect();
     let length = |line: &[(f64, f64)]| line.windows(2).map(|w| (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs()).sum::<f64>();
     let mut order: Vec<usize> = (0..lines.len()).filter(|n| g.edges[lines[*n].0].is_flow()).collect();
     order.sort_by(|p, q| length(&lines[*p].1).partial_cmp(&length(&lines[*q].1)).unwrap().then(p.cmp(q)));
@@ -1271,7 +1489,7 @@ fn all_lines(g: &Graph, names: &NameSides, again: usize) -> Vec<(usize, Vec<(f64
             let (shared, crossing) = conflicts(line, other);
             !shared.is_empty() || !crossing.is_empty()
         });
-        if clash && let Some(better) = line_for(g, &g.edges[*i], names, &drawn) {
+        if clash && let Some(better) = line_for(g, &g.edges[*i], names, &drawn, seen) {
             lines[n].1 = better;
         }
         drawn.push(lines[n].clone());
@@ -1293,19 +1511,22 @@ fn all_lines(g: &Graph, names: &NameSides, again: usize) -> Vec<(usize, Vec<(f64
     let through = |n: usize, line: &[(f64, f64)]| {
         let e = &g.edges[edge_of[n]];
         let Some((s, t)) = ends(g, e) else { return 0 };
-        walls(g, e, names).iter().filter(|w| w.hit(line)).count()
-            + wings(g, &names.inward).iter().filter(|r| through(line, **r)).count()
+        seen.walls(g, e, names).iter().filter(|w| w.hit(line)).count()
+            + seen.wings(g, names).iter().filter(|r| through(line, **r)).count()
             + [s, t].iter().filter(|(p, size)| passes_through(line, *p, *size)).count()
     };
     for _ in 0..again {
         let mut better = false;
         for n in order.iter().copied() {
-            let others: Vec<(usize, Vec<(f64, f64)>)> = order.iter().filter(|m| **m != n).map(|m| lines[*m].clone()).collect();
-            let now = trouble(&lines[n].1, &others);
+            let now = order.iter().filter(|m| **m != n).fold((0, 0), |(shared, crossing), m| {
+                let (s, c) = conflicts(&lines[n].1, &lines[*m].1);
+                (shared + s.len(), crossing + c.len())
+            });
             if now.1 == 0 {
                 continue;
             }
-            let found = line_for(g, &g.edges[lines[n].0], names, &others)
+            let others: Vec<(usize, Vec<(f64, f64)>)> = order.iter().filter(|m| **m != n).map(|m| lines[*m].clone()).collect();
+            let found = line_for(g, &g.edges[lines[n].0], names, &others, seen)
                 .filter(|line| trouble(line, &others) < now && through(n, line) <= through(n, &lines[n].1));
             if let Some(line) = found {
                 lines[n].1 = line;
@@ -1334,10 +1555,10 @@ fn all_lines(g: &Graph, names: &NameSides, again: usize) -> Vec<(usize, Vec<(f64
                 };
                 let before = both(&lines[n], &lines[m].1);
                 for (first, second) in [(m, n), (n, m)] {
-                    let Some(a) = line_for(g, &g.edges[lines[first].0], names, &rest) else { continue };
+                    let Some(a) = line_for(g, &g.edges[lines[first].0], names, &rest, seen) else { continue };
                     let mut with = rest.clone();
                     with.push((lines[first].0, a));
-                    let Some(b) = line_for(g, &g.edges[lines[second].0], names, &with) else { continue };
+                    let Some(b) = line_for(g, &g.edges[lines[second].0], names, &with, seen) else { continue };
                     let a = with.pop().unwrap();
                     let clear = through(first, &a.1) <= through(first, &lines[first].1)
                         && through(second, &b) <= through(second, &lines[second].1);
@@ -1765,7 +1986,8 @@ pub fn drawing(g: &Graph) -> Drawing {
     let titles: Vec<Rect> = title_boxes(g).into_iter().map(|(_, r)| r).collect();
     // The lines keep out of the names and the names out of the lines: until neither moves.
     let mut names = NameSides::new();
-    let mut lines = all_lines(g, &names, AGAIN);
+    let ways = Ways::default();
+    let mut lines = all_lines(g, &names, AGAIN, &Seen::new(&ways));
     for _ in 0..4 {
         let usual_labels: Vec<Rect> = lines.iter().flat_map(|(i, l)| usual_label(g, &g.edges[*i], l)).map(|(_, r)| r).collect();
         let mut picked = NameSides { inward: hang_inward(g, &lines, &names.inward), ..NameSides::new() };
@@ -1798,7 +2020,7 @@ pub fn drawing(g: &Graph) -> Drawing {
         if settled {
             break;
         }
-        lines = all_lines(g, &names, AGAIN);
+        lines = all_lines(g, &names, AGAIN, &Seen::new(&ways));
     }
     let mut name_boxes: Vec<Rect> = Vec::new();
     for n in &g.nodes {
@@ -1978,6 +2200,14 @@ fn common_ends(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// How two lines get in each other's way: the stretches they share (beyond the one out of a
 /// common start or into a common end), and the points where they cross or touch.
 fn conflicts(a: &[(f64, f64)], b: &[(f64, f64)]) -> (Vec<Stretch>, Vec<(f64, f64)>) {
+    // Most lines of a large picture come nowhere near each other.
+    let bounds = |line: &[(f64, f64)]| {
+        line.iter()
+            .fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |r, p| (r.0.min(p.0), r.1.min(p.1), r.2.max(p.0), r.3.max(p.1)))
+    };
+    if !overlap(grow(bounds(a), NEAR + 1.0), bounds(b)) {
+        return (Vec::new(), Vec::new());
+    }
     let ends = common_ends(a, b);
     let (allowed, shared): (Vec<Stretch>, Vec<Stretch>) =
         together(a, b).into_iter().partition(|s| ends.iter().any(|e| on_stretch(*e, s)));
@@ -2077,6 +2307,9 @@ pub fn untidy(g: &Graph) -> Vec<String> {
 /// its way whatever its sides are.
 pub fn assign_handles(g: &mut Graph, force: bool) {
     let centers: HashMap<String, Position> = g.nodes.iter().map(|n| (n.id.clone(), n.center())).collect();
+    // The names are where they usually are while the sides are picked.
+    let ways = Ways::default();
+    let seen = Seen::new(&ways);
     let mut picked: Vec<(usize, &'static str, &'static str, Option<Option<f64>>)> = Vec::new();
     for (i, e) in g.edges.iter().enumerate() {
         if !force && e.source_handle.is_some() && e.target_handle.is_some() {
@@ -2108,7 +2341,7 @@ pub fn assign_handles(g: &mut Graph, force: bool) {
         // an association to a note may cross what it likes.
         let free = force || (e.source_handle.is_none() && e.target_handle.is_none());
         if free && e.source != e.target && e.is_flow() {
-            let (sides, detour) = clear_sides(g, e, usual);
+            let (sides, detour) = clear_sides(g, e, usual, &seen);
             picked.push((i, sides.0, sides.1, Some(detour)));
         } else {
             picked.push((i, usual.0, usual.1, None));
@@ -2135,7 +2368,7 @@ pub fn assign_handles(g: &mut Graph, force: bool) {
             None => {}
         }
     }
-    untangle(g, &free, AGAIN);
+    untangle(g, &free, AGAIN, &seen);
 }
 
 /// What is wrong with one line among the others: how many times it runs through something or
@@ -2146,9 +2379,10 @@ fn trouble_of(
     i: usize,
     line: &[(f64, f64)],
     others: &[(usize, Vec<(f64, f64)>)],
+    seen: &Seen,
 ) -> (usize, usize) {
     let e = &g.edges[i];
-    let mut hard = walls(g, e, names).iter().filter(|w| w.hit(line)).count();
+    let mut hard = seen.walls(g, e, names).iter().filter(|w| w.hit(line)).count();
     if let Some((s, t)) = ends(g, e).filter(|_| e.source != e.target) {
         hard += [s, t].iter().filter(|(p, size)| passes_through(line, *p, *size)).count();
     }
@@ -2163,13 +2397,13 @@ fn trouble_of(
 
 /// What is wrong with the lines of the flows of a graph, all in all, and which edges (by index)
 /// have a part in it.
-fn trouble(g: &Graph, names: &NameSides, lines: &[(usize, Vec<(f64, f64)>)]) -> ((usize, usize), Vec<usize>) {
+fn trouble(g: &Graph, names: &NameSides, lines: &[(usize, Vec<(f64, f64)>)], seen: &Seen) -> ((usize, usize), Vec<usize>) {
     let (mut hard, mut crossed) = (0, 0);
     let mut part = Vec::new();
     for (i, line) in lines {
-        let (h, c) = trouble_of(g, names, *i, line, lines);
+        let (h, c) = trouble_of(g, names, *i, line, lines, seen);
         // What two lines do to each other is counted at both.
-        let own = trouble_of(g, names, *i, line, &[]).0;
+        let own = trouble_of(g, names, *i, line, &[], seen).0;
         hard += own * 2 + (h - own);
         crossed += c;
         if (h, c) != (0, 0) {
@@ -2186,16 +2420,16 @@ const UNTANGLED: usize = 16;
 /// Where the lines of the flows whose sides were just picked get in each other's way, or cannot
 /// be led clear of a node, tries their other sides and keeps what leaves less wrong: first
 /// fewer lines through something or along each other, then fewer crossings.
-fn untangle(g: &mut Graph, free: &[usize], again: usize) {
+fn untangle(g: &mut Graph, free: &[usize], again: usize, seen: &Seen) {
     if free.is_empty() {
         return;
     }
     let names = NameSides::new();
     let flows = |g: &Graph| -> Vec<(usize, Vec<(f64, f64)>)> {
-        all_lines(g, &names, again).into_iter().filter(|(i, _)| g.edges[*i].is_flow()).collect()
+        all_lines(g, &names, again, seen).into_iter().filter(|(i, _)| g.edges[*i].is_flow()).collect()
     };
     let mut lines = flows(g);
-    let (mut now, part) = trouble(g, &names, &lines);
+    let (mut now, part) = trouble(g, &names, &lines, seen);
     let mut changed: Vec<(usize, Edge)> = Vec::new();
     for i in free.iter().copied().filter(|i| part.contains(i)).take(UNTANGLED) {
         if now == (0, 0) {
@@ -2209,7 +2443,7 @@ fn untangle(g: &mut Graph, free: &[usize], again: usize) {
         let others: Vec<(usize, Vec<(f64, f64)>)> = lines.iter().filter(|(j, _)| *j != i).cloned().collect();
         let kept = g.edges[i].clone();
         // Each other pair of sides, with the line led past the others as they are drawn now.
-        let mut best = (trouble_of(g, &names, i, &line, &others), None);
+        let mut best = (trouble_of(g, &names, i, &line, &others, seen), None);
         let leaves = outward(g, &kept);
         for sides in [("right", "left")].iter().chain(OTHER_SIDES) {
             if (Some(sides.0), Some(sides.1)) == (kept.source_handle.as_deref(), kept.target_handle.as_deref())
@@ -2221,8 +2455,8 @@ fn untangle(g: &mut Graph, free: &[usize], again: usize) {
             let e = &mut g.edges[i];
             (e.source_handle, e.target_handle) = (Some(sides.0.into()), Some(sides.1.into()));
             e.data.remove(DETOUR);
-            if let Some(line) = line_for(g, &g.edges[i], &names, &others) {
-                let found = trouble_of(g, &names, i, &line, &others);
+            if let Some(line) = line_for(g, &g.edges[i], &names, &others, seen) {
+                let found = trouble_of(g, &names, i, &line, &others, seen);
                 if found < best.0 {
                     best = (found, Some(*sides));
                 }
@@ -2235,7 +2469,7 @@ fn untangle(g: &mut Graph, free: &[usize], again: usize) {
         (e.source_handle, e.target_handle) = (Some(sides.0.into()), Some(sides.1.into()));
         e.data.remove(DETOUR);
         let again = flows(g);
-        let (found, _) = trouble(g, &names, &again);
+        let (found, _) = trouble(g, &names, &again, seen);
         if found < now {
             (now, lines) = (found, again);
             changed.push((i, kept));
@@ -2248,7 +2482,7 @@ fn untangle(g: &mut Graph, free: &[usize], again: usize) {
     for (i, usual) in changed {
         let other = std::mem::replace(&mut g.edges[i], usual);
         let again = flows(g);
-        let (found, _) = trouble(g, &names, &again);
+        let (found, _) = trouble(g, &names, &again, seen);
         if found <= now {
             now = found;
         } else {
