@@ -12,8 +12,11 @@ export interface RunRef {
   paused?: Pause | null;
 }
 
-/** Pause, resume and stop: a person's hand on a whole run. Nothing is shown for a run that ended. */
-export function RunControls({ run, onChanged, labels = true }: { run: RunRef; onChanged?: (view: ItemView) => void; labels?: boolean }) {
+/** Pause, resume and stop: a person's hand on what runs by itself. They show only while the run
+ * has something automated open (`automated`: a command, a timer, an answer awaited) or is paused:
+ * a run that waits for a person has nothing to pause, and its step has its own buttons. Nothing
+ * is shown for a run that ended. */
+export function RunControls({ run, automated, onChanged, labels = true }: { run: RunRef; automated: boolean; onChanged?: (view: ItemView) => void; labels?: boolean }) {
   const client = useQueryClient();
   const [actor] = useActor();
   const who = actor || undefined;
@@ -27,6 +30,7 @@ export function RunControls({ run, onChanged, labels = true }: { run: RunRef; on
   const resume = useMutation({ mutationFn: () => api.itemResume(run.id, who), onSuccess: done });
   const stop = useMutation({ mutationFn: () => api.itemStop(run.id, who), onSuccess: done });
   if (run.status === "completed") return null;
+  if (run.status === "in_progress" && !run.paused && !automated) return null;
   const busy = start.isPending || pause.isPending || resume.isPending || stop.isPending;
   const text = (label: string) => (labels ? ` ${label}` : "");
   const paused = run.paused ?? null;
@@ -61,6 +65,7 @@ export function RunControls({ run, onChanged, labels = true }: { run: RunRef; on
           Paused with '{paused.item_name}'
         </span>
       )}
+      {run.status === "in_progress" && (
       <button
         className="btn small"
         onClick={() => confirm(`Stop '${run.name}' for good? What is open in it is cancelled, and it cannot be resumed.`) && stop.mutate()}
@@ -71,6 +76,7 @@ export function RunControls({ run, onChanged, labels = true }: { run: RunRef; on
         <Icon name="stop" size={13} />
         {text("Stop")}
       </button>
+      )}
       <ErrorBox error={start.error ?? pause.error ?? resume.error ?? stop.error} />
     </span>
   );
@@ -174,7 +180,7 @@ export function OpenRuns({ processId, open, most = 3 }: { processId: string; ope
             {run.name}
           </Link>
           <ItemPill status={run.status} outcome={run.outcome} paused={run.paused} />
-          <RunControls run={run} labels={false} />
+          <RunControls run={run} automated={run.automated === true} labels={false} />
         </li>
       ))}
       {runs.length > most && <li className="muted small">and {runs.length - most} more on the Items tab</li>}

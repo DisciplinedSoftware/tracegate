@@ -1,9 +1,9 @@
 // A run followed step by step through the running desktop: Run on a process of the guided
 // example starts a run and opens it; a step tells what to do and cannot be closed before what it
-// asks for is handed in; a gate shows what an earlier step handed in and asks for its own;
-// the run is paused (nothing can be closed, over REST either), resumed and stopped for good.
-// The Items tab and the process's card pause a run from where it is listed, and the editor shows
-// what a step asks for.
+// asks for is handed in; a gate shows what an earlier step handed in and asks for its own. A run
+// that waits for a person shows no pause or stop; one that waits at a timer is paused, resumed
+// and stopped for good, from its page, its row of the Items tab and its process's card. Run asks
+// for the variables a process reads, and the editor shows what a step asks for.
 //   node --import ./auth.mjs guided.mjs
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
@@ -83,11 +83,14 @@ await card.getByRole("button", { name: "Hand in", exact: true }).click();
 await card.getByRole("link", { name: /example\.com\/reviews\/17/ }).waitFor();
 await yes.and(page.locator(":enabled")).waitFor();
 
-// Pause: the run says so, nothing of it can be closed (in the page or over REST), then resume.
-await page.getByRole("button", { name: "Pause Run 1" }).click();
+// A run that waits for a person has nothing to pause or stop: the step has its own buttons.
+assert.equal(await page.getByRole("button", { name: /^(Pause|Stop) Run 1$/ }).count(), 0, "no pause or stop on a manual step");
+assert.equal((await item()).tracking.automated, false);
+// Paused all the same (over the API): the run says so, nothing of it can be closed (in the page
+// or over REST), and the page offers to resume it.
+await ok("POST", `/items/${itemId}/pause`, { actor: "e2e" });
 await page.getByRole("status").getByText(/Nothing starts and no step can be closed until it is resumed/).waitFor();
 assert.equal(await yes.isDisabled(), true, "a paused run's gate cannot be decided");
-assert.ok((await item()).paused, "the item is paused");
 const gate = (await item()).tracking.actions[0];
 const whilePaused = await call("POST", `/items/${itemId}/states/close`, { visit_id: gate.visit_id, outcomes: [gate.outcomes.find((o) => o.name === "yes").edge_id] });
 assert.equal(whilePaused.status, 409, JSON.stringify(whilePaused.body));
@@ -114,11 +117,43 @@ let view = await item();
 assert.deepEqual(view.variables.inventory.evidence.map((e) => [e.role, e.name]), [["file_map", "file-map.md"]]);
 assert.equal(view.variables.files_mapped.evidence[0].role, "mapping_review");
 
+// Where the runs are listed, a run that waits for a person has no controls either.
+await page.goto(`${base}/processes/${proc.id}`);
+await page.getByRole("tab", { name: /^Items \(/ }).click();
+const manual = page.getByRole("row", { name: /Run 1/ });
+await manual.getByRole("link", { name: "Step by step" }).waitFor();
+assert.equal(await manual.getByRole("button").count(), 0, "no controls on a run that waits for a person");
+
+// A run with something that goes by itself (here a timer): pause, resume and stop are its controls.
+const timed = await ok("POST", "/processes", {
+  source: `name: Wait then review ${Date.now().toString(36)}
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: wait, kind: "bpmn:intermediateEvent", name: Wait for the night, data: { event_type: timer, duration: 1h } }
+  - { id: review, kind: "bpmn:task", name: Review }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: wait }
+  - { from: wait, to: review }
+  - { from: review, to: end }
+`,
+});
+await page.goto(`${base}/processes/${timed.id}`);
+await page.getByRole("button", { name: "Run", exact: true }).click();
+await page.waitForURL(/\/runs\//);
+const timedId = page.url().split("/runs/")[1];
+await step("Wait for the night").getByText(/Waits for its timer/).waitFor();
+assert.equal((await ok("GET", `/items/${timedId}`)).tracking.automated, true);
+await page.getByRole("button", { name: "Pause Run 1" }).click();
+await page.getByRole("status").getByText(/Nothing starts and no step can be closed until it is resumed/).waitFor();
+assert.ok((await ok("GET", `/items/${timedId}`)).paused, "the run is paused");
+await page.getByRole("button", { name: "Resume Run 1" }).click();
+await page.getByRole("status").waitFor({ state: "detached" });
 // Stop, for good: the page asks first, the run ends as stopped and says so on both of its pages.
 page.once("dialog", (d) => d.accept());
 await page.getByRole("button", { name: "Stop Run 1" }).click();
 await page.getByRole("heading", { name: "Stopped" }).waitFor();
-view = await item();
+view = await ok("GET", `/items/${timedId}`);
 assert.equal(view.status, "completed");
 assert.equal(view.outcome, "stopped");
 await page.getByRole("button", { name: "Stop Run 1" }).waitFor({ state: "detached" });
@@ -127,9 +162,9 @@ await page.getByRole("link", { name: "Details" }).click();
 await page.waitForURL(/\/items\//);
 await page.getByRole("heading", { name: "Stopped" }).waitFor();
 
-// The Items tab: a run is paused and resumed from its row, and opens step by step from there.
-const second = await ok("POST", "/items", { process_id: proc.id, name: "Second run" });
-await page.goto(`${base}/processes/${proc.id}`);
+// The Items tab: such a run is paused and resumed from its row, and opens step by step from there.
+const second = await ok("POST", "/items", { process_id: timed.id, name: "Second run" });
+await page.goto(`${base}/processes/${timed.id}`);
 await page.getByRole("tab", { name: /^Items \(/ }).click();
 const row = page.getByRole("row", { name: /Second run/ });
 await row.getByRole("button", { name: "Pause Second run" }).click();
@@ -140,11 +175,11 @@ await row.getByRole("button", { name: "Resume Second run" }).click();
 await row.getByText("Paused").waitFor({ state: "detached" });
 await row.getByRole("link", { name: "Step by step" }).click();
 await page.waitForURL(new RegExp(`/runs/${second.id}`));
-await step("Take the inventory").waitFor();
+await step("Wait for the night").waitFor();
 
 // The list of processes: a process's runs under way are there with their controls, and Run.
 await page.goto(`${base}/processes`);
-const tile = page.locator(".card", { hasText: proc.name });
+const tile = page.locator(".card", { hasText: timed.name });
 await tile.getByRole("button", { name: "Run", exact: true }).waitFor();
 const under = tile.getByRole("list", { name: "Runs under way" });
 await under.getByRole("link", { name: "Second run" }).waitFor();
@@ -155,6 +190,10 @@ await tile.screenshot({ path: `${shots}/guided-card.png` });
 await under.getByRole("button", { name: "Resume Second run" }).click();
 await under.getByText("Paused").waitFor({ state: "detached" });
 assert.ok(!(await ok("GET", `/items/${second.id}`)).paused, "resumed");
+// The manual run is listed on its process's card, without controls.
+const plain = page.locator(".card", { hasText: proc.name }).getByRole("list", { name: "Runs under way" });
+await plain.getByRole("link", { name: "Run 1" }).waitFor();
+assert.equal(await plain.getByRole("button").count(), 0);
 
 // A process whose command reads a variable: Run asks for it first, the command's step is shown
 // under way, and the person's step after it shows what the command's result left as evidence.

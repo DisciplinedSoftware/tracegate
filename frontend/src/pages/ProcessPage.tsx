@@ -1569,7 +1569,7 @@ function ItemsTab({ process }: { process: Process }) {
                     <Link className="btn small" to={`/runs/${i.id}`} title="Follow this run step by step">
                       Step by step
                     </Link>
-                    {!i.parent_item_id && <RunControls run={i} labels={false} />}
+                    {!i.parent_item_id && <RunControls run={i} automated={i.automated === true} labels={false} />}
                   </td>
                 </tr>
               ))}

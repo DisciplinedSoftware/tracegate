@@ -837,6 +837,9 @@ export interface Receiver {
 }
 
 export interface Tracking {
+  /** Something other than a person has work open in the run (a command, a timer, an answer
+   * awaited, a run it called that has): false when every open step waits for a person. */
+  automated?: boolean;
   current: Visit[];
   pending: Visit[];
   waiting: Visit[];
@@ -1240,6 +1243,8 @@ export interface ResourceStatus {
 export interface ItemRow extends Item {
   /** The pause in force for it, if any. */
   paused?: Pause | null;
+  /** Something other than a person has work open in it: see `Tracking.automated`. */
+  automated?: boolean;
   process_name: string;
   current: string[];
   pending: string[];

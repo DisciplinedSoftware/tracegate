@@ -66,6 +66,10 @@ fn a_paused_run_is_handed_nothing_and_moved_by_no_one_until_it_is_resumed() {
     let p = process(&app, BUILD);
     let a = start(&app, &p, "a");
     start(&app, &p, "b");
+    // A command is queued for it: there is something to pause.
+    assert_eq!(item(&app, &a)["tracking"]["automated"], true);
+    let listed = run(&app, "item_list", json!({ "process_id": p["id"] }));
+    assert!(listed["items"].as_array().unwrap().iter().all(|i| i["automated"] == true), "{listed}");
 
     let refused = fails(&app, "item_resume", json!({ "item_id": a }));
     assert!(refused.contains("is not paused"), "{refused}");
@@ -126,7 +130,9 @@ fn a_paused_run_is_handed_nothing_and_moved_by_no_one_until_it_is_resumed() {
     assert_eq!(current(&app, &a), ["sign"]);
     let refused = fails(&app, "state_close", json!({ "item_id": a, "node_id": "sign" }));
     assert!(refused.contains("is paused"), "{refused}");
-    run(&app, "item_resume", json!({ "item_id": a }));
+    let resumed = run(&app, "item_resume", json!({ "item_id": a }));
+    // It waits for a person's sign-off and nothing else: nothing goes by itself.
+    assert_eq!(resumed["tracking"]["automated"], false);
     let ended = run(&app, "state_close", json!({ "item_id": a, "node_id": "sign" }));
     assert_eq!(ended["status"], "completed");
     assert_eq!(ended["pauses"].as_array().unwrap().len(), 3, "every pause is kept, from when to when");

@@ -313,7 +313,7 @@ export function RunPage() {
           <ItemPill status={it.status} outcome={it.outcome} paused={it.paused} />
         </div>
         <div className="head-actions">
-          <RunControls run={it} onChanged={done} />
+          <RunControls run={it} automated={it.tracking.automated === true} onChanged={done} />
           <Link className="btn small" to={`/items/${it.id}`} title="The diagram, variables, jobs, checks and the full history of this run">
             Details
           </Link>

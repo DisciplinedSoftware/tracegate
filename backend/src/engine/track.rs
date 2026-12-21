@@ -181,6 +181,10 @@ pub struct Tracking {
     pub children: Vec<ChildItem>,
     /// Event sub-processes that can start now: of the process itself and of the sub-processes the item is inside.
     pub event_subs: Vec<EventSubOption>,
+    /// Whether something other than a person has work open in the run: a command queued or
+    /// running, a timer, an event, an answer from outside, the engine, or a run it called that
+    /// has. False when every open step waits for a person: there is then nothing to pause.
+    pub automated: bool,
 }
 
 /// What an event with several definitions waits for, in words: `signal ping, message poke`, or
@@ -309,7 +313,29 @@ pub fn tracking(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Tracking> {
         }
         action.uses = crate::asks::used(ctx.tx, &item.id, node)?;
     }
+    tracking.automated = automated(ctx, &tracking.actions)?;
     Ok(tracking)
+}
+
+/// Whether any open step is someone's other than a person's to move on (see `Tracking::automated`).
+/// A step that waits to be started waits for a person, whoever does it afterwards; one that holds
+/// inner steps is judged by them; a call by the run it called.
+fn automated(ctx: &Ctx, actions: &[AvailableAction]) -> Result<bool> {
+    for a in actions.iter().filter(|a| a.action == "close") {
+        match a.performer.as_str() {
+            "person" | "steps" => {}
+            "process" => {
+                let Some(child) = a.child.as_ref().filter(|c| c.status != "completed") else { return Ok(true) };
+                let Ok(item) = db::load_item(ctx.tx, &child.item_id) else { return Ok(true) };
+                let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
+                if tracking(ctx, &item, &p.graph)?.automated {
+                    return Ok(true);
+                }
+            }
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
 }
 
 /// What to say about a condition of a state that a worker was asked for and did not answer.
@@ -693,5 +719,6 @@ pub fn derive(
         problems,
         children: children.to_vec(),
         event_subs,
+        automated: false,
     }
 }

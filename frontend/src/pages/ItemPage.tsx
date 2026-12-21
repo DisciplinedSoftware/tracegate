@@ -143,7 +143,7 @@ export function ItemPage() {
             ) : (
               <span className="ellipsis">{it.external_ref}</span>
             ))}
-          <RunControls run={it} />
+          <RunControls run={it} automated={it.tracking.automated === true} />
           <Link className="btn small" to={`/runs/${it.id}`} title="Follow this run step by step: what is to do now, and what it asks for">
             Step by step
           </Link>

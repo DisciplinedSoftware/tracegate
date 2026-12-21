@@ -357,6 +357,7 @@ fn item_list(ctx: &Ctx, input: ListInput) -> Result<Value> {
         row["rework_count"] = json!(t.rework_count);
         row["problems"] = json!(t.problems);
         row["paused"] = json!(crate::pause::of(ctx.tx, &item.id)?);
+        row["automated"] = json!(t.automated);
         row["parent_name"] = json!(item.parent_item_id.as_deref().and_then(|id| db::load_item(ctx.tx, id).ok()).map(|p| p.name));
         rows.push(row);
     }
