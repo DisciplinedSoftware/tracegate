@@ -216,6 +216,7 @@ pub fn registry() -> &'static [Op] {
         ops.extend(resources::ops());
         ops.extend(crate::publish::ops());
         ops.extend(crate::bypass::ops());
+        ops.extend(crate::pause::ops());
         ops.extend(crate::person_keys::ops());
         // Results and reconciliations may cite file:// evidence: read it before the transaction.
         for o in &mut ops {

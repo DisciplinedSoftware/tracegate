@@ -254,7 +254,10 @@ pub fn queue(ctx: &Ctx) -> Result<Vec<Candidate>> {
             project_id: r.get(12)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let all: Vec<Candidate> = rows.collect::<rusqlite::Result<_>>()?;
+    // The work of a paused run is not handed out, and holds nothing back while it rests.
+    let paused = crate::pause::paused_items(ctx.tx)?;
+    Ok(all.into_iter().filter(|c| !paused.contains(&c.item_id)).collect())
 }
 
 /// A hold in force.

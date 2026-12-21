@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod model;
 pub mod ops;
 pub mod owner;
+pub mod pause;
 pub mod person_keys;
 pub mod publish;
 pub mod seed;

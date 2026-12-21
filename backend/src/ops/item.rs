@@ -281,9 +281,16 @@ pub struct ItemView {
     /// running, cancelled, closed without result) and every receipt, current or not.
     #[serde(skip_serializing_if = "Option::is_none")]
     gates: Option<Value>,
+    /// The pause in force for it, if a person paused it or the run that called it (`inherited`):
+    /// nothing of it is handed out and no one moves it until `item_resume`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused: Option<crate::pause::Pause>,
+    /// The pauses it had, oldest first, the one in force last.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pauses: Vec<Value>,
 }
 
-fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
+pub(crate) fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     let parent = match &item.parent_item_id {
         Some(id) => db::load_item(ctx.tx, id).ok().map(|parent| ParentRef {
@@ -303,6 +310,8 @@ fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
         None => None,
     };
     Ok(ItemView {
+        paused: crate::pause::of(ctx.tx, &item.id)?,
+        pauses: crate::pause::history(ctx.tx, &item.id)?,
         gates: if p.graph.is_strict() || has_bypasses(ctx, &item.id)? {
             Some(engine::gate_report(ctx, &item, &p.graph)?)
         } else {
@@ -342,6 +351,7 @@ fn item_list(ctx: &Ctx, input: ListInput) -> Result<Value> {
         row["progress_percent"] = json!(t.progress.percent);
         row["rework_count"] = json!(t.rework_count);
         row["problems"] = json!(t.problems);
+        row["paused"] = json!(crate::pause::of(ctx.tx, &item.id)?);
         row["parent_name"] = json!(item.parent_item_id.as_deref().and_then(|id| db::load_item(ctx.tx, id).ok()).map(|p| p.name));
         rows.push(row);
     }
@@ -515,6 +525,7 @@ fn item_update(ctx: &Ctx, input: UpdateInput) -> Result<ItemView> {
 
 fn item_advance(ctx: &Ctx, input: StartItemInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    crate::pause::refuse_if_paused(ctx, &item)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     engine::advance(ctx, &mut item, &p.graph)?;
@@ -692,6 +703,7 @@ fn item_revalidate(ctx: &Ctx, input: RevalidateInput) -> Result<ItemView> {
         return Err(AppError::invalid("say why the action is run again (reason)"));
     }
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    crate::pause::refuse_if_paused(ctx, &item)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     engine::revalidate(ctx, &mut item, &p.graph, &input.node_id, input.actor.as_deref().unwrap_or(""), input.reason.trim())?;
@@ -712,6 +724,7 @@ struct StateStartInput {
 
 fn state_start(ctx: &Ctx, input: StateStartInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    crate::pause::refuse_if_paused(ctx, &item)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let visit = pick_visit(ctx, &item, input.visit_id.as_deref(), input.node_id.as_deref(), "pending")?;
@@ -735,6 +748,7 @@ struct StepStartInput {
 
 fn step_start(ctx: &Ctx, input: StepStartInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    crate::pause::refuse_if_paused(ctx, &item)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let scope = match input.visit_id.as_deref() {
@@ -784,6 +798,7 @@ struct EventSubStartInput {
 
 fn event_sub_start(ctx: &Ctx, input: EventSubStartInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    crate::pause::refuse_if_paused(ctx, &item)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let wanted = input.event_sub.trim();
@@ -853,6 +868,7 @@ struct StateCloseInput {
 
 fn state_close(ctx: &Ctx, input: StateCloseInput) -> Result<ItemView> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    crate::pause::refuse_if_paused(ctx, &item)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), None);
     let visit = pick_visit(ctx, &item, input.visit_id.as_deref(), input.node_id.as_deref(), "active")?;

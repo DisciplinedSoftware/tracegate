@@ -71,6 +71,7 @@ pub const TABLES: &[(&str, &[&str])] = &[
     ("progress_marks", &[]),
     ("capacity_pools", &["updated_at"]),
     ("waits", &[]),
+    ("pauses", &[]),
     ("bypass_rules", &[]),
     ("bypasses", &[]),
     ("people", &[]),

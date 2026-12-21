@@ -178,9 +178,11 @@ enum Deferred {
         variables: Vars,
         all: Vars,
     },
+    /// `outcome`: what the item ends as, `cancelled` or, with a run a person stopped, `stopped`.
     CancelItem {
         item_id: String,
         why: String,
+        outcome: &'static str,
     },
     Message {
         name: String,
@@ -1430,7 +1432,9 @@ impl<'a> Run<'a> {
         self.disarm(&visit.id, why)?;
         let child = visit.meta_str("child_item");
         if !child.is_empty() {
-            self.deferred.push(Deferred::CancelItem { item_id: child.to_string(), why: why.to_string() });
+            // The runs a stopped run called are stopped with it; otherwise they are cancelled.
+            let outcome = if self.item.outcome == crate::pause::STOPPED { crate::pause::STOPPED } else { "cancelled" };
+            self.deferred.push(Deferred::CancelItem { item_id: child.to_string(), why: why.to_string(), outcome });
         }
         let mut meta = db::load_visit(self.ctx.tx, &visit.id)?.meta;
         if let Some(m) = meta.as_object_mut() {
@@ -2057,10 +2061,10 @@ impl<'a> Run<'a> {
 
     /// Ends the item where it is: every open state is interrupted.
     fn end_item(&mut self, outcome: &str, ended: &str, why: &str) -> Result<()> {
+        self.item.outcome = outcome.to_string();
         for v in db::open_visits(self.ctx.tx, &self.item.id)? {
             self.cancel_visit(&v, ended, why)?;
         }
-        self.item.outcome = outcome.to_string();
         Ok(())
     }
 
@@ -2833,7 +2837,8 @@ impl<'a> Run<'a> {
         // Nothing is left open: the item completes, unless the proof it owes is missing on the way it
         // took (a path that ended where no end event looked at it). It then stays in progress, and says
         // why, until a revalidation proves what is missing.
-        let unproven = if open == 0 && self.item.status == "in_progress" {
+        // A run a person stopped claims nothing: it ends as stopped, whatever it left unproven.
+        let unproven = if open == 0 && self.item.status == "in_progress" && self.item.outcome != crate::pause::STOPPED {
             gates::completion_unproven(self.ctx, self.item, g)?
         } else {
             Vec::new()
@@ -2862,6 +2867,7 @@ impl<'a> Run<'a> {
         if open == 0 && item.status == "in_progress" && unproven.is_empty() {
             item.status = "completed".into();
             item.completed_at = Some(at.clone());
+            crate::pause::run_ended(self.ctx.tx, &item.id)?;
             // Nothing listens for a completed item any more: the event sub-processes of the top level stop.
             self.ctx.tx.execute(
                 &format!(
@@ -3214,7 +3220,7 @@ fn follow_up(ctx: &Ctx, step: &Deferred, more: &mut Vec<Deferred>) -> Result<()>
             let variables: Vars = serde_json::from_str(&variables).unwrap_or_default();
             deliver(ctx, sub, &variables, more).map(|_| ())
         }
-        Deferred::CancelItem { item_id, why } => {
+        Deferred::CancelItem { item_id, why, outcome } => {
             let Ok(item) = db::load_item(ctx.tx, item_id) else { return Ok(()) };
             if item.status == "completed" {
                 return Ok(());
@@ -3225,7 +3231,7 @@ fn follow_up(ctx: &Ctx, step: &Deferred, more: &mut Vec<Deferred>) -> Result<()>
                 if run.item.status == "not_started" {
                     run.item.status = "in_progress".into();
                 }
-                run.end_item("cancelled", "cancelled", why)
+                run.end_item(outcome, "cancelled", why)
             })?;
             ctx.tx.execute("UPDATE items SET parent_visit_id = NULL WHERE id = ?1", [item_id])?;
             Ok(())
@@ -3421,7 +3427,7 @@ pub fn close_state(
         }
         let child = visit.meta_str("child_item");
         if !child.is_empty() {
-            run.deferred.push(Deferred::CancelItem { item_id: child.to_string(), why: by_hand.clone() });
+            run.deferred.push(Deferred::CancelItem { item_id: child.to_string(), why: by_hand.clone(), outcome: "cancelled" });
         }
         run.disarm(&visit.id, &by_hand)?;
         set_meta(ctx, &visit.id, |m| {
@@ -3622,6 +3628,18 @@ pub fn advance(ctx: &Ctx, item: &mut Item, graph: &Graph) -> Result<()> {
     on_item(ctx, item, graph, |run| run.reconsider())
 }
 
+/// A person stops a run for good: everything open in it is cancelled, with the commands that run
+/// and the runs it called, and it ends with the outcome `stopped`. The state that called it, if
+/// one did, hears that it did not finish.
+pub fn stop_item(ctx: &Ctx, item: &mut Item, graph: &Graph, why: &str) -> Result<()> {
+    on_item(ctx, item, graph, |run| {
+        if run.item.status == "not_started" {
+            run.item.status = "in_progress".into();
+        }
+        run.end_item(crate::pause::STOPPED, "cancelled", why)
+    })
+}
+
 /// An item is about to be deleted: the items it called are cancelled, and the state that called
 /// it is told.
 pub fn item_removed(ctx: &Ctx, item: &Item) -> Result<()> {
@@ -3630,8 +3648,11 @@ pub fn item_removed(ctx: &Ctx, item: &Item) -> Result<()> {
     let children: Vec<String> = stmt.query_map([&item.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     drop(stmt);
     for child in children {
-        deferred
-            .push(Deferred::CancelItem { item_id: child, why: format!("The item '{}' that called it was deleted.", item.name) });
+        deferred.push(Deferred::CancelItem {
+            item_id: child,
+            why: format!("The item '{}' that called it was deleted.", item.name),
+            outcome: "cancelled",
+        });
     }
     if let (Some(parent_item), Some(parent_visit)) = (&item.parent_item_id, &item.parent_visit_id)
         && item.status != "completed"
@@ -3653,7 +3674,7 @@ pub fn item_removed(ctx: &Ctx, item: &Item) -> Result<()> {
 /// kept, left out of lists, with its history.
 pub fn archive_item(ctx: &Ctx, item: &Item, why: &str) -> Result<()> {
     item_removed(ctx, item)?;
-    drain(ctx, vec![Deferred::CancelItem { item_id: item.id.clone(), why: why.to_string() }])?;
+    drain(ctx, vec![Deferred::CancelItem { item_id: item.id.clone(), why: why.to_string(), outcome: "cancelled" }])?;
     ctx.tx.execute("UPDATE items SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL", params![item.id, now()])?;
     Ok(())
 }
@@ -4311,8 +4332,10 @@ pub fn expire_leases(ctx: &Ctx) -> Result<usize> {
 /// Fires the timers that are due.
 pub fn fire_timers(ctx: &Ctx) -> Result<usize> {
     let due = db::jobs_where(ctx.tx, "kind = 'timer' AND status = 'queued' AND due_at <= ?1", &now())?;
+    // The timers of a paused run wait with it: they fire when it is resumed, if they are due then.
+    let paused = if due.is_empty() { Default::default() } else { crate::pause::paused_items(ctx.tx)? };
     let mut fired = 0;
-    for job in &due {
+    for job in due.iter().filter(|j| !paused.contains(&j.item_id)) {
         // An earlier timer of this round may have interrupted the state this one belonged to.
         if db::load_job(ctx.tx, &job.id)?.status == "queued" {
             work_done(ctx, job, None, None, &Map::new())?;

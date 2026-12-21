@@ -640,6 +640,21 @@ CREATE TABLE IF NOT EXISTS bypasses (
     note          TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS bypasses_item ON bypasses(item_id, node_id);
+-- A run a person paused, from when to when: while one of these is open for a run or for the run
+-- that called it, nothing of it is handed out (no command, no timer, no outside request) and no
+-- person moves it. `ended`: how the pause ended (`resumed`, or the run ended while paused).
+CREATE TABLE IF NOT EXISTS pauses (
+    id         TEXT PRIMARY KEY,
+    item_id    TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    paused_at  TEXT NOT NULL,
+    paused_by  TEXT NOT NULL DEFAULT '',
+    reason     TEXT NOT NULL DEFAULT '',
+    resumed_at TEXT,
+    resumed_by TEXT NOT NULL DEFAULT '',
+    ended      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS pauses_item ON pauses(item_id, paused_at);
+CREATE INDEX IF NOT EXISTS pauses_open ON pauses(item_id) WHERE resumed_at IS NULL;
 -- The people of this desktop who may approve what another person asked for. Names are what each
 -- says they are (`actor`): this names roles, it does not authenticate anyone.
 CREATE TABLE IF NOT EXISTS people (
