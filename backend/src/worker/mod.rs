@@ -151,6 +151,68 @@ fn env_name(variable: &str) -> String {
     variable.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect()
 }
 
+/// A document's name as a file name of the job's folder: its last part, without anything a path
+/// could be made of.
+fn safe_file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String =
+        last.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).take(120).collect();
+    let clean = clean.trim_start_matches('.').to_string();
+    if clean.is_empty() { "file".into() } else { clean }
+}
+
+/// Puts what the job is given (`spec.given`: the artifacts its step uses and those handed in to
+/// it) into the job's folder, as `given/<name>/<file>`, read from the store by the SHA-256 the
+/// job was queued with and checked against it once written. `given.json` lists them all, links
+/// with their address only. Returns the variables that name them: `TG_GIVEN_<NAME>` for the
+/// latest file of each name.
+fn place_given(app: &App, spec: &Value, home: &Path) -> Result<Vec<(String, String)>, String> {
+    let root = home.join("given");
+    std::fs::create_dir_all(&root).map_err(|e| format!("The worker could not prepare {}: {e}.", root.display()))?;
+    let mut manifest = Vec::new();
+    let mut env = Vec::new();
+    for entry in spec["given"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let name = entry["name"].as_str().unwrap_or_default();
+        let mut listed = entry.clone();
+        if let Some(sha) = entry["sha256"].as_str() {
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                return Err(format!("The job is given a file under '{name}', which is not an artifact name."));
+            }
+            let file = safe_file_name(entry["file"].as_str().unwrap_or_default());
+            let dir = root.join(name);
+            let problem = |e: String| format!("The file '{file}' given as '{name}' could not be put in the job's folder: {e}.");
+            std::fs::create_dir_all(&dir).map_err(|e| problem(e.to_string()))?;
+            // Two of one name that are called alike are kept apart.
+            let mut path = dir.join(&file);
+            for n in 2.. {
+                if !path.exists() {
+                    break;
+                }
+                path = dir.join(format!("{n}-{file}"));
+            }
+            let mut from = app.blobs.open(sha).map_err(|e| problem(e.to_string()))?;
+            let mut to = File::create(&path).map_err(|e| problem(e.to_string()))?;
+            std::io::copy(&mut from, &mut to).map_err(|e| problem(e.to_string()))?;
+            drop(to);
+            let (written, _) =
+                File::open(&path).and_then(|mut f| crate::blobstore::digest(&mut f)).map_err(|e| problem(e.to_string()))?;
+            if written != sha {
+                return Err(format!(
+                    "The file '{file}' given as '{name}' is not the one the job was queued with: its SHA-256 is {written}, not {sha}."
+                ));
+            }
+            let path = path.to_string_lossy().into_owned();
+            listed["path"] = json!(path);
+            env.retain(|(k, _): &(String, String)| *k != format!("TG_GIVEN_{}", env_name(name)));
+            env.push((format!("TG_GIVEN_{}", env_name(name)), path));
+        }
+        manifest.push(listed);
+    }
+    std::fs::write(home.join("given.json"), Value::Array(manifest).to_string())
+        .map_err(|e| format!("The worker could not write given.json: {e}."))?;
+    Ok(env)
+}
+
 fn files_under(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -265,6 +327,13 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
         }
         None => home.join("work"),
     };
+    let given = match place_given(&client.0, spec, &home) {
+        Ok(given) => given,
+        Err(problem) => {
+            let _ = std::fs::remove_dir_all(&home);
+            return fail(problem, String::new(), false);
+        }
+    };
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     if let Some(vars) = job["variables"].as_object() {
@@ -293,9 +362,12 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
         ("TG_OUTPUT", home.join("output.json").to_string_lossy().into_owned()),
         ("TG_SCRIPT", home.join(script_file).to_string_lossy().into_owned()),
         ("TG_ARTIFACTS", home.join("artifacts").to_string_lossy().into_owned()),
+        ("TG_GIVEN", home.join("given").to_string_lossy().into_owned()),
+        ("TG_GIVEN_LIST", home.join("given.json").to_string_lossy().into_owned()),
     ] {
         env.insert(k.into(), v);
     }
+    env.extend(given);
     if strict {
         env.insert("TG_RESULT_CONTRACT".into(), spec["result"].to_string());
     }

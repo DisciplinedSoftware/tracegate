@@ -118,6 +118,16 @@ fn fingerprint(vars: &Vars) -> String {
 }
 
 /// The command of an action as a worker receives it, with `${...}` filled in from what the state sees.
+/// The artifacts the command is given as files, frozen in its job as it is queued (`spec.given`):
+/// every attempt gets these bytes, and a protected command's fingerprint covers them.
+fn add_given(tx: &rusqlite::Transaction, item_id: &str, node: &Node, rendered: &mut Value) -> Result<()> {
+    let given = crate::asks::given(tx, item_id, node)?;
+    if !given.is_empty() && rendered.is_object() {
+        rendered["given"] = json!(given);
+    }
+    Ok(())
+}
+
 fn render_spec(spec: &RunSpec, item: &Item, vars: &Vars) -> std::result::Result<Value, String> {
     let mut vars = vars.clone();
     vars.insert("item".into(), json!({ "id": item.id, "name": item.name, "ref": item.external_ref }));
@@ -1501,6 +1511,7 @@ impl<'a> Run<'a> {
             Ok(v) => ("queued", String::new(), v),
         };
         add_script(&mut rendered, script_of);
+        add_given(tx, &self.item.id, node, &mut rendered)?;
         if !locals.is_empty() {
             rendered["locals"] = Value::Object(locals);
         }
@@ -4492,6 +4503,9 @@ pub fn retry_job(ctx: &Ctx, job: &Job) -> Result<()> {
         return Err(AppError::conflict(format!("the command cannot be handed out: {why}")));
     }
     add_script(&mut rendered, graph.node(&job.node_id));
+    if let Some(node) = graph.node(&job.node_id) {
+        add_given(ctx.tx, &job.item_id, node, &mut rendered)?;
+    }
     if !locals.is_empty() {
         rendered["locals"] = Value::Object(locals);
     }

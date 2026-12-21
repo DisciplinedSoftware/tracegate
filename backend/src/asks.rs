@@ -18,7 +18,8 @@
 //! in the same place, and are kept as `<node id>.answers.<name>`: `true`, or the text.
 //!
 //! A later step that names an artifact in `data.uses` is shown the latest one of that name: handed
-//! in by a person, or left as evidence of that role by an accepted result.
+//! in by a person, or left as evidence of that role by an accepted result. When that step runs a
+//! command, the command is given those artifacts as files (`given`, and the worker's `$TG_GIVEN`).
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
@@ -228,6 +229,27 @@ pub fn latest(tx: &Transaction, item_id: &str, name: &str) -> Result<Option<Valu
     out["node_name"] = json!(node_name);
     out["at"] = json!(at);
     Ok(Some(out))
+}
+
+/// What a command is given as files when its job is queued: the latest artifact of each name its
+/// step `uses`. The list is frozen in the job (`spec.given`) with each document and its SHA-256,
+/// so every attempt of the job gets the same bytes and the job says which ones. A file has
+/// `file` (its name), `sha256` and `size`; a link has `locator` and is given as its address only.
+pub fn given(tx: &Transaction, item_id: &str, node: &Node) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for name in node.uses() {
+        let Some(doc) = latest(tx, item_id, &name)? else { continue };
+        let mut one = json!({ "name": name, "document_id": doc["id"], "from": doc["node_id"] });
+        if doc["kind"] == "file" {
+            one["file"] = doc["name"].clone();
+            one["sha256"] = doc["sha256"].clone();
+            one["size"] = doc["size"].clone();
+        } else {
+            one["locator"] = doc["url"].clone();
+        }
+        out.push(one);
+    }
+    Ok(out)
 }
 
 /// What an open step uses of what was handed in before it: per name, the latest one, or nothing yet.
