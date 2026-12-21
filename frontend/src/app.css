@@ -835,6 +835,7 @@ ul.plain { padding-left: 18px; margin: 4px 0; }
 .more-settings { border-top: 1px solid var(--border); margin: 10px 0; padding-top: 8px; }
 .more-settings > summary { cursor: pointer; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; margin-bottom: 10px; }
 .decided-by { margin: 0 0 10px; }
+.check.hand-in-first { display: block; margin: 0 0 8px; font-weight: 600; }
 .more-set { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 10.5px; letter-spacing: 0; text-transform: none; }
 .ask-uses { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-top: 8px; font-size: 12.5px; }
 .ask-uses .field-label { font-weight: 550; flex: 1 1 100%; }

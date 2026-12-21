@@ -20,7 +20,7 @@ function ArtifactLink({ doc }: { doc: ArtifactDoc }) {
 }
 
 /** One artifact a step asks for: what was handed in, and the ways to hand one in. */
-function AskRow(props: { itemId: string; visitId: string; ask: AskedArtifact; actor: string; disabled: boolean; onChanged: () => void }) {
+function AskRow(props: { itemId: string; visitId: string; ask: AskedArtifact; actor: string; disabled: boolean; filesOnly?: boolean; onChanged: () => void }) {
   const { ask } = props;
   const file = useRef<HTMLInputElement>(null);
   const [link, setLink] = useState<string | null>(null);
@@ -71,7 +71,7 @@ function AskRow(props: { itemId: string; visitId: string; ask: AskedArtifact; ac
         <button className="btn small" disabled={busy || props.disabled} onClick={() => file.current?.click()}>
           <Icon name="upload" size={13} /> {there ? "Hand in another file" : "Hand in a file"}
         </button>
-        {link === null ? (
+        {props.filesOnly ? null : link === null ? (
           <button className="link small" disabled={busy || props.disabled} onClick={() => setLink("")}>
             or give a link
           </button>
@@ -128,7 +128,6 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
     onSuccess: props.onDone,
   });
   const paused = !!item.paused;
-  const busy = start.isPending || close.isPending;
   const all = a.asks ?? [];
   // What is handed in (files and links), what is ticked, and what is typed.
   const asks = all.filter((k) => (k.type ?? "artifact") === "artifact");
@@ -144,10 +143,28 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
     for (const k of questions) if (String(answers[k.name] ?? "").trim() !== "") out[k.name] = String(answers[k.name]).trim();
     return Object.keys(out).length ? out : undefined;
   };
-  const mine = a.performer === "person" && !a.problem;
+  // A command that waits to be started and asks for files: the person hands them in and has them
+  // checked. Its command failed: another file can be handed in, and checked again.
+  const checked = a.performer === "worker" && asks.length > 0;
+  const commandBusy = !!a.job && ["queued", "claimed", "running"].includes(a.job.status);
+  const refused = checked && a.job?.status === "failed";
+  const last = item.variables?.[a.node_id] as { ok?: unknown; message?: unknown } | undefined;
+  const said = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  // What the command said about the file it refused: `message` of what it wrote to $TG_OUTPUT.
+  const verdict = refused ? said(a.job?.output?.message) : checked && a.action === "start" && last?.ok === false ? said(last.message) : undefined;
+  const again = useMutation({
+    mutationFn: async () => {
+      await api.jobRetry(a.job!.id, who);
+      return api.item(item.id);
+    },
+    onSuccess: props.onDone,
+  });
+  const starts = a.action === "start" && !a.problem;
+  const mine = (a.performer === "person" && !a.problem) || (checked && (starts || refused));
   const gate = a.choose !== "none";
   // Anything a person can settle here is a plain manual step; the rest is settled on the details page.
-  const needsDetails = !!a.problem || (a.steps ?? []).length > 0 || (a.performer === "person" && !!a.job);
+  const needsDetails = !refused && (!!a.problem || (a.steps ?? []).length > 0 || (a.performer === "person" && !!a.job));
+  const busy = start.isPending || close.isPending || again.isPending;
   const blocked = paused || busy || missing.length > 0 || unticked > 0 || unanswered.length > 0;
   const why = paused
     ? "The run is paused"
@@ -163,7 +180,9 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
   return (
     <article className={`step-card ${mine ? "mine" : "waiting"} ${a.problem ? "problem" : ""}`} data-node={a.node_id} aria-label={`Step ${a.node_name}`}>
       <header>
-        <span className="step-kind">{a.problem ? "Needs attention" : mine ? (gate ? "Decide" : a.action === "start" ? "Ready to start" : "To do") : "Under way"}</span>
+        <span className="step-kind">
+          {refused ? "Not accepted" : a.problem ? "Needs attention" : mine ? (checked ? "Hand in" : gate ? "Decide" : a.action === "start" ? "Ready to start" : "To do") : starts ? "Ready to start" : "Under way"}
+        </span>
         <h3>{a.node_name}</h3>
         {a.instance && <span className="muted small">run {a.instance.index + 1}</span>}
       </header>
@@ -173,7 +192,26 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
           <Icon name="warn" size={14} /> {a.problem}
         </p>
       )}
-      {!mine && !a.problem && (
+      {checked && starts && last?.ok === false && (
+        <p className="step-problem" role="status">
+          <Icon name="warn" size={14} /> The command did not accept what was handed in last time{verdict ? `: ${verdict}` : "."}
+        </p>
+      )}
+      {refused && verdict && <p className="step-text">The command said: {verdict}</p>}
+      {refused && a.job && (
+        <p className="muted small">
+          {api.jobLogUrl(a.job) && (
+            <>
+              <a href={api.jobLogUrl(a.job) ?? "#"} target="_blank" rel="noreferrer">
+                See what the command printed
+              </a>
+              .{" "}
+            </>
+          )}
+          Hand in another file and check again.
+        </p>
+      )}
+      {!mine && !a.problem && !starts && (
         <p className="step-wait muted">
           {a.performer === "worker" && a.job?.status === "running" ? <Spinner /> : <Icon name="clock" size={14} />} {waitingFor(a)}
         </p>
@@ -200,10 +238,10 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
       )}
       {asks.length > 0 && (
         <div className="step-asks">
-          <h4>{gate ? "Before you decide, hand in" : "Hand in"}</h4>
+          <h4>{checked ? (commandBusy ? "Handed in, being checked" : "Hand in, to be checked by a command") : gate ? "Before you decide, hand in" : "Hand in"}</h4>
           <ul>
             {asks.map((k) => (
-              <AskRow key={k.name} itemId={item.id} visitId={a.visit_id} ask={k} actor={actor} disabled={paused} onChanged={props.onChanged} />
+              <AskRow key={k.name} itemId={item.id} visitId={a.visit_id} ask={k} actor={actor} disabled={paused || (checked && commandBusy)} filesOnly={checked} onChanged={props.onChanged} />
             ))}
           </ul>
         </div>
@@ -235,10 +273,18 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
           ))}
         </div>
       )}
-      {mine && a.action === "start" && (
+      {starts && (
         <div className="step-buttons">
-          <button className="btn primary" onClick={() => start.mutate()} disabled={paused || busy} title={paused ? "The run is paused" : undefined}>
-            <Icon name="play" size={14} /> Start this step
+          <button className="btn primary" onClick={() => start.mutate()} disabled={paused || busy || (checked && missing.length > 0)} title={paused ? "The run is paused" : checked ? why : undefined}>
+            <Icon name="play" size={14} /> {checked ? "Check" : a.performer === "worker" ? "Run its command" : "Start this step"}
+          </button>
+          {checked && why && <span className="muted small step-why">{why}.</span>}
+        </div>
+      )}
+      {refused && (
+        <div className="step-buttons">
+          <button className="btn primary" onClick={() => again.mutate()} disabled={paused || busy} title={paused ? "The run is paused" : "Runs the command again, on what is handed in now"}>
+            <Icon name="play" size={14} /> Check again
           </button>
         </div>
       )}
@@ -279,7 +325,7 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
           This one needs more than a button: <Link to={`/items/${item.id}`}>open the details</Link> to step in.
         </p>
       )}
-      <ErrorBox error={start.error ?? close.error} />
+      <ErrorBox error={start.error ?? close.error ?? again.error} />
     </article>
   );
 }

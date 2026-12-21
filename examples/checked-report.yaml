@@ -1,0 +1,60 @@
+# A report a person hands in and a script checks. The step waits to be started (trigger: manual)
+# and asks for the file; Check runs its command, which is given the file as $TG_GIVEN_REPORT and
+# says in `message` of $TG_OUTPUT what it found. A refusal is an ordinary result (allow_failure):
+# the gate after it sends the run back, and the step asks anew. A person then reads the report
+# the script accepted and confirms.
+#
+# This is a guided step turned into a command: compare with Guided port (example), where every
+# gate is decided by a person. Press Run on a process made from this template.
+name: Checked report (example)
+description: >-
+  A report handed in by a person and checked by a script before a person reads it: one that
+  lacks a section is sent back with what is missing.
+nodes:
+  - id: asked
+    kind: bpmn:startEvent
+    name: Report asked for
+  - id: check
+    kind: bpmn:task
+    name: Hand in the report
+    description: >-
+      Hand in the report as a text or Markdown file. A script checks that it has a Summary
+      and a Results section before anyone reads it.
+    trigger: manual
+    data:
+      asks:
+        - { name: report, description: "The report, with a Summary and a Results section" }
+    run:
+      command: >-
+        missing="";
+        for section in Summary Results; do
+        grep -qi "^#* *$section" "$TG_GIVEN_REPORT" || missing="$missing $section";
+        done;
+        if [ -n "$missing" ]; then
+        printf '{"message":"the report lacks a section:%s"}' "$missing" > "$TG_OUTPUT"; exit 1;
+        fi;
+        printf '{"message":"both sections are there"}' > "$TG_OUTPUT"
+      allow_failure: true
+      retries: 0
+  - id: complete
+    kind: bpmn:exclusiveGateway
+    name: Report complete?
+  - id: publish
+    kind: bpmn:exclusiveGateway
+    name: Publish it?
+    description: >-
+      Read the report the script accepted. Publish it, or send it back to be written again.
+    data:
+      uses: [report]
+      asks:
+        - { name: report_read, type: confirm, description: "I read the report" }
+  - id: published
+    kind: bpmn:endEvent
+    name: Published
+edges:
+  - { from: asked, to: check }
+  - { from: check, to: complete }
+  - { from: complete, to: publish, name: "yes", condition: check.ok }
+  - { from: complete, to: check, name: "no", condition: "not check.ok" }
+  - { from: publish, to: published, name: "yes" }
+  - { from: publish, to: check, name: "no" }

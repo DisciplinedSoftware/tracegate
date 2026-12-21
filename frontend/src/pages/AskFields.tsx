@@ -65,7 +65,10 @@ function artifactsOf(graph: Graph, but: string): string[] {
 /** What a step done by a person asks of them before it is closed (files and links to hand in,
  * boxes to tick, short answers), and which artifacts handed in earlier it shows them. Rows are
  * kept here while they are typed: only complete ones go to the diagram. */
-export function AskFields({ node, graph, gate, onNode }: { node: GNode; graph: Graph; gate: boolean; onNode: (change: Partial<GNode>) => void }) {
+export function AskFields({ node, graph, mode, onNode }: { node: GNode; graph: Graph; mode: "person" | "gate" | "command"; onNode: (change: Partial<GNode>) => void }) {
+  const gate = mode === "gate";
+  // A command reads files: it is asked for no tick and no answer.
+  const files = mode === "command";
   const set = dataSetter(node, onNode);
   const [rows, setRows] = useState<Row[]>(() => rowsOf(node));
   const write = (next: Row[]) => {
@@ -107,16 +110,20 @@ export function AskFields({ node, graph, gate, onNode }: { node: GNode; graph: G
   const twice = rows.map((r, i) => r.name !== "" && rows.findIndex((x) => x.name === r.name) !== i);
   return (
     <div className="bpmn-fields ask-fields">
-      <h4>{gate ? "Before deciding, the person" : "Before closing it, the person"}</h4>
-      {rows.length === 0 && <p className="muted small">Nothing is asked: the person reads what to do and presses {gate ? "one of the gate's ways out" : "Done"}.</p>}
+      <h4>{files ? "Before the command runs, the person" : gate ? "Before deciding, the person" : "Before closing it, the person"}</h4>
+      {rows.length === 0 && (
+        <p className="muted small">
+          {files ? "Nothing is asked yet: add the file the command checks." : `Nothing is asked: the person reads what to do and presses ${gate ? "one of the gate's ways out" : "Done"}.`}
+        </p>
+      )}
       {rows.map((r, i) => {
         const what = KINDS.find((k) => k.kind === r.kind) ?? KINDS[0];
         return (
           <div key={i} className={`ask-edit ask-${r.kind}`}>
             <select value={r.kind} aria-label={`Ask ${i + 1} kind`} title={what.hint} onChange={(e) => patch(i, { kind: e.target.value as AskKind, named: e.target.value === "artifact" ? true : r.named && r.name !== "" })}>
-              <option value="artifact">hands in a file or a link</option>
-              <option value="confirm">ticks a box</option>
-              <option value="text">types a short answer</option>
+              <option value="artifact">{files ? "hands in a file" : "hands in a file or a link"}</option>
+              {(!files || r.kind === "confirm") && <option value="confirm">ticks a box</option>}
+              {(!files || r.kind === "text") && <option value="text">types a short answer</option>}
             </select>
             <label className="check" title="The step cannot be closed without it">
               <input type="checkbox" checked={r.required} onChange={(e) => patch(i, { required: e.target.checked })} /> required
@@ -146,14 +153,18 @@ export function AskFields({ node, graph, gate, onNode }: { node: GNode; graph: G
       <div className="ask-add">
         <span className="muted small">Ask for</span>
         <button type="button" className="link small" onClick={() => add("artifact")}>
-          <Icon name="plus" size={12} /> a file or a link
+          <Icon name="plus" size={12} /> {files ? "a file" : "a file or a link"}
         </button>
-        <button type="button" className="link small" onClick={() => add("confirm")}>
-          <Icon name="plus" size={12} /> a box to tick
-        </button>
-        <button type="button" className="link small" onClick={() => add("text")}>
-          <Icon name="plus" size={12} /> a short answer
-        </button>
+        {!files && (
+          <>
+            <button type="button" className="link small" onClick={() => add("confirm")}>
+              <Icon name="plus" size={12} /> a box to tick
+            </button>
+            <button type="button" className="link small" onClick={() => add("text")}>
+              <Icon name="plus" size={12} /> a short answer
+            </button>
+          </>
+        )}
       </div>
       {(available.length > 0 || uses.length > 0) && (
         <div className="ask-uses">

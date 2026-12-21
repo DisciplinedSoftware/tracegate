@@ -321,6 +321,55 @@ await info.locator(".step-uses").getByRole("link", { name: "file-map.md" }).wait
 await info.getByRole("button", { name: /Back to what is to do now/ }).click();
 await step("All files mapped?").waitFor();
 
+// A hand-in checked by a script: the step waits, takes a file, and its command decides.
+const checkedTemplate = (await ok("GET", "/templates")).templates.find((t) => t.name === "Checked report (example)");
+assert.ok(checkedTemplate, "the checked example is seeded");
+const checkedProc = await ok("POST", `/templates/${checkedTemplate.id}/processes`, { name: `Checked report ${Date.now().toString(36)}` });
+assert.deepEqual(checkedProc.warnings ?? [], []);
+// The editor says so in the step's panel, and asks for files only.
+await page.goto(`${base}/processes/${checkedProc.id}`);
+await page.locator(".tg-node", { hasText: "Hand in the report" }).first().click();
+assert.equal(await page.locator(".props").getByLabel("A person hands in what the command checks").isChecked(), true);
+await page.locator(".props .ask-fields").getByText("Before the command runs, the person").waitFor();
+assert.deepEqual(await page.locator(".props .ask-fields").getByLabel("Ask 1 kind").locator("option").allInnerTexts(), ["hands in a file"]);
+assert.equal(await page.locator(".props .ask-fields").getByRole("button", { name: "a box to tick" }).count(), 0);
+await page.locator(".props").screenshot({ path: `${shots}/checked-editor.png` });
+
+await page.getByRole("button", { name: "Run", exact: true }).click();
+await page.waitForURL(/\/runs\//);
+const checkedId = page.url().split("/runs/")[1];
+card = step("Hand in the report");
+const check = card.getByRole("button", { name: "Check", exact: true });
+assert.equal(await check.isDisabled(), true, "nothing is handed in yet");
+await card.getByText("Hand in report first.").waitFor();
+assert.equal(await card.getByRole("button", { name: "or give a link" }).count(), 0, "a command reads a file, not an address");
+// Nothing goes by itself while it waits for the file: no pause or stop.
+assert.equal(await page.getByRole("button", { name: "Pause" }).count(), 0);
+// A report without its Results: the command refuses it, and the step is back, saying why.
+writeFileSync(`${work}/report.md`, "# Summary\nIt went well.\n");
+await card.getByLabel("File for report").setInputFiles(`${work}/report.md`);
+await card.getByRole("link", { name: "report.md" }).waitFor();
+await check.click();
+await card.getByText(/did not accept what was handed in last time: the report lacks a section: Results/).waitFor({ timeout: 20_000 });
+assert.equal(await check.isDisabled(), true, "the new stay asks anew");
+await page.screenshot({ path: `${shots}/checked-refused.png` });
+// A complete one: the command accepts it, and a person reads it and confirms.
+writeFileSync(`${work}/report.md`, "# Summary\nIt went well.\n\n# Results\n42\n");
+await card.getByLabel("File for report").setInputFiles(`${work}/report.md`);
+await card.getByRole("link", { name: "report.md" }).waitFor();
+await check.click();
+card = step("Publish it?");
+await card.waitFor({ timeout: 20_000 });
+await card.locator(".step-uses").getByRole("link", { name: "report.md" }).waitFor();
+await card.getByLabel("I read the report").check();
+await card.getByRole("button", { name: "yes" }).click();
+await page.getByRole("heading", { name: "Finished" }).waitFor();
+const checkedRun = await ok("GET", `/items/${checkedId}`);
+assert.equal(checkedRun.variables.check.ok, true);
+assert.equal(checkedRun.variables.check.message, "both sections are there");
+assert.equal(checkedRun.variables.check.handed.length, 1, "the command was given the one file of its stay");
+assert.equal(checkedRun.variables.check.handed[0].name, "report.md");
+
 assert.deepEqual(errors, []);
 await browser.close();
 console.log("guided: ok");

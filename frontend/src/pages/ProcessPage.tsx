@@ -1000,6 +1000,8 @@ function Properties(props: {
       props.onGraph(g);
     };
     const isGate = kind?.category === "gate";
+    // A command that waits to be started: a person hands in what it checks.
+    const handInFirst = commanded && kind?.category === "action" && (node.trigger ?? kind?.default_trigger) === "manual";
     // A step a person closes: what to do, and what is asked of them, lead the panel.
     const byPerson = resolved ? resolved.performer === "person" : (kind?.category === "action" || isGate) && !commanded && !ownWork;
     // A plain task or gate: the settings few steps need are folded away. Other kinds show all of
@@ -1024,13 +1026,13 @@ function Properties(props: {
           <input value={node.name ?? ""} onChange={(e) => patchNode(node.id, { name: e.target.value || undefined })} />
         </Field>
         <Field
-          label={byPerson ? "What to do" : "Description"}
-          hint={byPerson ? (isGate ? "Shown to the person who decides here, above the gate's ways out." : "Shown to the person when a run reaches this step.") : undefined}
+          label={byPerson || handInFirst ? "What to do" : "Description"}
+          hint={byPerson || handInFirst ? (isGate ? "Shown to the person who decides here, above the gate's ways out." : "Shown to the person when a run reaches this step.") : undefined}
         >
           <textarea
             value={node.description ?? ""}
-            rows={byPerson ? 4 : 3}
-            placeholder={byPerson ? (isGate ? "What to check before deciding" : "What the person has to do") : undefined}
+            rows={byPerson || handInFirst ? 4 : 3}
+            placeholder={byPerson || handInFirst ? (isGate ? "What to check before deciding" : "What the person has to do") : undefined}
             onChange={(e) => patchNode(node.id, { description: e.target.value || undefined })}
           />
         </Field>
@@ -1044,8 +1046,28 @@ function Properties(props: {
               : "Decided by the conditions on its outgoing flows. Without conditions, a person decides."}
           </p>
         )}
-        {byPerson || Array.isArray(data.asks) || Array.isArray(data.uses) ? (
-          <AskFields key={`asks-${node.id}`} node={node} graph={graph} gate={isGate} onNode={(change) => patchNode(node.id, change)} />
+        {commanded && kind?.category === "action" && !ownWork && (
+          <label className="check hand-in-first" title="The step then waits: the person hands in the files it asks for and presses Check, and the command is given them.">
+            <input
+              type="checkbox"
+              checked={handInFirst}
+              onChange={(e) => {
+                // Without the wait, a command cannot ask: what it asked for goes with it.
+                const { asks: _asks, ...rest } = data;
+                patchNode(node.id, e.target.checked ? { trigger: "manual" } : { trigger: undefined, data: Object.keys(rest).length ? rest : undefined });
+              }}
+            />{" "}
+            A person hands in what the command checks
+          </label>
+        )}
+        {handInFirst && (
+          <p className="muted small decided-by">
+            The step waits for the files asked below; <b>Check</b> then runs the command, which finds each as <code>$TG_GIVEN_&lt;NAME&gt;</code> (the name in capitals). To send a refused file back, tick <i>a failure is a result</i> and
+            follow the step with a gate whose flows read <code>{node.id}.ok</code>. What the command writes as <code>message</code> in <code>$TG_OUTPUT</code> is shown to the person.
+          </p>
+        )}
+        {byPerson || handInFirst || Array.isArray(data.asks) || Array.isArray(data.uses) ? (
+          <AskFields key={`asks-${node.id}-${handInFirst}`} node={node} graph={graph} mode={handInFirst ? "command" : isGate ? "gate" : "person"} onNode={(change) => patchNode(node.id, change)} />
         ) : null}
         <MoreSettings fold={plainStep} set={beyond}>
         <Field label="Kind">
