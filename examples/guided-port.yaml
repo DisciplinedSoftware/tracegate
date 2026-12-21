@@ -1,0 +1,86 @@
+# A port followed step by step, by hand: every action says what to do, every gate asks for the
+# artifact its decision rests on, and what one step hands in is shown to the later steps that
+# use it. Nothing here runs a command. Press Run on a process made from this template.
+#
+# This is the first stage of a process that will be automated: when a step gets a command
+# (`run`), the artifact it asked a person for becomes the evidence of that name in the
+# command's result contract, and the steps after it go on reading it under the same name.
+name: Guided port (example)
+description: >-
+  A port done by hand, step by step: actions tell what to do, gates ask for the artifact
+  their decision rests on, and a "no" sends the run back for rework.
+nodes:
+  - id: registered
+    kind: bpmn:startEvent
+    name: Registered
+  - id: inventory
+    kind: bpmn:task
+    name: Take the inventory
+    description: >-
+      List every source file of the original code, its entry points and its dependencies,
+      and say for each file which module of the port it goes to, or that it is not ported.
+    data:
+      asks:
+        - { name: file_map, description: "The list of source files with their target modules" }
+  - id: files_mapped
+    kind: bpmn:exclusiveGateway
+    name: All files mapped?
+    description: >-
+      Read the file map. Pass when every source file has a target module or an explicit
+      decision not to port it.
+    data:
+      uses: [file_map]
+      asks:
+        - { name: mapping_review, description: "Who reviewed the map and what they found: a note, or a link to the review" }
+  - id: reference_outputs
+    kind: bpmn:task
+    name: Record the reference outputs
+    description: >-
+      Run the original code on the agreed inputs from a clean checkout and keep what it
+      prints and writes: these are the outputs the port is compared with.
+    data:
+      asks:
+        - { name: golden_outputs, description: "The outputs of the original code: an archive, or a link to where they are kept" }
+        - { name: run_log, description: "The log of the run, if it was kept", required: false }
+  - id: port
+    kind: bpmn:task
+    name: Port the code
+    description: >-
+      Write the port, module by module as the file map says, and push it.
+    data:
+      uses: [file_map]
+      asks:
+        - { name: commit, description: "A link to the commit or pull request of the port" }
+  - id: within_tolerance
+    kind: bpmn:exclusiveGateway
+    name: Outputs within tolerance?
+    description: >-
+      Run the port on the same inputs and compare its outputs with the reference outputs.
+      Pass when every difference is within the agreed tolerance.
+    data:
+      uses: [golden_outputs, commit]
+      asks:
+        - { name: comparison_report, description: "The comparison of the port's outputs with the reference outputs" }
+  - id: approved
+    kind: bpmn:exclusiveGateway
+    name: Approved?
+    description: >-
+      The owner of the code reads the comparison report and accepts the port, or sends it back.
+    data:
+      uses: [comparison_report, commit]
+      asks:
+        - { name: sign_off, description: "The owner's approval: a signed note, or a link to it" }
+  - id: accepted
+    kind: bpmn:endEvent
+    name: Port accepted
+edges:
+  - { from: registered, to: inventory }
+  - { from: inventory, to: files_mapped }
+  - { from: files_mapped, to: reference_outputs, name: "yes" }
+  - { from: files_mapped, to: inventory, name: "no" }
+  - { from: reference_outputs, to: port }
+  - { from: port, to: within_tolerance }
+  - { from: within_tolerance, to: approved, name: "yes" }
+  - { from: within_tolerance, to: port, name: "no" }
+  - { from: approved, to: accepted, name: "yes" }
+  - { from: approved, to: port, name: "no" }

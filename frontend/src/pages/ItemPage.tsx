@@ -13,6 +13,7 @@ import { Canvas, type Selection } from "../diagram/Canvas";
 import { StepTree, type Cursor } from "../execution/StepTree";
 import { Timeline } from "../execution/Timeline";
 import { ErrorBox, Icon, ItemPill, Spinner, StatusPill, ago, dateTime, duration, parseValue, showValue, until, useActor } from "../util";
+import { RunControls } from "../components/RunControls";
 
 /** The engine's own name in the trace; not a person. */
 const ENGINE = "engine";
@@ -115,7 +116,7 @@ export function ItemPage() {
           </Link>
           <span className="crumb-sep">/</span>
           <h1 className="title">{it.name}</h1>
-          <ItemPill status={it.status} outcome={it.outcome} />
+          <ItemPill status={it.status} outcome={it.outcome} paused={it.paused} />
           <span className="muted small">
             in <Link to={`/processes/${it.process.id}`}>{it.process.name}</Link>
           </span>
@@ -142,6 +143,10 @@ export function ItemPage() {
             ) : (
               <span className="ellipsis">{it.external_ref}</span>
             ))}
+          <RunControls run={it} />
+          <Link className="btn small" to={`/runs/${it.id}`} title="Follow this run step by step: what is to do now, and what it asks for">
+            Step by step
+          </Link>
           <button
             className="btn small"
             disabled={proof.isPending}
@@ -349,9 +354,11 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
   if (item.status === "completed") {
     return (
       <section className="next">
-        <h3>{item.outcome === "cancelled" ? "Cancelled" : item.outcome?.startsWith("error:") ? "Ended by an error" : "Completed"}</h3>
+        <h3>{item.outcome === "stopped" ? "Stopped" : item.outcome === "cancelled" ? "Cancelled" : item.outcome?.startsWith("error:") ? "Ended by an error" : "Completed"}</h3>
         <p className="muted">
-          {item.outcome === "cancelled"
+          {item.outcome === "stopped"
+            ? `Stopped ${dateTime(item.completed_at)} by a person: what was open was cancelled, and nothing it left open counts as done.`
+            : item.outcome === "cancelled"
             ? `Stopped ${dateTime(item.completed_at)}: the state that called this item was interrupted.`
             : item.outcome?.startsWith("error:")
               ? `Ended ${dateTime(item.completed_at)} in an error end event (${item.outcome.slice(6) || "no code"}) that nothing caught.`
@@ -367,6 +374,13 @@ function NextActions(props: { item: ItemView; process: Process; onSelectNode: (i
   return (
     <section className="next">
       <h3>Next</h3>
+      {item.paused && (
+        <p className="paused-note" role="status">
+          <Icon name="pause" size={14} />{" "}
+          {item.paused.inherited ? `Paused with the run that called it, '${item.paused.item_name}'` : `Paused${item.paused.paused_by ? ` by ${item.paused.paused_by}` : ""}`}
+          {item.paused.reason ? `: ${item.paused.reason}` : ""}. Nothing of it starts, and no state can be started or closed, until it is resumed.
+        </p>
+      )}
       {item.tracking.actions.length === 0 && item.tracking.inside.length === 0 && waiting.length === 0 && (
         <p className="muted">Nothing is open right now.</p>
       )}
@@ -792,6 +806,8 @@ function ActionCard(props: {
   const inDoubt = command?.recovery === "unresolved";
   const result = (ok: boolean): Variables => ({ [a.node_id]: { ok, manual: true, actor } });
   const tone = a.problem ? "problem" : a.action;
+  // What the step asks a person to hand in and has not been given yet: closing is refused until then.
+  const missing = (a.asks ?? []).filter((k) => k.required && k.documents.length === 0).map((k) => k.name);
 
   return (
     <div className={`action-card ${tone}`}>
@@ -814,6 +830,12 @@ function ActionCard(props: {
       {a.action === "start" && (
         <WaitsFor icon={<Icon name="hand" size={14} />}>
           Waits for someone to start it{a.performer === "worker" ? "; a worker then runs its command" : ""}.
+        </WaitsFor>
+      )}
+      {(a.asks ?? []).length > 0 && (
+        <WaitsFor icon={<Icon name="upload" size={14} />} tone={missing.length > 0 ? "warn" : undefined}>
+          {missing.length > 0 ? `Asks for ${missing.join(", ")} before it is closed` : `What it asks for (${(a.asks ?? []).map((k) => k.name).join(", ")}) is handed in`}:{" "}
+          <Link to={`/runs/${item.id}`}>{missing.length > 0 ? "hand it in step by step" : "see it step by step"}</Link>.
         </WaitsFor>
       )}
       {a.action === "close" && command?.status === "queued" && (

@@ -697,6 +697,52 @@ export interface AvailableAction {
   instance: Instance | null;
   /** For an external action: its request. */
   request?: ExternalRequest;
+  /** What the step tells the person to do: its description. */
+  description?: string;
+  /** The artifacts the step asks for before a person closes it, with what was handed in so far. */
+  asks?: AskedArtifact[];
+  /** The artifacts handed in earlier that the step uses: the latest of each, or null. */
+  uses?: { name: string; document: ArtifactDoc | null }[];
+}
+
+/** A document as a step shows it: a file kept by Tracegate, or a link. */
+export interface ArtifactDoc {
+  id: string;
+  name: string;
+  kind: "file" | "link";
+  url: string | null;
+  size: number | null;
+  sha256: string | null;
+  media_type: string | null;
+  author: string;
+  created_at: string;
+  /** The name it was handed in under. */
+  ask?: string;
+  /** The step it was handed in at. */
+  node_id?: string | null;
+  node_name?: string | null;
+  visit_id?: string | null;
+}
+
+/** One artifact a step asks for (an entry of its `asks`). */
+export interface AskedArtifact {
+  name: string;
+  description: string;
+  required: boolean;
+  /** Handed in for it during this stay in the step. */
+  documents: ArtifactDoc[];
+}
+
+/** A pause in force for a run. */
+export interface Pause {
+  id: string;
+  /** The run that was paused: this one, or one that called it. */
+  item_id: string;
+  item_name: string;
+  inherited: boolean;
+  paused_at: string;
+  paused_by: string;
+  reason: string;
 }
 
 /** An inner step of an open ad-hoc sub-process. */
@@ -832,7 +878,7 @@ export interface Item {
   /** Set when a call activity of another item sent this one through its process. */
   parent_item_id: string | null;
   parent_visit_id: string | null;
-  /** How a completed item ended when not by reaching its end: "", "cancelled" or "error:<code>". */
+  /** How a completed item ended when not by reaching its end: "", "cancelled", "stopped" (by a person) or "error:<code>". */
   outcome: string;
   /** Set when the item runs on a snapshot of its definitions. */
   snapshot_id?: string | null;
@@ -849,6 +895,10 @@ export interface ItemView extends Item {
   external_requests?: ExternalRequest[];
   /** In a strict process (one with mandatory actions): its obligations and receipts. */
   gates?: GateReport;
+  /** The pause in force for it, if it or the run that called it was paused. */
+  paused?: Pause;
+  /** The artifacts people handed in at the steps that asked for them, newest first. */
+  artifacts?: ArtifactDoc[];
 }
 
 export type GateState =
@@ -1188,6 +1238,8 @@ export interface ResourceStatus {
 }
 
 export interface ItemRow extends Item {
+  /** The pause in force for it, if any. */
+  paused?: Pause | null;
   process_name: string;
   current: string[];
   pending: string[];
@@ -1274,6 +1326,8 @@ export interface StateRef {
 
 export interface OverviewRow {
   item_id: string;
+  /** The pause in force for the run, if any. */
+  paused?: Pause | null;
   name: string;
   description: string;
   external_ref: string;
@@ -1514,6 +1568,8 @@ export interface Target {
   process_id?: string;
   item_id?: string;
   node_id?: string;
+  /** With item_id: the stay in the node. */
+  visit_id?: string;
 }
 
 export const api = {
@@ -1739,6 +1795,14 @@ export const api = {
   itemRevalidate: (id: string, nodeId: string, reason: string, actor?: string) =>
     call<ItemView>("POST", `/items/${id}/revalidate`, { node_id: nodeId, reason, actor }),
   itemStart: (id: string) => call<ItemView>("POST", `/items/${id}/start`, {}),
+  /** Nothing of the run is handed out, and nobody moves it, until it is resumed. */
+  itemPause: (id: string, actor?: string, reason?: string) =>
+    call<ItemView>("POST", `/items/${id}/pause`, { actor, reason }),
+  itemResume: (id: string, actor?: string) =>
+    call<ItemView>("POST", `/items/${id}/resume`, { actor }),
+  /** Ends the run for good, as stopped. */
+  itemStop: (id: string, actor?: string, reason?: string) =>
+    call<ItemView>("POST", `/items/${id}/stop`, { actor, reason }),
   stateStart: (id: string, visitId: string, actor?: string) =>
     call<ItemView>("POST", `/items/${id}/states/start`, {
       visit_id: visitId,
@@ -1887,16 +1951,18 @@ export const api = {
     call<{ documents: Doc[] }>("GET", "/documents", undefined, { ...t }).then(
       (r) => r.documents,
     ),
-  documentAddLink: (t: Target, url: string, name?: string, author?: string) =>
+  documentAddLink: (t: Target, url: string, name?: string, author?: string, ask?: string) =>
     call<Doc>("POST", "/documents", {
       ...t,
       url,
       name: name || undefined,
       author,
+      ask,
     }),
-  documentUpload: async (t: Target, file: File, author?: string) => {
+  /** `ask`: hand it in as an artifact an open step of the item asks for. */
+  documentUpload: async (t: Target, file: File, author?: string, ask?: string) => {
     const form = new FormData();
-    for (const [k, v] of Object.entries({ ...t, author })) {
+    for (const [k, v] of Object.entries({ ...t, author, ask })) {
       if (v) form.set(k, v);
     }
     form.set("file", file);

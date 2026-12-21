@@ -16,6 +16,8 @@ import { CallFields, ComplexGateFields, ContractFields, DataObjectFields, Decisi
 import { useProject } from "../project";
 import { Outline } from "./Outline";
 import { ErrorBox, Icon, ItemPill, Modal, ago, duration, errorText, parseValue } from "../util";
+import { PlayButton, RunControls } from "../components/RunControls";
+import { AskFields } from "./AskFields";
 
 type SaveState = "saved" | "dirty" | "saving" | "conflict" | "error";
 type Tab = "diagram" | "code" | "items" | "report" | "audit";
@@ -368,6 +370,7 @@ function Editor(props: {
           </span>
         </div>
         <div className="head-actions">
+          {!isTemplate && <PlayButton processId={process.id} />}
           <button className="btn small" onClick={() => layout.mutate()} disabled={layout.isPending} title="Recompute every position from the structure">
             <Icon name="layout" size={14} /> Auto layout
           </button>
@@ -969,6 +972,11 @@ function Properties(props: {
         <Field label="Description">
           <textarea value={node.description ?? ""} rows={3} onChange={(e) => patchNode(node.id, { description: e.target.value || undefined })} />
         </Field>
+        {(resolved ? resolved.performer === "person" : (kind?.category === "action" || kind?.category === "gate") && !commanded && !ownWork) ||
+        Array.isArray(data.asks) ||
+        Array.isArray(data.uses) ? (
+          <AskFields key={`asks-${node.id}`} node={node} graph={graph} onNode={(change) => patchNode(node.id, change)} />
+        ) : null}
         <Field label="Kind">
           <select value={node.kind} disabled={boundary} title={boundary ? "A boundary event stays a boundary event; remove it and add another element instead." : undefined} onChange={(e) => changeKind(e.target.value)}>
             <optgroup label="BPMN 2.0">
@@ -1528,6 +1536,7 @@ function ItemsTab({ process }: { process: Process }) {
                 <th>Progress</th>
                 <th>Rework</th>
                 <th>Updated</th>
+                <th>Run</th>
               </tr>
             </thead>
             <tbody>
@@ -1545,7 +1554,7 @@ function ItemsTab({ process }: { process: Process }) {
                     )}
                   </td>
                   <td>
-                    <ItemPill status={i.status} outcome={i.outcome} />
+                    <ItemPill status={i.status} outcome={i.outcome} paused={i.paused} />
                     {i.problems.length > 0 && (
                       <span className="attention" title={i.problems.join("\n")}>
                         <Icon name="warn" size={13} /> needs attention
@@ -1556,6 +1565,12 @@ function ItemsTab({ process }: { process: Process }) {
                   <td>{i.progress_percent}%</td>
                   <td>{i.rework_count}</td>
                   <td className="muted nowrap">{ago(i.updated_at)}</td>
+                  <td className="nowrap run-cell">
+                    <Link className="btn small" to={`/runs/${i.id}`} title="Follow this run step by step">
+                      Step by step
+                    </Link>
+                    {!i.parent_item_id && <RunControls run={i} labels={false} />}
+                  </td>
                 </tr>
               ))}
             </tbody>

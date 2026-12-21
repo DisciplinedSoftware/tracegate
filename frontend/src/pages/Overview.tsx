@@ -612,7 +612,7 @@ export function Overview() {
                     <Link to={`/processes/${r.process_id}`}>{r.process_name}</Link>
                   </td>
                   <td>
-                    <ItemPill status={r.status} outcome={r.outcome} />
+                    <ItemPill status={r.status} outcome={r.outcome} paused={r.paused} />
                   </td>
                   <td>
                     <States row={r} />

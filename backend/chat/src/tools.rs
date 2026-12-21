@@ -72,6 +72,9 @@ pub fn briefing() -> String {
          workspace. The page of a process: its diagram, where it is edited, its code, its items, a report and its \
          audit log; the page of a template has the diagram and the code. The page of an item: the item on the diagram \
          of its process, where it is now and what can be done next, its variables, its history and its timeline. \
+         A run of a process is an item going through it: Run on a process starts one and opens it step by step \
+         (what is to do now, what each step asks to be handed in, what was handed in before), with Pause, Resume \
+         and Stop for the whole run. \
          Decisions: the DMN files whose decisions a business-rule task can name. Campaigns: the campaign reports of \
          the chosen project. Sharing: whether the chosen project is published to the optional sharing service. Bypass: \
          who may let an item past a mandatory step, and who approves. What these two pages settle is the person's \

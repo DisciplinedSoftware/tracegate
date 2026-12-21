@@ -133,8 +133,23 @@ export function StatusPill({ status }: { status: string }) {
   return <span className={`pill pill-${status}`}>{label[status] ?? status}</span>;
 }
 
-/** How an item stands: its status, or how it ended when not by reaching its end. */
-export function ItemPill({ status, outcome }: { status: string; outcome?: string | null }) {
+/** How an item stands: its status, whether it is paused, or how it ended when not by reaching its end. */
+export function ItemPill({ status, outcome, paused }: { status: string; outcome?: string | null; paused?: { paused_by: string; reason: string; inherited: boolean; item_name: string } | null }) {
+  if (status === "completed" && outcome === "stopped") {
+    return (
+      <span className="pill pill-outcome-cancelled" title="A person stopped this run before it reached its end">
+        Stopped
+      </span>
+    );
+  }
+  if (status === "in_progress" && paused) {
+    const who = paused.inherited ? `with the run that called it, '${paused.item_name}'` : paused.paused_by ? `by ${paused.paused_by}` : "";
+    return (
+      <span className="pill pill-paused" title={`Paused ${who}${paused.reason ? `: ${paused.reason}` : ""}. Nothing of it starts until it is resumed.`.replace("  ", " ")}>
+        Paused
+      </span>
+    );
+  }
   if (status === "completed" && outcome === "cancelled") {
     return (
       <span className="pill pill-outcome-cancelled" title="The state that called this item was interrupted, so the item was stopped">
@@ -169,6 +184,7 @@ const ICONS: Record<string, ReactNode> = {
   link: <path d="M8.5 11.5a3 3 0 004.2 0l2.3-2.3a3 3 0 00-4.2-4.2l-.8.8M11.5 8.5a3 3 0 00-4.2 0L5 10.8A3 3 0 009.2 15l.8-.8" />,
   hand: <path d="M7.5 10V4.8a1.1 1.1 0 012.2 0V9m0-3.4a1.1 1.1 0 012.2 0V9m0-2.4a1.1 1.1 0 012.2 0v5.2c0 2.6-1.8 4.7-4.4 4.7-2 0-3-.8-4-2.4l-1.9-3a1.1 1.1 0 011.8-1.2l1.9 2.1" />,
   play: <path d="M6.5 4.5v11l9-5.5z" />,
+  pause: <path d="M7 4.5v11M13 4.5v11" />,
   loop: <path d="M15.5 8A6 6 0 004.6 7M4.5 4v3.2h3.2M4.5 12a6 6 0 0010.9 1M15.5 16v-3.2h-3.2" />,
   layout: <path d="M3.5 4.5h5v4h-5zM11.5 11.5h5v4h-5zM8.5 6.5h2a1.5 1.5 0 011.5 1.5v3.5" />,
   code: <path d="M7.5 6L3.5 10l4 4M12.5 6l4 4-4 4" />,

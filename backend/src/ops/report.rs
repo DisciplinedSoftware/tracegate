@@ -148,6 +148,7 @@ fn report_overview(ctx: &Ctx, input: OverviewInput) -> Result<Value> {
             "process_name": p.name,
             "status": item.status,
             "outcome": item.outcome,
+            "paused": crate::pause::of(ctx.tx, &item.id)?,
             "pinned": item.snapshot_id.is_some(),
             "parent_item_id": item.parent_item_id,
             "parent_name": item.parent_item_id.as_deref().and_then(|id| db::load_item(ctx.tx, id).ok()).map(|p| p.name),

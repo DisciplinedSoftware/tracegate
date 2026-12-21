@@ -33,7 +33,8 @@ function useChatView(): { view: ChatView; about: string } {
   const { pathname } = useLocation();
   const { projectId, project, projects } = useProject();
   const processId = matchPath("/processes/:id", pathname)?.params.id;
-  const itemId = matchPath("/items/:id", pathname)?.params.id;
+  // An item has two pages: its details, and its run step by step.
+  const itemId = (matchPath("/items/:id", pathname) ?? matchPath("/runs/:id", pathname))?.params.id;
   // The same queries as the pages': their names come from what the page has already loaded.
   const item = useQuery({
     queryKey: ["item", itemId],

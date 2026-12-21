@@ -83,6 +83,7 @@ echo "== STORAGE"; check storage.mjs
 echo "== GATES"; check gates.mjs
 echo "== RESOURCES"; check resources.mjs
 echo "== PROGRESS"; check progress.mjs
+echo "== GUIDED"; check guided.mjs
 echo "== SHARING"; check sharing.mjs
 echo "== NESTED"; check nested.mjs
 echo "== CAMPAIGN"; check campaign.mjs

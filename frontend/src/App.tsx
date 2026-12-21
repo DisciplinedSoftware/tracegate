@@ -4,6 +4,7 @@ import { NavLink, Route, Routes } from "react-router-dom";
 import { api, onUnauthorized } from "./api";
 import { Decisions } from "./pages/Decisions";
 import { ItemPage } from "./pages/ItemPage";
+import { RunPage } from "./pages/RunPage";
 import { Overview } from "./pages/Overview";
 import { ProcessPage } from "./pages/ProcessPage";
 import { Processes } from "./pages/Processes";
@@ -169,6 +170,7 @@ export function App() {
               <Route path="/sharing" element={<Sharing />} />
               <Route path="/bypass" element={<BypassSettings />} />
               <Route path="/items/:itemId" element={<ItemPage />} />
+              <Route path="/runs/:itemId" element={<RunPage />} />
               <Route
                 path="*"
                 element={

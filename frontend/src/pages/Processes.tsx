@@ -4,6 +4,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { api, type Format, type ProcessSummary } from "../api";
 import { useProject } from "../project";
 import { ErrorBox, Icon, Modal, ago } from "../util";
+import { OpenRuns, PlayButton } from "../components/RunControls";
 
 type Start = "blank" | "template" | "file";
 
@@ -171,7 +172,9 @@ export function Processes({ kind }: { kind: "process" | "template" }) {
               )}
               <span title={p.updated_at}>edited {ago(p.updated_at)}</span>
             </div>
+            {!isTemplate && <OpenRuns processId={p.id} open={p.item_count - p.items_completed} />}
             <div className="card-actions">
+              {!isTemplate && <PlayButton processId={p.id} />}
               <Link className="btn small" to={`/processes/${p.id}`}>
                 Open
               </Link>
