@@ -443,6 +443,8 @@ fn bypass_approve(ctx: &Ctx, input: DecideInput) -> Result<Value> {
     let item_id = b["item_id"].as_str().unwrap_or_default().to_string();
     let node_id = b["node_id"].as_str().unwrap_or_default().to_string();
     let (mut item, graph) = item_and_graph(ctx, &item_id)?;
+    // Approving lets the run go on: not while a person holds it.
+    crate::pause::refuse_if_paused(ctx, &item)?;
     ctx.touch(Some(&item.process_id), Some(&item.id));
     // Still blocked, for the same thing: what it was asked for has not moved on meanwhile.
     let kind = b["kind"].as_str().unwrap_or("action");

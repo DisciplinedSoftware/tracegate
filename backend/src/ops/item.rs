@@ -678,6 +678,7 @@ struct ResumeInput {
 
 fn progress_resume(ctx: &Ctx, input: ResumeInput) -> Result<Value> {
     let mut item = db::load_item(ctx.tx, &input.item_id)?;
+    crate::pause::refuse_if_paused(ctx, &item)?;
     let p = crate::snapshot::process_of_item(ctx.tx, &item)?;
     ctx.touch(Some(&p.id), Some(&item.id));
     engine::progress_resume(

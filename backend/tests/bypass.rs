@@ -204,6 +204,10 @@ fn an_agent_asks_but_only_a_person_confirms_and_approves_and_the_step_is_bypasse
     assert_eq!(gate(&r, "verify")["state"], "blocked");
     // Same person: the one who confirmed approves (names compared without case or extra spaces).
     assert!(fails(&r.app, "bypass_approve", json!({ "bypass_id": id, "actor": "bob" })).contains("who confirmed"));
+    // Approving lets the run go on: not while a person has paused it.
+    run(&r.app, "item_pause", json!({ "item_id": r.item, "actor": "ann" }));
+    assert!(fails(&r.app, "bypass_approve", json!({ "bypass_id": id, "actor": "ann" })).contains("is paused"));
+    run(&r.app, "item_resume", json!({ "item_id": r.item, "actor": "ann" }));
     let approved = run(&r.app, "bypass_approve", json!({ "bypass_id": id, "actor": " ann " }));
     assert_eq!(approved["state"], "approved", "{approved}");
     assert!(fails(&r.app, "bypass_approve", json!({ "bypass_id": id, "actor": "ann" })).contains("approved"));

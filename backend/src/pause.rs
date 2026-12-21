@@ -28,6 +28,14 @@ use crate::ops::{Ctx, Op, op};
 /// The outcome of a run a person stopped.
 pub const STOPPED: &str = "stopped";
 
+/// The steps a stopped run had open when a person stopped it, by node id: `None` for a run that
+/// was not stopped. What these steps lead to was cut off, not left out by a choice.
+pub fn cut_off(item: &crate::db::Item) -> Option<Vec<String>> {
+    (item.status == "completed" && item.outcome == STOPPED).then(|| {
+        item.metadata["stopped_at"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect()
+    })
+}
+
 /// A pause in force for a run.
 #[derive(Debug, Clone, Serialize)]
 pub struct Pause {

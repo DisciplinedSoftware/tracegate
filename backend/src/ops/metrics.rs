@@ -392,7 +392,16 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, 
     let visited_any = !db::item_visits(ctx.tx, &item.id)?.is_empty();
     // An event sub-process of the process can start whenever its event comes, while the run is open.
     let anytime = graph.nodes.iter().filter(|n| n.parent.is_none() && n.is_event_sub()).map(|n| n.id.clone());
-    let ahead = if finished {
+    // A run a person stopped did not choose against what lay ahead of it: it was cut off there.
+    let cut_off = crate::pause::cut_off(item);
+    let ahead = if let Some(at) = &cut_off {
+        // Not what only an event could have started: that was never owed.
+        if visited_any {
+            reachable(graph, at.iter().cloned())
+        } else {
+            reachable(graph, graph.nodes.iter().filter(|n| n.parent.is_none() && n.role() == Role::Start).map(|n| n.id.clone()))
+        }
+    } else if finished {
         BTreeSet::new()
     } else if visited_any {
         reachable(graph, open.into_iter().chain(anytime))
@@ -412,6 +421,8 @@ fn count_run(ctx: &Ctx, t: &mut Tally, item: &Item, graph: &Graph, as_of: &str, 
             "blocked" => "blocked",
             "cancelled" => "cancelled",
             "waiting" | "running" => "pending",
+            // Ahead of where a person stopped the run: owed and never done, as the step it was at.
+            "not_reached" if cut_off.is_some() && ahead.contains(&node) => "cancelled",
             "not_reached" if ahead.contains(&node) => "undecided",
             "not_reached" => "excluded",
             // No current result: closed without one, or its latest replaced by a later run.
@@ -620,7 +631,7 @@ fn definitions() -> Value {
     json!({
         "runs": { "unit": "runs (items)", "basis": "the items of the scope, archived ones (put away instead of deleted, because evidence refers to them, with the runs they called) included and also counted apart, unless the report leaves them out; a child run (an item a call activity sent out) is counted apart, in the group of its own process", "execution": "not started, in progress, completed: where the engine is, not whether the result is accepted" },
         "runs.acceptance": { "unit": "runs", "rule": "refused: an obligation has a current result that is not accepted; stale: one rests on a replaced input; blocked: one cannot go on; accepted: finished and every applicable obligation accepted, with nothing bypassed in the runs it called; bypassed: finished, and a person let it (or a run it called) past an obligation, the rest accepted; partial: some accepted, not all; pending: none accepted yet; no obligations: nothing mandatory on its route, so acceptance is not known (not counted as accepted)" },
-        "obligations": { "unit": "obligations: one mandatory action of one run, judged by its latest visit and receipt, on the definition the run is pinned to", "excluded": "actions a finished run did not reach (unselected alternatives), and actions an open run can no longer reach", "undecided": "actions an open run has not reached and still can: not counted in the denominator, which is then unknown", "unproven": "no current result: closed without one, or its latest replaced by a later run", "bypassed": "a person let the run past it (asked with a reason, confirmed, approved): in the denominator, never accepted", "bypassed_inside": "steps of runs it called that a person let past (not counted in its own obligations)", "historical": "superseded and stale receipts are history, not current results" },
+        "obligations": { "unit": "obligations: one mandatory action of one run, judged by its latest visit and receipt, on the definition the run is pinned to", "excluded": "actions a finished run did not reach (unselected alternatives), and actions an open run can no longer reach", "undecided": "actions an open run has not reached and still can: not counted in the denominator, which is then unknown", "cancelled": "actions interrupted before a result, and actions a run a person stopped had not reached and still could: in the denominator, never accepted", "unproven": "no current result: closed without one, or its latest replaced by a later run", "bypassed": "a person let the run past it (asked with a reason, confirmed, approved): in the denominator, never accepted", "bypassed_inside": "steps of runs it called that a person let past (not counted in its own obligations)", "historical": "superseded and stale receipts are history, not current results" },
         "coverage": { "unit": "obligations", "numerator": "obligations with a current accepted receipt", "denominator": "applicable obligations: reached by their runs, unselected alternatives excluded; unknown (at least n) while open runs may still reach more; empty when there are none", "basis": "as of `as_of`" },
         "evidence": { "unit": "accepted obligations", "rule": "bytes: Tracegate holds the result's evidence and checked its digest; citation: only a locator and a digest someone gave; none: the result cites nothing" },
         "iterations": { "attempts": "attempts of commands, each counted once", "successful_attempts": "attempts that completed (whatever outcome their result gave)", "retries": "attempts after the first of the same run of a command", "failed_attempts": "attempts that failed, were lost or are in doubt", "rework_entries": "entries into a state beyond the first of the same run (a parallel join entered once per branch and the runs of a repeated action are not rework)", "progress": "rounds of a loop with a progress check, judged progress (or finished: nothing left unresolved) or not" },

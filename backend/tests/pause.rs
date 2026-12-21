@@ -113,6 +113,9 @@ fn a_paused_run_is_handed_nothing_and_moved_by_no_one_until_it_is_resumed() {
     assert!(refused.contains("is paused; resume it first"), "{refused}");
     let refused = fails(&app, "item_advance", json!({ "item_id": a }));
     assert!(refused.contains("is paused"), "{refused}");
+    // So is letting a loop go on after a correction: it is a person moving the run too.
+    let refused = fails(&app, "progress_resume", json!({ "item_id": a, "node_id": "test", "reason": "corrected" }));
+    assert!(refused.contains("is paused"), "{refused}");
 
     // A message that arrives is a fact: it is taken, and the run rests at the step after it.
     run(&app, "item_resume", json!({ "item_id": a }));
@@ -325,6 +328,89 @@ edges:
     let gate = stopped["gates"]["gates"].as_array().unwrap().iter().find(|g| g["node_id"] == "check").unwrap().clone();
     assert_ne!(gate["state"], "accepted", "{gate}");
     assert_eq!(gate["state"], "cancelled", "{gate}");
+}
+
+fn count(report: &Value, key: &str) -> i64 {
+    report["totals"]["counts"][key].as_i64().unwrap_or(0)
+}
+
+/// A run stopped after its first mandatory check passed, with another still ahead: the report
+/// does not take what it had proven for the whole. What the stop cut off is owed and never done.
+#[test]
+fn a_stopped_run_is_never_counted_as_accepted_for_what_it_had_proven_so_far() {
+    let app = App::temporary().unwrap();
+    let source = r#"
+name: Release
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: check
+    kind: "bpmn:task"
+    run: { command: ./check, allow_failure: true, result: CONTRACT }
+    data: { mandatory: { accept: [pass] } }
+  - { id: review, kind: "bpmn:task", name: Review }
+  - id: recheck
+    kind: "bpmn:task"
+    run: { command: ./recheck, allow_failure: true, result: CONTRACT }
+    data: { mandatory: { accept: [pass] } }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: review }
+  - { from: review, to: recheck }
+  - { from: recheck, to: end }
+"#
+    .replace("CONTRACT", CONTRACT);
+    let p = process(&app, &source);
+    let project = p["project_id"].clone();
+    let passes = |job: &Value| {
+        run(
+            &app,
+            "job_complete",
+            json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0,
+                    "result": { "tracegate_result": 1, "operation_id": job["operation_id"], "attempt_id": job["attempt_id"],
+                                "definition_digest": job["definition_digest"], "outcome": "pass", "data": {}, "evidence": [] } }),
+        );
+    };
+
+    // Open, at the review: one obligation accepted, one still ahead and undecided.
+    let id = start(&app, &p, "r1");
+    passes(&claim(&app));
+    assert_eq!(current(&app, &id), ["review"]);
+    let open = run(&app, "report_campaign", json!({ "project_id": project }));
+    assert_eq!(
+        (count(&open, "obligations.accepted"), count(&open, "obligations.undecided")),
+        (1, 1),
+        "{}",
+        open["totals"]["counts"]
+    );
+
+    // Stopped there: the recheck it never reached is owed, not left out as a path not taken.
+    let stopped = run(&app, "item_stop", json!({ "item_id": id, "actor": "ann" }));
+    assert_eq!(stopped["outcome"], "stopped");
+    let report = run(&app, "report_campaign", json!({ "project_id": project }));
+    let counts = &report["totals"]["counts"];
+    assert_eq!(count(&report, "runs.acceptance.accepted"), 0, "{counts}");
+    assert_eq!(count(&report, "runs.acceptance.partial"), 1, "{counts}");
+    assert_eq!((count(&report, "obligations.accepted"), count(&report, "obligations.cancelled")), (1, 1), "{counts}");
+    assert_eq!(count(&report, "obligations.excluded"), 0, "{counts}");
+    assert_eq!(report["totals"]["coverage"]["denominator"]["value"], 2, "{}", report["totals"]["coverage"]);
+
+    // A run that goes all the way is accepted, beside it.
+    let whole = start(&app, &p, "r2");
+    passes(&claim(&app));
+    run(&app, "state_close", json!({ "item_id": whole, "node_id": "review" }));
+    passes(&claim(&app));
+    assert_eq!(item(&app, &whole)["status"], "completed");
+    let report = run(&app, "report_campaign", json!({ "project_id": project }));
+    assert_eq!(count(&report, "runs.acceptance.accepted"), 1, "{}", report["totals"]["counts"]);
+    assert_eq!(count(&report, "runs.acceptance.partial"), 1);
+
+    // One stopped before anything of it ran owes every mandatory step of its route.
+    let early = start(&app, &p, "r3");
+    run(&app, "item_stop", json!({ "item_id": early }));
+    let report = run(&app, "report_campaign", json!({ "project_id": project }));
+    assert_eq!(count(&report, "runs.acceptance.accepted"), 1, "{}", report["totals"]["counts"]);
+    assert_eq!(count(&report, "obligations.cancelled"), 3, "{}", report["totals"]["counts"]);
 }
 
 #[test]

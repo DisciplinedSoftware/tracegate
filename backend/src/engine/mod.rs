@@ -2062,7 +2062,22 @@ impl<'a> Run<'a> {
     /// Ends the item where it is: every open state is interrupted.
     fn end_item(&mut self, outcome: &str, ended: &str, why: &str) -> Result<()> {
         self.item.outcome = outcome.to_string();
-        for v in db::open_visits(self.ctx.tx, &self.item.id)? {
+        let open = db::open_visits(self.ctx.tx, &self.item.id)?;
+        if outcome == crate::pause::STOPPED {
+            // Where a person cut the run off: what lay ahead of these steps was never done, and
+            // the reports count it so (see `pause::cut_off`).
+            let mut at: Vec<&str> = open.iter().map(|v| v.node_id.as_str()).collect();
+            at.sort_unstable();
+            at.dedup();
+            if !self.item.metadata.is_object() {
+                self.item.metadata = json!({});
+            }
+            self.item.metadata["stopped_at"] = json!(at);
+            self.ctx
+                .tx
+                .execute("UPDATE items SET metadata = ?2 WHERE id = ?1", params![self.item.id, self.item.metadata.to_string()])?;
+        }
+        for v in open {
             self.cancel_visit(&v, ended, why)?;
         }
         Ok(())
