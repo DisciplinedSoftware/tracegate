@@ -192,7 +192,7 @@ async fn form_upload(State(app): State<Arc<App>>, mut form: Multipart) -> Result
             input.insert("blob_sha256".into(), json!(blob.sha256));
         } else if matches!(
             name.as_str(),
-            "process_id" | "item_id" | "node_id" | "visit_id" | "name" | "description" | "author" | "media_type"
+            "process_id" | "item_id" | "node_id" | "visit_id" | "name" | "description" | "author" | "media_type" | "ask"
         ) {
             let text = field.text().await.map_err(bad)?;
             if !text.is_empty() {

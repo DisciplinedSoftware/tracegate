@@ -129,6 +129,18 @@ pub struct AvailableAction {
     /// cancellation or a recovery), without its token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
+    /// What the step tells the person to do: its description.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The artifacts the step asks for before a person closes it (`data.asks`): each with its
+    /// `name`, `description`, whether it is `required`, and the `documents` handed in for it during
+    /// this stay (document_add with `ask`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<Value>,
+    /// The artifacts handed in earlier that the step uses (`data.uses`): per `name`, the latest
+    /// `document` with the step it came from, or null when none was handed in on the way here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,6 +297,17 @@ pub fn tracking(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Tracking> {
             tracking.problems.push(format!("{}: {problem}", action.node_name));
             action.problem = Some(problem);
         }
+    }
+    // What each open step asks the person for and uses of what was handed in before.
+    for action in tracking.actions.iter_mut() {
+        let Some(node) = graph.node(&action.node_id).filter(|n| n.data.contains_key("asks") || n.data.contains_key("uses"))
+        else {
+            continue;
+        };
+        if let Some(visit) = visits.iter().find(|v| v.id == action.visit_id) {
+            action.asks = crate::asks::asked(ctx.tx, node, visit)?;
+        }
+        action.uses = crate::asks::used(ctx.tx, &item.id, node)?;
     }
     Ok(tracking)
 }
@@ -558,6 +581,10 @@ pub fn derive(
             boundaries,
             child: children.iter().find(|c| c.visit_id.as_deref() == Some(v.id.as_str())).cloned(),
             instance: v.meta.get("instance").cloned(),
+            description: node.map(|n| n.description.clone()).unwrap_or_default(),
+            // Filled in by `tracking`, which has the store at hand.
+            asks: Vec::new(),
+            uses: Vec::new(),
             request,
         });
     }

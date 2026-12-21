@@ -272,6 +272,11 @@ struct DocumentAddInput {
     blob_sha256: Option<String>,
     /// e.g. text/markdown, application/pdf. Guessed from the name when omitted.
     media_type: Option<String>,
+    /// Hand the document in as an artifact an open step of the item asks for (the `name` of one of
+    /// the step's `asks`, listed in tracking.actions): it is attached to that stay in the step, and
+    /// the step can be closed once every artifact it requires is there. Needs item_id; node_id or
+    /// visit_id names the step when several open ones ask for the same name.
+    ask: Option<String>,
     /// For workers: the job whose current attempt produced the file, with the token of that
     /// attempt. The document is attached to the job's item and state, and a result envelope of
     /// that attempt may cite it as evidence; no other attempt's result can.
@@ -392,7 +397,29 @@ pub fn store_job_log(ctx: &Ctx, job: &db::Job, text: &str, author: &str) -> Resu
     Ok(id)
 }
 
-fn document_add(ctx: &Ctx, input: DocumentAddInput) -> Result<Document> {
+fn document_add(ctx: &Ctx, mut input: DocumentAddInput) -> Result<Document> {
+    let Some(ask) = input.ask.take().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()) else {
+        return add_document(ctx, input);
+    };
+    if input.job_id.is_some() || input.request_id.is_some() {
+        return Err(AppError::invalid(
+            "ask is for what a person hands in; a job or an external request cites its files as evidence of its result",
+        ));
+    }
+    let Some(item_id) = input.item_id.clone() else {
+        return Err(AppError::invalid("ask needs item_id: an artifact is handed in for one item, at the step that asks for it"));
+    };
+    let item = db::load_item(ctx.tx, &item_id)?;
+    let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
+    let visit = crate::asks::target(ctx.tx, &item, &graph, &ask, input.node_id.as_deref(), input.visit_id.as_deref())?;
+    input.node_id = Some(visit.node_id.clone());
+    input.visit_id = Some(visit.id.clone());
+    let doc = add_document(ctx, input)?;
+    ctx.tx.execute("UPDATE documents SET ask = ?2 WHERE id = ?1", params![doc.id, ask])?;
+    db::load_document(ctx.tx, &doc.id)
+}
+
+fn add_document(ctx: &Ctx, input: DocumentAddInput) -> Result<Document> {
     let given = [input.url.is_some(), input.text.is_some(), input.content_base64.is_some(), input.blob_sha256.is_some()]
         .iter()
         .filter(|x| **x)
@@ -561,6 +588,15 @@ fn document_delete(ctx: &Ctx, input: DocumentIdInput) -> Result<Value> {
     let d = db::load_document(ctx.tx, &input.document_id)?;
     // A document a result, a reconciliation or a failed attempt cited stays: it is evidence.
     super::storage::refuse_if_evidence(ctx, "document_id", &d.id, &format!("the document '{}'", d.name))?;
+    // What a step was closed with stays: the item's variables name it.
+    if let (Some(ask), Some(visit_id)) = (&d.ask, &d.visit_id)
+        && db::load_visit(ctx.tx, visit_id).is_ok_and(|v| v.status == "closed")
+    {
+        return Err(AppError::conflict(format!(
+            "the document '{}' was handed in as '{ask}' at a step that has been closed since: it is part of the run's record",
+            d.name
+        )));
+    }
     // Its content stays too while anything else refers to it, and goes with storage_collect after.
     ctx.tx.execute("DELETE FROM documents WHERE id = ?1", [&d.id])?;
     ctx.touch(Some(&d.process_id), d.item_id.as_deref());

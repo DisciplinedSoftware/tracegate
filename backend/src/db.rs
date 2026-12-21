@@ -1027,6 +1027,8 @@ pub(crate) fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
         ("bypasses", "confirmed_touch", "TEXT"),
         ("bypasses", "decided_touch", "TEXT"),
         ("bypasses", "key_policy", "TEXT"),
+        // The artifact a step asked for (an entry of its `asks`) that this document was handed in as.
+        ("documents", "ask", "TEXT"),
     ] {
         let has: bool =
             conn.query_row(&format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| {
@@ -1729,10 +1731,13 @@ pub struct Document {
     pub job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
+    /// Handed in as this artifact, which its step asked for (an entry of the step's `asks`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
 }
 
 pub const DOCUMENT_COLS: &str = "id, scope, process_id, item_id, node_id, visit_id, name, description, kind, url, \
-     media_type, size, sha256, author, created_at, job_id, attempt_id";
+     media_type, size, sha256, author, created_at, job_id, attempt_id, ask";
 
 pub fn document_from_row(r: &Row) -> rusqlite::Result<Document> {
     Ok(Document {
@@ -1753,6 +1758,7 @@ pub fn document_from_row(r: &Row) -> rusqlite::Result<Document> {
         created_at: r.get(14)?,
         job_id: r.get(15)?,
         attempt_id: r.get(16)?,
+        ask: r.get(17)?,
     })
 }
 

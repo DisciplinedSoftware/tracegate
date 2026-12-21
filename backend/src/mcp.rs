@@ -26,6 +26,10 @@ A template is a process definition used as a starting point. An item is the thin
 An item's stay in a node is a state: pending (waiting for a manual start), active, or closed. \
 Typical flow: template_list -> process_create_from_template -> item_create -> item_get (see tracking.actions for what can be done next) -> \
 state_close with `outcome` on gates (an outcome may loop back for rework) -> note_add / document_add to attach evidence to a gate or action. \
+A run (an item in progress) is held and ended as a whole: item_pause (nothing of it is handed out and nobody moves it until item_resume) and item_stop (ends it for good, as stopped). \
+A manual action or a manual gate tells the person what to do in its `description` and can ask for named artifacts in `data.asks` (a list of { name, description, required }): \
+each is handed in with document_add (`item_id` and `ask`) while the step is open, state_close is refused until the required ones are there, and what was handed in is kept as `<node id>.evidence`; \
+a later step names the artifacts it needs to see in `data.uses`. tracking.actions gives `description`, `asks` (with what was handed in) and `uses` (the latest of each) for every open step. \
 report_overview gives the status of every item. Call meta_kinds for the node and edge kinds and a glossary. \
 To map a process as code, pass YAML, JSON or BPMN 2.0 XML in `source` to process_create or process_import; node positions may be omitted. \
 Scripts a BPMN file keeps in files of their own go in `resources` (file name -> text). \

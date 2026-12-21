@@ -3416,6 +3416,12 @@ pub fn close_state(
         });
     }
 
+    // What the step asks the person for must be there before it closes.
+    let handed_in = match node {
+        Some(n) => crate::asks::closing(ctx.tx, n, visit)?,
+        None => Vec::new(),
+    };
+
     on_item(ctx, item, graph, |run| {
         // What is still going on inside or for the state stops.
         let inner: Vec<Visit> = db::open_visits(ctx.tx, &run.item.id)?
@@ -3449,6 +3455,18 @@ pub fn close_state(
             let result =
                 variables.remove(&visit.node_id).unwrap_or_else(|| json!({ "ok": true, "manual": true, "actor": actor }));
             run.store_result(visit, n, result)?;
+        }
+        if !handed_in.is_empty() {
+            // Under the step's name, as a result contract leaves its evidence, beside what the caller records there.
+            let mut result = match variables.remove(&visit.node_id) {
+                Some(Value::Object(given)) => given,
+                _ => match run.item.vars().get(&visit.node_id) {
+                    Some(Value::Object(kept)) => kept.clone(),
+                    _ => Map::new(),
+                },
+            };
+            result.insert("evidence".into(), json!(handed_in));
+            variables.insert(visit.node_id.clone(), Value::Object(result));
         }
         run.write_vars(Some(&visit.id), &variables)?;
         if let Some(n) = node {

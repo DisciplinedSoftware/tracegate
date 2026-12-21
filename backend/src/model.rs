@@ -73,6 +73,9 @@ pub struct Node {
     /// `message` + `correlation_key`, `signal`, `error`, `escalation`, `link`, `condition`
     /// (events), `interrupting` (boundary events), `called_process` (call activities),
     /// `multi_instance`, `loop`, `for_compensation`, `activity`, `set` (activities).
+    /// For a step a person closes: `asks`, the artifacts to hand in first (a list of
+    /// `{ name, description, required }`), and `uses`, the names of artifacts handed in earlier
+    /// that the step is shown.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub data: Map<String, Value>,
 }
@@ -203,6 +206,34 @@ pub struct Mandatory {
     /// everything that depends on it become stale.
     #[serde(default)]
     pub inputs: Vec<String>,
+}
+
+/// An artifact a step asks the person who closes it to hand in (an entry of `data.asks`): a file,
+/// or a link. The step cannot be closed by hand until each one that is required is there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    /// The artifact's name in this process: lower-case letters, digits and `_`. A later step that
+    /// names it in `uses` is shown the latest one handed in under this name.
+    pub name: String,
+    /// What is wanted, in the words shown to the person.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Whether the step can be closed without it. Default: it cannot.
+    #[serde(default = "ask_required", skip_serializing_if = "Clone::clone")]
+    pub required: bool,
+}
+
+fn ask_required() -> bool {
+    true
+}
+
+/// Whether `name` can name an artifact: lower-case letters, digits and `_`, not starting with a digit.
+pub fn valid_artifact_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && name.len() <= 64
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// Which way the measure of a progress check has to go.
@@ -931,6 +962,18 @@ impl Node {
     /// (`data.requires`).
     pub fn requires(&self) -> Vec<String> {
         match self.data.get("requires") {
+            Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Some(Value::String(one)) if !one.is_empty() => vec![one.clone()],
+            _ => Vec::new(),
+        }
+    }
+    /// The artifacts this step asks the person who closes it to hand in (`data.asks`).
+    pub fn asks(&self) -> Vec<Ask> {
+        self.data.get("asks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+    /// The artifacts handed in earlier that this step is shown (`data.uses`): their names.
+    pub fn uses(&self) -> Vec<String> {
+        match self.data.get("uses") {
             Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).map(str::to_string).collect(),
             Some(Value::String(one)) if !one.is_empty() => vec![one.clone()],
             _ => Vec::new(),
@@ -1681,6 +1724,87 @@ impl Graph {
         self.nodes.iter().any(|n| n.data.contains_key("mandatory"))
     }
 
+    /// Every artifact a result contract of this process can leave: the evidence roles of its outcomes.
+    fn contract_roles(&self) -> std::collections::BTreeSet<String> {
+        let mut roles = std::collections::BTreeSet::new();
+        for n in &self.nodes {
+            let contract = match (n.run(), n.external()) {
+                (Some(run), _) => run.result,
+                (None, Some(external)) => Some(external.result),
+                (None, None) => None,
+            };
+            for outcome in contract.iter().flat_map(|c| c.outcomes.values()) {
+                roles.extend(outcome.evidence.iter().cloned());
+            }
+        }
+        roles
+    }
+
+    /// What steps ask for and use (`data.asks`, `data.uses`), readable or refused: only a step a
+    /// person closes asks, each artifact has a name, and what is used is asked for somewhere.
+    fn check_asks(&self) -> Result<()> {
+        let mut asked = self.contract_roles();
+        for n in &self.nodes {
+            let Some(raw) = n.data.get("asks") else { continue };
+            let asks: Vec<Ask> = serde_json::from_value(raw.clone()).map_err(|e| {
+                AppError::invalid(format!(
+                    "what '{}' asks for cannot be read ({e}): give asks as a list of {{ name, description, required }}",
+                    n.label()
+                ))
+            })?;
+            if asks.is_empty() {
+                continue;
+            }
+            if n.performer(self) != "person" {
+                return Err(AppError::invalid(format!(
+                    "'{}' asks for artifacts, but no person closes it (it is done by {}): only a manual action or a manual gate asks. A command hands its artifacts in as the evidence of its result contract (run.result)",
+                    n.label(),
+                    match n.performer(self) {
+                        "worker" => "a worker",
+                        "external" => "an outside responder",
+                        "process" => "a called process",
+                        "steps" => "the steps inside it",
+                        "timer" => "a timer",
+                        "event" => "an event",
+                        _ => "the engine",
+                    }
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for ask in &asks {
+                if !valid_artifact_name(&ask.name) {
+                    return Err(AppError::invalid(format!(
+                        "'{}' asks for '{}', which is not an artifact name: use lower-case letters, digits and _",
+                        n.label(),
+                        ask.name
+                    )));
+                }
+                if !seen.insert(ask.name.as_str()) {
+                    return Err(AppError::invalid(format!("'{}' asks for '{}' twice", n.label(), ask.name)));
+                }
+                asked.insert(ask.name.clone());
+            }
+        }
+        for n in &self.nodes {
+            if let Some(raw) = n.data.get("uses")
+                && !matches!(raw, Value::String(_))
+                && !raw.as_array().is_some_and(|l| l.iter().all(Value::is_string))
+            {
+                return Err(AppError::invalid(format!(
+                    "what '{}' uses cannot be read: give uses as a list of artifact names",
+                    n.label()
+                )));
+            }
+            if let Some(unknown) = n.uses().iter().find(|u| !asked.contains(*u)) {
+                return Err(AppError::invalid(format!(
+                    "'{}' uses the artifact '{unknown}', which no step of this process asks for (asks) and no result contract names as evidence",
+                    n.label()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The declarations of a strict process, complete or refused: mandatory actions are automated,
     /// with a result contract, and name the outcomes that count as success; `requires` names
     /// mandatory actions.
@@ -1973,6 +2097,7 @@ impl Graph {
         }
         self.check_gates()?;
         self.check_progress()?;
+        self.check_asks()?;
         crate::layout::place_missing(self);
         crate::layout::assign_handles(self, false);
         Ok(())

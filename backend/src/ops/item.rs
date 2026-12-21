@@ -288,6 +288,10 @@ pub struct ItemView {
     /// The pauses it had, oldest first, the one in force last.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pauses: Vec<Value>,
+    /// The artifacts people handed in at the steps that asked for them, newest first: each with
+    /// the name it was asked under (`ask`) and its step.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artifacts: Vec<Value>,
 }
 
 pub(crate) fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
@@ -312,6 +316,7 @@ pub(crate) fn view(ctx: &Ctx, item: Item) -> Result<ItemView> {
     Ok(ItemView {
         paused: crate::pause::of(ctx.tx, &item.id)?,
         pauses: crate::pause::history(ctx.tx, &item.id)?,
+        artifacts: crate::asks::of_item(ctx.tx, &item.id)?,
         gates: if p.graph.is_strict() || has_bypasses(ctx, &item.id)? {
             Some(engine::gate_report(ctx, &item, &p.graph)?)
         } else {
