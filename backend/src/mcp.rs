@@ -32,7 +32,7 @@ an artifact (the default type) is handed in with document_add (`item_id` and `as
 a statement to confirm (`type: confirm`) or a short answer (`type: text`) comes with the close, as `answers` of state_close (`true` for a statement, the text for an answer, by name), and is kept as `<node id>.answers`; \
 state_close is refused until the required ones are there; \
 a later step names the artifacts it needs to see in `data.uses`. tracking.actions gives `description`, `asks` (with what was handed in) and `uses` (the latest of each) for every open step. \
-A step with a command is given the artifacts it `uses` as files ($TG_GIVEN_<NAME>). A command that waits to be started (`run` with `trigger: manual`) can ask for artifacts as well: \
+A step with a command is given the artifacts it `uses` as files ($TG_GIVEN_<NAME>, all listed in the JSON file $TG_ALL_GIVEN). A command that waits to be started (`run` with `trigger: manual`) can ask for artifacts as well: \
 they are handed in while it waits, state_start is refused until they are there, and the command is given them and decides (allow_failure and a gate on <node id>.ok send a refused one back). \
 report_overview gives the status of every item. Call meta_kinds for the node and edge kinds and a glossary. \
 To map a process as code, pass YAML, JSON or BPMN 2.0 XML in `source` to process_create or process_import; node positions may be omitted. \

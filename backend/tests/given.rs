@@ -85,7 +85,7 @@ fn handed(app: &App, source: &str, name: &str) -> (String, Value) {
 fn a_command_reads_as_files_the_artifacts_its_step_uses() {
     let app = Arc::new(App::temporary().unwrap());
     // What the command saw goes to its output: the file's content, where it was, and the list.
-    let command = r#"printf '{"text":"%s","path":"%s","dir":"%s","listed":%s}' "$(cat "$TG_GIVEN_DESIGN")" "$TG_GIVEN_DESIGN" "$TG_GIVEN" "$(cat "$TG_GIVEN_LIST")" > "$TG_OUTPUT"; test -z "$TG_GIVEN_TICKET""#;
+    let command = r#"printf '{"text":"%s","path":"%s","dir":"%s","listed":%s}' "$(cat "$TG_GIVEN_DESIGN")" "$TG_GIVEN_DESIGN" "$TG_GIVEN" "$(cat "$TG_ALL_GIVEN")" > "$TG_OUTPUT"; test -z "$TG_GIVEN_TICKET""#;
     let source = READ.replace("COMMAND", &format!("'{}'", command.replace('\'', "''")));
     // A name with what a path is made of is a file name all the same, inside the job's folder.
     let (id, doc) = handed(&app, &source, "../my design (v2).md");
@@ -254,14 +254,16 @@ fn a_failed_check_takes_another_file_and_runs_again_on_it() {
     let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "r2" }))["id"].as_str().unwrap().to_string();
     let draft = report(&app, &id, "draft\n");
     run(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
-    // Queued: what the command was given stays as it is.
+    // Queued: what the command was given stays as it is, and the run has something going by itself.
     let refused = fails(&app, "document_delete", json!({ "document_id": draft["id"] }));
     assert!(refused.contains("is being checked by its command"), "{refused}");
+    assert_eq!(item(&app, &id)["tracking"]["automated"], true);
     work(&app);
     let job = run(&app, "job_list", json!({ "item_id": id }))["jobs"][0].clone();
     assert_eq!(job["status"], "failed", "{job}");
     let view = item(&app, &id);
     assert_eq!(view["tracking"]["actions"][0]["node_id"], "check");
+    assert_eq!(view["tracking"]["automated"], false, "a failed command waits for a person: nothing to pause");
     assert!(view["variables"].get("check").is_none(), "a failed command leaves no result");
 
     // The step is still open, its command ended: another file is taken, and the command run again on it.
@@ -388,4 +390,34 @@ fn closing_a_checked_step_by_hand_is_a_persons_word_and_says_so() {
     assert_eq!(check["ok"], true);
     assert!(check.get("handed").is_none(), "no command was given these and accepted them: {check}");
     assert_eq!(check["evidence"][0]["role"], "report", "what was handed in is still on record");
+}
+
+#[test]
+fn an_artifact_called_list_does_not_take_the_place_of_the_list_of_all() {
+    let app = Arc::new(App::temporary().unwrap());
+    let command = r#"printf '{"text":"%s","all":%s}' "$(cat "$TG_GIVEN_LIST")" "$(cat "$TG_ALL_GIVEN")" > "$TG_OUTPUT""#;
+    let source = r#"
+name: A list handed in
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - { id: write, kind: "bpmn:task", name: Write the list, data: { asks: [{ name: list }] } }
+  - id: read
+    kind: "bpmn:task"
+    name: Read the list
+    data: { uses: [list] }
+    run: { command: COMMAND, retries: 0 }
+edges:
+  - { from: start, to: write }
+  - { from: write, to: read }
+"#
+    .replace("COMMAND", &format!("'{}'", command.replace('\'', "''")));
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "l1" }))["id"].as_str().unwrap().to_string();
+    run(&app, "document_add", json!({ "item_id": id, "ask": "list", "name": "list.txt", "text": "one two" }));
+    run(&app, "state_close", json!({ "item_id": id, "node_id": "write" }));
+    work(&app);
+    let read = item(&app, &id)["variables"]["read"].clone();
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(read["text"], "one two", "TG_GIVEN_LIST is the artifact called list");
+    assert_eq!(read["all"][0]["name"], "list", "TG_ALL_GIVEN is the list of everything given");
 }

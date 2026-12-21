@@ -163,9 +163,9 @@ fn safe_file_name(name: &str) -> String {
 
 /// Puts what the job is given (`spec.given`: the artifacts its step uses and those handed in to
 /// it) into the job's folder, as `given/<name>/<file>`, read from the store by the SHA-256 the
-/// job was queued with and checked against it once written. `given.json` lists them all, links
-/// with their address only. Returns the variables that name them: `TG_GIVEN_<NAME>` for the
-/// latest file of each name.
+/// job was queued with and checked against it once written. `given.json` (`$TG_ALL_GIVEN`) lists
+/// them all, links with their address only. Returns the variables that name them:
+/// `TG_GIVEN_<NAME>` for the latest file of each name.
 fn place_given(app: &App, spec: &Value, home: &Path) -> Result<Vec<(String, String)>, String> {
     let root = home.join("given");
     std::fs::create_dir_all(&root).map_err(|e| format!("The worker could not prepare {}: {e}.", root.display()))?;
@@ -363,7 +363,8 @@ fn execute(client: &Client, options: &WorkerOptions, job: &Value, stop: &AtomicB
         ("TG_SCRIPT", home.join(script_file).to_string_lossy().into_owned()),
         ("TG_ARTIFACTS", home.join("artifacts").to_string_lossy().into_owned()),
         ("TG_GIVEN", home.join("given").to_string_lossy().into_owned()),
-        ("TG_GIVEN_LIST", home.join("given.json").to_string_lossy().into_owned()),
+        // Outside the names TG_GIVEN_<NAME> can take, whatever an artifact is called.
+        ("TG_ALL_GIVEN", home.join("given.json").to_string_lossy().into_owned()),
     ] {
         env.insert(k.into(), v);
     }

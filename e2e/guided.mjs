@@ -392,6 +392,9 @@ await card.getByRole("button", { name: "Check", exact: true }).click();
 const again = card.getByRole("button", { name: "Check again" });
 await again.waitFor({ timeout: 20_000 });
 await card.getByText("Not accepted").waitFor();
+// A failed command waits for a person: the run has nothing to pause or stop.
+await page.getByRole("button", { name: "Pause" }).waitFor({ state: "detached" });
+assert.equal(await page.getByRole("button", { name: "Stop" }).count(), 0);
 await card.getByText(/The command ended with exit code 1/).waitFor();
 // Taken back, there is nothing to check again.
 await card.getByRole("button", { name: "Remove empty.txt" }).click();

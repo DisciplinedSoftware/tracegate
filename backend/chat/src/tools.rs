@@ -77,7 +77,9 @@ pub fn briefing() -> String {
          the panel beside it (what to do, what the step asks to be handed in, ticked or answered, what was handed \
          in before); a step clicked on the diagram shows there. Pause, Resume and Stop are for the whole run, and \
          show while something of it goes by itself. In the editor, clicking a step opens its panel: what to do, \
-         what is asked of the person, and under More settings the rest. \
+         who or what performs it (a person, a worker running a command, a person who hands in files that a command \
+         then checks, or a responder outside), what is asked of the person, and under More settings the rest. A gate \
+         runs no command: a file a script decides on is handed in at a task before the gate. \
          Decisions: the DMN files whose decisions a business-rule task can name. Campaigns: the campaign reports of \
          the chosen project. Sharing: whether the chosen project is published to the optional sharing service. Bypass: \
          who may let an item past a mandatory step, and who approves. What these two pages settle is the person's \

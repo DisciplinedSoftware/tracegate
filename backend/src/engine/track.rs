@@ -319,11 +319,17 @@ pub fn tracking(ctx: &Ctx, item: &Item, graph: &Graph) -> Result<Tracking> {
 
 /// Whether any open step is someone's other than a person's to move on (see `Tracking::automated`).
 /// A step that waits to be started waits for a person, whoever does it afterwards; one that holds
-/// inner steps is judged by them; a call by the run it called.
+/// inner steps is judged by them; a call by the run it called; a command only while it is queued
+/// or running: one that failed waits for a person to step in.
 fn automated(ctx: &Ctx, actions: &[AvailableAction]) -> Result<bool> {
     for a in actions.iter().filter(|a| a.action == "close") {
         match a.performer.as_str() {
             "person" | "steps" => {}
+            "worker" => {
+                if a.job.as_ref().is_some_and(|j| matches!(j.status.as_str(), "queued" | "claimed" | "running")) {
+                    return Ok(true);
+                }
+            }
             "process" => {
                 let Some(child) = a.child.as_ref().filter(|c| c.status != "completed") else { return Ok(true) };
                 let Ok(item) = db::load_item(ctx.tx, &child.item_id) else { return Ok(true) };
