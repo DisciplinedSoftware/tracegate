@@ -3474,26 +3474,32 @@ pub fn close_state(
                 variables.remove(&visit.node_id).unwrap_or_else(|| json!({ "ok": true, "manual": true, "actor": actor }));
             run.store_result(visit, n, result)?;
         }
-        if !asked.evidence.is_empty() || !asked.answers.is_empty() {
+        if node.is_some_and(|n| !n.asks().is_empty()) {
             // Under the step's name, as a result contract leaves its evidence, beside what the caller records there.
-            let mut result = match variables.remove(&visit.node_id) {
-                Some(Value::Object(given)) => given,
-                _ => match run.item.vars().get(&visit.node_id) {
-                    Some(Value::Object(kept)) => kept.clone(),
-                    _ => Map::new(),
-                },
+            // Each stay leaves its own: what an earlier stay handed in or answered does not stay behind.
+            let kept = run.item.vars().get(&visit.node_id).and_then(Value::as_object).cloned();
+            let given = match variables.remove(&visit.node_id) {
+                Some(Value::Object(given)) => Some(given),
+                _ => None,
             };
-            if !asked.evidence.is_empty() {
+            let mut result = given.clone().or_else(|| kept.clone()).unwrap_or_default();
+            if asked.evidence.is_empty() {
+                result.remove("evidence");
+            } else {
                 result.insert("evidence".into(), json!(asked.evidence));
             }
-            if !asked.answers.is_empty() {
+            if asked.answers.is_empty() {
+                result.remove("answers");
+            } else {
                 result.insert("answers".into(), Value::Object(asked.answers.clone()));
                 // With who gave them, for the history.
                 set_meta(ctx, &visit.id, |m| {
                     m.insert("answers".into(), Value::Object(asked.answers.clone()));
                 })?;
             }
-            variables.insert(visit.node_id.clone(), Value::Object(result));
+            if !result.is_empty() || kept.is_some() || given.is_some() {
+                variables.insert(visit.node_id.clone(), Value::Object(result));
+            }
         }
         run.write_vars(Some(&visit.id), &variables)?;
         if let Some(n) = node {

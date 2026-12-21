@@ -263,14 +263,19 @@ await fields.getByRole("button", { name: "a box to tick" }).click();
 await fields.getByLabel("Ask 3 description").fill("Every file is in the list");
 await fields.getByRole("button", { name: "a short answer" }).click();
 await fields.getByLabel("Ask 4 description").fill("How many files?");
+// Words that give no name still make an ask.
+await fields.getByRole("button", { name: "a box to tick" }).click();
+await fields.getByLabel("Ask 5 description").fill("100 %?");
+await fields.locator(".ask-edit").nth(4).getByLabel("required").uncheck();
 await fields.screenshot({ path: `${shots}/guided-editor.png` });
 const asked = async () => (await ok("GET", `/processes/${proc.id}`)).graph.nodes.find((n) => n.id === "inventory").data.asks;
-for (let i = 0; i < 100 && (await asked()).length < 4; i++) await new Promise((r) => setTimeout(r, 100));
+for (let i = 0; i < 100 && (await asked()).length < 5; i++) await new Promise((r) => setTimeout(r, 100));
 assert.deepEqual(await asked(), [
   { name: "file_map", description: "The list of source files with their target modules" },
   { name: "dependency_graph", description: "The dependencies between the files" },
   { name: "every_file_is_in_the_list", type: "confirm", description: "Every file is in the list" },
   { name: "how_many_files", type: "text", description: "How many files?" },
+  { name: "confirm_5", type: "confirm", description: "100 %?", required: false },
 ]);
 // A later step can be shown the artifact, not the tick or the answer.
 await page.locator(".tg-node", { hasText: "Port the code" }).first().click();
@@ -279,6 +284,12 @@ assert.equal(await page.locator(".props .ask-uses").getByText("every_file_is_in_
 // The folded settings open, and stay open.
 await page.locator(".props .more-settings > summary").click();
 await page.locator(".props .field", { hasText: "Kind" }).waitFor();
+// What is set in there shows on the fold, so that a step that starts by hand does not look like one that does not.
+assert.equal(await page.locator(".props .more-set").count(), 0);
+await page.locator(".props .field", { hasText: "Starts" }).locator("select").selectOption("manual");
+assert.equal((await page.locator(".props .more-set").innerText()).trim(), "1 set");
+await page.locator(".props .field", { hasText: "Starts" }).locator("select").selectOption("automatic");
+await page.locator(".props .more-set").waitFor({ state: "detached" });
 await page.locator(".tg-node", { hasText: "All files mapped?" }).first().click();
 await page.locator(".props .field", { hasText: "Kind" }).waitFor();
 await page.locator(".props").getByText(/A person decides here: each outgoing flow is a button/).waitFor();

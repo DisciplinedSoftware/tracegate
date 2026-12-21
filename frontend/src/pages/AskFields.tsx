@@ -71,8 +71,10 @@ export function AskFields({ node, graph, gate, onNode }: { node: GNode; graph: G
   const write = (next: Row[]) => {
     // A statement or a question is named after its words, apart from the names already taken.
     const taken = new Set<string>();
-    const named = next.map((r) => {
-      let name = r.named || r.kind === "artifact" ? r.name : tidy(r.description) || "";
+    const named = next.map((r, i) => {
+      // Words that give no name (symbols, another alphabet) still get one, once there are words.
+      const fallback = r.description.trim() ? `${r.kind === "confirm" ? "confirm" : "answer"}_${i + 1}` : "";
+      let name = r.named || r.kind === "artifact" ? r.name : tidy(r.description).replace(/^_+|_+$/g, "") || fallback;
       if (!r.named && r.kind !== "artifact" && name) {
         const base = name;
         for (let n = 2; taken.has(name); n++) name = `${base}_${n}`;
@@ -135,6 +137,9 @@ export function AskFields({ node, graph, gate, onNode }: { node: GNode; graph: G
             )}
             <input className="ask-words" value={r.description} placeholder={what.words} aria-label={`Ask ${i + 1} description`} onChange={(e) => patch(i, { description: e.target.value })} />
             {twice[i] && <small className="muted">This name is already asked for here.</small>}
+            {gate && r.kind !== "artifact" && r.required && i === rows.findIndex((x) => x.kind !== "artifact" && x.required) && (
+              <small className="muted">Required whichever way out is taken, "no" included: untick required for what only a "yes" needs.</small>
+            )}
           </div>
         );
       })}

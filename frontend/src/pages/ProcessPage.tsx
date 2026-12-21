@@ -786,7 +786,7 @@ const MORE_KEY = "tracegate.moreSettings";
 /** The settings of a step that few steps need (its BPMN kind, how it starts and closes, repeats,
  * variables of its own…): folded away for a plain task or gate, and shown as they are for the
  * other kinds. Whether the fold is open is remembered. */
-function MoreSettings({ fold, children }: { fold: boolean; children: ReactNode }) {
+function MoreSettings({ fold, set, children }: { fold: boolean; set: number; children: ReactNode }) {
   const [open, setOpen] = useState(() => {
     try {
       return localStorage.getItem(MORE_KEY) === "open";
@@ -809,7 +809,14 @@ function MoreSettings({ fold, children }: { fold: boolean; children: ReactNode }
         }
       }}
     >
-      <summary>More settings</summary>
+      <summary>
+        More settings
+        {set > 0 && (
+          <span className="more-set" title="Settings in here that are not at their default">
+            {set} set
+          </span>
+        )}
+      </summary>
       {children}
     </details>
   );
@@ -999,6 +1006,12 @@ function Properties(props: {
     // theirs, since those are what makes them what they are.
     const plainTask = isTask && ["", "manual", "user", "service"].includes(String(data.task_type ?? "")) && !ownWork;
     const plainStep = plainTask || ["bpmn:exclusiveGateway", "bpmn:inclusiveGateway", "bpmn:parallelGateway"].includes(node.kind);
+    // What is set among the folded settings, so that a step that starts by hand, repeats or maps
+    // variables does not look like one that does not.
+    const beyond =
+      (node.trigger !== undefined && node.trigger !== (kind?.default_trigger ?? "automatic") ? 1 : 0) +
+      (node.auto_complete !== undefined ? 1 : 0) +
+      Object.keys(data).filter((k) => !["asks", "uses", "external", "task_type"].includes(k)).length;
     // Attachments belong to saved nodes; a node added seconds ago may not be on the server yet.
     const savedOnServer = !!process.graph.nodes.find((n) => n.id === node.id);
     return (
@@ -1034,7 +1047,7 @@ function Properties(props: {
         {byPerson || Array.isArray(data.asks) || Array.isArray(data.uses) ? (
           <AskFields key={`asks-${node.id}`} node={node} graph={graph} gate={isGate} onNode={(change) => patchNode(node.id, change)} />
         ) : null}
-        <MoreSettings fold={plainStep}>
+        <MoreSettings fold={plainStep} set={beyond}>
         <Field label="Kind">
           <select value={node.kind} disabled={boundary} title={boundary ? "A boundary event stays a boundary event; remove it and add another element instead." : undefined} onChange={(e) => changeKind(e.target.value)}>
             <optgroup label="BPMN 2.0">

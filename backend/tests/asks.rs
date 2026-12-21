@@ -302,12 +302,59 @@ fn a_step_asks_to_confirm_and_to_answer_and_is_not_closed_before() {
     run(
         &app,
         "state_close",
-        json!({ "item_id": again, "node_id": "ready", "outcome": "no", "answers": { "tests_pass": true, "version": "3.0" } }),
+        json!({ "item_id": again, "node_id": "ready", "outcome": "no",
+                "answers": { "tests_pass": true, "version": "3.0", "notes_sent": true, "comment": "not yet" } }),
     );
     run(&app, "state_close", json!({ "item_id": again, "node_id": "fix" }));
     hand_in(&app, &again, "changelog", "CHANGELOG.md", "## 3.0.1");
     let refused = fails(&app, "state_close", json!({ "item_id": again, "node_id": "ready", "outcome": "yes" }));
     assert!(refused.contains("asks to confirm 'tests_pass'"), "{refused}");
+    // What the second stay leaves is its own: the optional tick and remark of the first are not
+    // read as given again, nor is the first changelog.
+    let second = run(
+        &app,
+        "state_close",
+        json!({ "item_id": again, "node_id": "ready", "outcome": "yes", "answers": { "tests_pass": true, "version": "3.0.1" } }),
+    );
+    assert_eq!(second["variables"]["ready"]["answers"], json!({ "tests_pass": true, "version": "3.0.1" }));
+    let evidence = second["variables"]["ready"]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+}
+
+#[test]
+fn a_stay_that_is_given_nothing_does_not_keep_what_an_earlier_stay_was_given() {
+    let app = App::temporary().unwrap();
+    let source = r#"
+name: Notes
+nodes:
+  - { id: start, kind: "bpmn:startEvent", name: Start }
+  - id: note
+    kind: bpmn:task
+    name: Take a note
+    data:
+      asks:
+        - { name: seen, type: confirm, description: "The log was read", required: false }
+        - { name: extra, description: "Anything else", required: false }
+  - { id: enough, kind: "bpmn:exclusiveGateway", name: Enough? }
+  - { id: end, kind: "bpmn:endEvent", name: End }
+edges:
+  - { from: start, to: note }
+  - { from: note, to: enough }
+  - { from: enough, to: end, name: "yes" }
+  - { from: enough, to: note, name: "no" }
+"#;
+    let p = run(&app, "process_create", json!({ "source": source }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "n1" }))["id"].as_str().unwrap().to_string();
+    hand_in(&app, &id, "extra", "extra.txt", "more");
+    let first = run(&app, "state_close", json!({ "item_id": id, "node_id": "note", "answers": { "seen": true } }));
+    assert_eq!(first["variables"]["note"]["answers"], json!({ "seen": true }));
+    assert_eq!(first["variables"]["note"]["evidence"][0]["role"], "extra");
+    run(&app, "state_close", json!({ "item_id": id, "node_id": "enough", "outcome": "no" }));
+    // The second time nothing is ticked and nothing handed in: a condition reading note.answers.seen
+    // must not find the tick of the first time.
+    let second = run(&app, "state_close", json!({ "item_id": id, "node_id": "note" }));
+    assert!(second["variables"]["note"].get("answers").is_none(), "{}", second["variables"]["note"]);
+    assert!(second["variables"]["note"].get("evidence").is_none(), "{}", second["variables"]["note"]);
 }
 
 #[test]
