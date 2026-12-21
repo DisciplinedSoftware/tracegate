@@ -1004,6 +1004,11 @@ impl Node {
     pub fn asks(&self) -> Vec<Ask> {
         self.data.get("asks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
     }
+    /// A command that waits to be started by hand and asks for artifacts: a person hands them in
+    /// while it waits, and starting it runs the command on them.
+    pub fn checks_hand_ins(&self) -> bool {
+        self.role() == Role::Action && self.run().is_some() && self.trigger() == Trigger::Manual && !self.asks().is_empty()
+    }
     /// The artifacts handed in earlier that this step is shown (`data.uses`): their names.
     pub fn uses(&self) -> Vec<String> {
         match self.data.get("uses") {
@@ -1788,9 +1793,43 @@ impl Graph {
             if asks.is_empty() {
                 continue;
             }
-            if n.performer(self) != "person" {
+            // A command that waits to be started by hand can ask too: what is handed in while it
+            // waits is given to the command as files, which checks it.
+            let checked = n.checks_hand_ins();
+            if checked {
+                if n.multi_instance().is_some() || n.loop_spec().is_some() {
+                    return Err(AppError::invalid(format!(
+                        "'{}' asks for artifacts for its command and repeats: a step that repeats cannot ask, since each of its runs would need its own",
+                        n.label()
+                    )));
+                }
+                let roles: std::collections::BTreeSet<String> = n
+                    .run()
+                    .and_then(|r| r.result)
+                    .iter()
+                    .flat_map(|c| c.outcomes.values())
+                    .flat_map(|o| o.evidence.iter().cloned())
+                    .collect();
+                for ask in &asks {
+                    if !ask.kind.is_artifact() {
+                        return Err(AppError::invalid(format!(
+                            "'{}' asks to {} '{}', but a command closes it: only a step a person closes asks for a tick or an answer. A command is given files (type: artifact)",
+                            n.label(),
+                            if ask.kind == AskType::Confirm { "confirm" } else { "answer" },
+                            ask.name
+                        )));
+                    }
+                    if roles.contains(&ask.name) {
+                        return Err(AppError::invalid(format!(
+                            "'{}' asks for '{}' and its command's result names evidence of that role too: give one of the two another name",
+                            n.label(),
+                            ask.name
+                        )));
+                    }
+                }
+            } else if n.performer(self) != "person" {
                 return Err(AppError::invalid(format!(
-                    "'{}' asks for artifacts, but no person closes it (it is done by {}): only a manual action or a manual gate asks. A command hands its artifacts in as the evidence of its result contract (run.result)",
+                    "'{}' asks for artifacts, but no person closes it (it is done by {}): only a manual action or a manual gate asks, or a command that waits to be started by hand (trigger: manual), which is given what is handed in. A command hands its artifacts in as the evidence of its result contract (run.result)",
                     n.label(),
                     match n.performer(self) {
                         "worker" => "a worker",

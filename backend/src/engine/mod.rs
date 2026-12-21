@@ -118,10 +118,32 @@ fn fingerprint(vars: &Vars) -> String {
 }
 
 /// The command of an action as a worker receives it, with `${...}` filled in from what the state sees.
+/// The result of a command with what was handed in for it to check: the documents and their
+/// SHA-256 as the job was queued with them, the server's own record (whatever the command wrote
+/// under that name).
+fn with_handed(mut result: Value, spec: &Value) -> Value {
+    let handed: Vec<Value> = spec["given"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|g| g["handed"] == json!(true))
+        .map(|g| json!({ "role": g["name"], "document_id": g["document_id"], "sha256": g["sha256"], "name": g["file"], "verified": "bytes" }))
+        .collect();
+    if let Some(object) = result.as_object_mut() {
+        if handed.is_empty() {
+            object.remove("handed");
+        } else {
+            object.insert("handed".into(), json!(handed));
+        }
+    }
+    result
+}
+
 /// The artifacts the command is given as files, frozen in its job as it is queued (`spec.given`):
 /// every attempt gets these bytes, and a protected command's fingerprint covers them.
-fn add_given(tx: &rusqlite::Transaction, item_id: &str, node: &Node, rendered: &mut Value) -> Result<()> {
-    let given = crate::asks::given(tx, item_id, node)?;
+fn add_given(tx: &rusqlite::Transaction, item_id: &str, node: &Node, visit: &Visit, rendered: &mut Value) -> Result<()> {
+    let given = crate::asks::given(tx, item_id, node, visit)?;
     if !given.is_empty() && rendered.is_object() {
         rendered["given"] = json!(given);
     }
@@ -1511,7 +1533,7 @@ impl<'a> Run<'a> {
             Ok(v) => ("queued", String::new(), v),
         };
         add_script(&mut rendered, script_of);
-        add_given(tx, &self.item.id, node, &mut rendered)?;
+        add_given(tx, &self.item.id, node, visit, &mut rendered)?;
         if !locals.is_empty() {
             rendered["locals"] = Value::Object(locals);
         }
@@ -3331,6 +3353,10 @@ pub fn start_state(ctx: &Ctx, item: &mut Item, graph: &Graph, visit: &Visit, act
         _ => return Err(AppError::conflict(format!("'{}' is already closed", visit.node_name))),
     }
     gates::check_manual(ctx, item, graph, visit, false)?;
+    // A command that checks what is handed in runs once that is there.
+    if let Some(node) = graph.node(&visit.node_id) {
+        crate::asks::starting(ctx.tx, node, visit)?;
+    }
     ctx.tx.execute(
         "UPDATE visits SET status = 'active', started_at = ?2, started_by = 'manual', start_actor = ?3 WHERE id = ?1",
         params![visit.id, now(), actor],
@@ -4281,7 +4307,7 @@ pub fn work_done(ctx: &Ctx, job: &Job, result: Option<Value>, exit_code: Option<
         let mut run = Run::new(ctx, &graph, &mut item, &mut nothing)?;
         let visit = run.visit(&job.visit_id)?;
         if let Some(node) = graph.node(&job.node_id) {
-            run.store_result(&visit, node, result)?;
+            run.store_result(&visit, node, with_handed(result, &job.spec))?;
         }
         // What a script reports becomes variables themselves, not a result under the task's id.
         if job.spec.get("script").is_some() {
@@ -4504,7 +4530,7 @@ pub fn retry_job(ctx: &Ctx, job: &Job) -> Result<()> {
     }
     add_script(&mut rendered, graph.node(&job.node_id));
     if let Some(node) = graph.node(&job.node_id) {
-        add_given(ctx.tx, &job.item_id, node, &mut rendered)?;
+        add_given(ctx.tx, &job.item_id, node, &visit, &mut rendered)?;
     }
     if !locals.is_empty() {
         rendered["locals"] = Value::Object(locals);

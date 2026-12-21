@@ -17,6 +17,12 @@
 //! answer (`type: text`). These come with the close itself (`answers` of state_close), are checked
 //! in the same place, and are kept as `<node id>.answers.<name>`: `true`, or the text.
 //!
+//! A step whose command waits to be started by hand (`run` with `trigger: manual`) can ask for
+//! artifacts too: the person hands them in while it waits, starting it is refused until they are
+//! there, and the command is given them as files and decides. What it was given is kept as
+//! `<node id>.handed`. While the command is queued or running nothing is handed in or taken back;
+//! once it has failed, another file can be, and running it again gives it that one.
+//!
 //! A later step that names an artifact in `data.uses` is shown the latest one of that name: handed
 //! in by a person, or left as evidence of that role by an accepted result. When that step runs a
 //! command, the command is given those artifacts as files (`given`, and the worker's `$TG_GIVEN`).
@@ -159,7 +165,14 @@ pub fn target(
         .filter(asking)
         .collect();
     match open.as_slice() {
-        [one] => Ok(one.clone()),
+        [one] => {
+            if let Some(node) = graph.node(&one.node_id)
+                && let Some(why) = open_for_hand_in(tx, node, one)?
+            {
+                return Err(AppError::conflict(why));
+            }
+            Ok(one.clone())
+        }
         [] => Err(AppError::conflict(format!(
             "no open step of '{}' asks for '{ask}'{}: an artifact is handed in while the step that asks for it is open",
             item.name,
@@ -235,7 +248,7 @@ pub fn latest(tx: &Transaction, item_id: &str, name: &str) -> Result<Option<Valu
 /// step `uses`. The list is frozen in the job (`spec.given`) with each document and its SHA-256,
 /// so every attempt of the job gets the same bytes and the job says which ones. A file has
 /// `file` (its name), `sha256` and `size`; a link has `locator` and is given as its address only.
-pub fn given(tx: &Transaction, item_id: &str, node: &Node) -> Result<Vec<Value>> {
+pub fn given(tx: &Transaction, item_id: &str, node: &Node, visit: &Visit) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for name in node.uses() {
         let Some(doc) = latest(tx, item_id, &name)? else { continue };
@@ -249,7 +262,62 @@ pub fn given(tx: &Transaction, item_id: &str, node: &Node) -> Result<Vec<Value>>
         }
         out.push(one);
     }
+    // What was handed in to this stay for the command to check, oldest first: the latest of a
+    // name is the one `$TG_GIVEN_<NAME>` names.
+    if node.checks_hand_ins() {
+        for doc in handed_in(tx, &visit.id)?.into_iter().filter(|d| d.kind == "file") {
+            out.push(json!({
+                "name": doc.ask, "document_id": doc.id, "from": node.id, "handed": true,
+                "file": doc.name, "sha256": doc.sha256, "size": doc.size,
+            }));
+        }
+    }
     Ok(out)
+}
+
+/// A person is starting `visit`, whose step has a command that checks what is handed in: every
+/// artifact it requires must be there.
+pub fn starting(tx: &Transaction, node: &Node, visit: &Visit) -> Result<()> {
+    if !node.checks_hand_ins() {
+        return Ok(());
+    }
+    let docs = handed_in(tx, &visit.id)?;
+    let missing: Vec<String> = node
+        .asks()
+        .iter()
+        .filter(|a| a.required && !docs.iter().any(|d| d.ask.as_deref() == Some(a.name.as_str())))
+        .map(named)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::conflict(format!(
+        "'{}' asks for {} before its command runs: hand {} in first (document_add with item_id and ask)",
+        visit.node_name,
+        missing.join(", "),
+        if missing.len() == 1 { "it" } else { "them" }
+    )))
+}
+
+/// Whether what `visit` asks for can be handed in or taken back now. A step a person closes takes
+/// it while it is open. A step whose command checks it takes it while it waits to be started, and
+/// again once its command has failed, to be run again on what is handed in then: never while the
+/// command is queued or running, which was given the files as they were.
+pub fn open_for_hand_in(tx: &Transaction, node: &Node, visit: &Visit) -> Result<Option<String>> {
+    if !node.checks_hand_ins() || visit.status == "pending" {
+        return Ok(None);
+    }
+    let busy: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE visit_id = ?1 AND kind = 'command' AND status IN ('queued', 'claimed', 'running')",
+        [&visit.id],
+        |r| r.get(0),
+    )?;
+    Ok((busy > 0).then(|| {
+        format!(
+            "'{}' is being checked by its command, which was given what was handed in: it takes another file once that has ended",
+            visit.node_name
+        )
+    }))
 }
 
 /// What an open step uses of what was handed in before it: per name, the latest one, or nothing yet.

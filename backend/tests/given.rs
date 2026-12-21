@@ -158,3 +158,150 @@ fn a_command_prepared_again_is_told_again_which_file_it_is_given() {
     assert_eq!(again["status"], "queued");
     assert_eq!(again["spec"]["given"][0]["document_id"], first["id"]);
 }
+
+/// A report a person hands in and a command checks: the step waits to be started, and a report
+/// that does not pass sends the run back to it.
+const CHECKED: &str = r#"
+name: Report checked by a command
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: check
+    kind: "bpmn:task"
+    name: Hand in the report
+    description: Hand in the report; it is checked for the word valid.
+    trigger: manual
+    data:
+      asks:
+        - { name: report, description: "The report" }
+    run:
+      command: 'grep -q valid "$TG_GIVEN_REPORT"'
+      retries: 0
+      ALLOW
+  - { id: passed, kind: "bpmn:exclusiveGateway", name: Passed? }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: passed }
+  - { from: passed, to: end, name: "yes", condition: check.ok }
+  - { from: passed, to: check, name: "no", condition: "not check.ok" }
+"#;
+
+fn fails(app: &App, op: &str, input: Value) -> String {
+    match app.run(op, input.clone(), "cli") {
+        Ok(v) => panic!("{op} {input} should have failed, gave {v}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn report(app: &App, id: &str, text: &str) -> Value {
+    run(app, "document_add", json!({ "item_id": id, "ask": "report", "name": "report.txt", "text": text, "author": "ann" }))
+}
+
+#[test]
+fn a_command_checks_what_is_handed_in_and_a_refusal_asks_for_it_again() {
+    let app = Arc::new(App::temporary().unwrap());
+    let p = run(&app, "process_create", json!({ "source": CHECKED.replace("ALLOW", "allow_failure: true") }));
+    assert!(p["warnings"].as_array().is_none_or(|w| w.is_empty()), "{}", p["warnings"]);
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "r1" }))["id"].as_str().unwrap().to_string();
+
+    // The step waits to be started and says what it asks for; nothing goes by itself yet.
+    let view = item(&app, &id);
+    let a = &view["tracking"]["actions"][0];
+    assert_eq!(a["action"], "start", "{a}");
+    assert_eq!(a["asks"][0]["name"], "report");
+    assert_eq!(view["tracking"]["automated"], false);
+    let refused = fails(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
+    assert!(refused.contains("asks for 'report' (The report) before its command runs"), "{refused}");
+    // A command reads a file, not an address.
+    let refused =
+        fails(&app, "document_add", json!({ "item_id": id, "ask": "report", "name": "r", "url": "https://example.test/r" }));
+    assert!(refused.contains("hand in a file, which the command is given, not a link"), "{refused}");
+
+    // A report that does not pass: the command says so, and the run is back at the step, which asks anew.
+    report(&app, &id, "draft\n");
+    run(&app, "state_start", json!({ "item_id": id, "node_id": "check", "actor": "ann" }));
+    // While the command has it, nothing is handed in or taken back.
+    let refused = fails(&app, "document_add", json!({ "item_id": id, "ask": "report", "name": "late.txt", "text": "valid" }));
+    assert!(refused.contains("is being checked by its command"), "{refused}");
+    work(&app);
+    let view = item(&app, &id);
+    assert_eq!(view["variables"]["check"]["ok"], false);
+    let a = &view["tracking"]["actions"][0];
+    assert_eq!((a["node_id"].as_str(), a["action"].as_str()), (Some("check"), Some("start")), "{a}");
+    assert_eq!(a["asks"][0]["documents"], json!([]), "a new stay asks anew");
+    let refused = fails(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
+    assert!(refused.contains("before its command runs"), "{refused}");
+
+    // One that passes: the run goes on, and the step says which bytes its command was given.
+    let good = report(&app, &id, "valid\n");
+    run(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
+    work(&app);
+    let view = item(&app, &id);
+    assert_eq!(view["status"], "completed", "{}", view["tracking"]);
+    let check = &view["variables"]["check"];
+    assert_eq!(check["ok"], true);
+    assert_eq!(
+        check["handed"],
+        json!([{ "role": "report", "document_id": good["id"], "sha256": good["sha256"],
+                                         "name": "report.txt", "verified": "bytes" }])
+    );
+}
+
+#[test]
+fn a_failed_check_takes_another_file_and_runs_again_on_it() {
+    let app = Arc::new(App::temporary().unwrap());
+    let p = run(&app, "process_create", json!({ "source": CHECKED.replace("ALLOW", "allow_failure: false") }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "r2" }))["id"].as_str().unwrap().to_string();
+    let draft = report(&app, &id, "draft\n");
+    run(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
+    // Queued: what the command was given stays as it is.
+    let refused = fails(&app, "document_delete", json!({ "document_id": draft["id"] }));
+    assert!(refused.contains("is being checked by its command"), "{refused}");
+    work(&app);
+    let job = run(&app, "job_list", json!({ "item_id": id }))["jobs"][0].clone();
+    assert_eq!(job["status"], "failed", "{job}");
+    let view = item(&app, &id);
+    assert_eq!(view["tracking"]["actions"][0]["node_id"], "check");
+    assert!(view["variables"].get("check").is_none(), "a failed command leaves no result");
+
+    // The step is still open, its command ended: another file is taken, and the command run again on it.
+    let good = report(&app, &id, "valid\n");
+    run(&app, "job_retry", json!({ "job_id": job["id"] }));
+    let again = run(&app, "job_get", json!({ "job_id": job["id"] }));
+    let given = again["spec"]["given"].as_array().unwrap();
+    assert_eq!(given.len(), 2, "both hand-ins of the stay: {given:?}");
+    assert_eq!(given[1]["document_id"], good["id"], "the latest is the one $TG_GIVEN_REPORT names");
+    work(&app);
+    let view = item(&app, &id);
+    assert_eq!(view["status"], "completed", "{}", view["tracking"]);
+    assert_eq!(view["variables"]["check"]["handed"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn what_a_command_cannot_be_asked_for_is_refused_when_the_process_is_saved() {
+    let app = App::temporary().unwrap();
+    let refused = |source: String| fails(&app, "process_create", json!({ "source": source }));
+    let base = CHECKED.replace("ALLOW", "allow_failure: true");
+    // Without waiting to be started, the command would run before anything is handed in.
+    let e = refused(base.replace("    trigger: manual\n", ""));
+    assert!(e.contains("or a command that waits to be started by hand (trigger: manual)"), "{e}");
+    // A command is given files: it reads no tick and no answer.
+    let e = refused(base.replace(
+        "- { name: report, description: \"The report\" }",
+        "- { name: read, type: confirm, description: \"I read it\" }",
+    ));
+    assert!(e.contains("asks to confirm 'read', but a command closes it"), "{e}");
+    // One name cannot be both what is handed in and what the command's result leaves.
+    let e =
+        refused(base.replace(
+            "allow_failure: true",
+            "result: { version: 1, outcomes: { fine: { exit_codes: [0], evidence: [report] } } }",
+        ));
+    assert!(e.contains("asks for 'report' and its command's result names evidence of that role too"), "{e}");
+    // Each run of a repeated step would need its own.
+    let e = refused(base.replace(
+        "    data:\n      asks:",
+        "    data:\n      multi_instance: { collection: modules, element: module }\n      asks:",
+    ));
+    assert!(e.contains("and repeats"), "{e}");
+}

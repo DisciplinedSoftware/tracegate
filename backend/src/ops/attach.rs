@@ -412,6 +412,12 @@ fn document_add(ctx: &Ctx, mut input: DocumentAddInput) -> Result<Document> {
     let item = db::load_item(ctx.tx, &item_id)?;
     let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
     let visit = crate::asks::target(ctx.tx, &item, &graph, &ask, input.node_id.as_deref(), input.visit_id.as_deref())?;
+    if input.url.is_some() && graph.node(&visit.node_id).is_some_and(|n| n.checks_hand_ins()) {
+        return Err(AppError::invalid(format!(
+            "'{}' has a command check '{ask}': hand in a file, which the command is given, not a link",
+            visit.node_name
+        )));
+    }
     input.node_id = Some(visit.node_id.clone());
     input.visit_id = Some(visit.id.clone());
     let doc = add_document(ctx, input)?;
@@ -596,6 +602,19 @@ fn document_delete(ctx: &Ctx, input: DocumentIdInput) -> Result<Value> {
             "the document '{}' was handed in as '{ask}' at a step that has been closed since: it is part of the run's record",
             d.name
         )));
+    }
+    // What a command is checking, or has checked, stays as it was given.
+    if let (Some(_), Some(visit_id), Some(item_id)) = (&d.ask, &d.visit_id, &d.item_id)
+        && let Ok(visit) = db::load_visit(ctx.tx, visit_id)
+        && visit.status != "closed"
+    {
+        let item = db::load_item(ctx.tx, item_id)?;
+        let graph = crate::snapshot::graph_of_item(ctx.tx, &item)?;
+        if let Some(node) = graph.node(&visit.node_id)
+            && let Some(why) = crate::asks::open_for_hand_in(ctx.tx, node, &visit)?
+        {
+            return Err(AppError::conflict(why));
+        }
     }
     // Its content stays too while anything else refers to it, and goes with storage_collect after.
     ctx.tx.execute("DELETE FROM documents WHERE id = ?1", [&d.id])?;
