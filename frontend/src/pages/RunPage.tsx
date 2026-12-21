@@ -283,12 +283,18 @@ function StepCard(props: { item: ItemView; action: AvailableAction; actor: strin
       )}
       {refused && (
         <div className="step-buttons">
-          <button className="btn primary" onClick={() => again.mutate()} disabled={paused || busy} title={paused ? "The run is paused" : "Runs the command again, on what is handed in now"}>
+          <button
+            className="btn primary"
+            onClick={() => again.mutate()}
+            disabled={paused || busy || missing.length > 0}
+            title={paused ? "The run is paused" : (why ?? "Runs the command again, on what is handed in now")}
+          >
             <Icon name="play" size={14} /> Check again
           </button>
+          {why && <span className="muted small step-why">{why}.</span>}
         </div>
       )}
-      {mine && a.action === "close" && !needsDetails && (
+      {mine && !checked && a.action === "close" && !needsDetails && (
         <>
           <input className="note-input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Remark (optional)" aria-label={`Remark for ${a.node_name}`} />
           <div className="step-buttons">

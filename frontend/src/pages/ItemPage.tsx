@@ -239,7 +239,7 @@ export function ItemPage() {
               ) : (
                 <>
                   <p className="muted small">Select a state in the diagram to see its visits, notes and documents.</p>
-                  <h3>About this item</h3>
+                  <h3>About this run</h3>
                   {it.description && <p>{it.description}</p>}
                   <Attachments target={{ item_id: it.id }} nodeId="" label={it.name} />
                 </>

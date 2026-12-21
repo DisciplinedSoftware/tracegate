@@ -822,9 +822,15 @@ function MoreSettings({ fold, set, children }: { fold: boolean; set: number; chi
   );
 }
 
-function RunFields({ node, onNode }: { node: GNode; onNode: (change: Partial<GNode>) => void }) {
+/** A command that waits to be started and asks for files: a person hands them in, it checks them. */
+function checksHandIns(node: GNode): boolean {
+  return !!node.run && node.trigger === "manual" && Array.isArray(node.data?.asks) && (node.data?.asks as unknown[]).length > 0;
+}
+
+function RunFields({ node, onNode, asked }: { node: GNode; onNode: (change: Partial<GNode>) => void; asked?: ReactNode }) {
   const run = node.run;
   const external = node.data?.external !== undefined;
+  const checked = checksHandIns(node);
   const withoutExternal = () => {
     const data = { ...(node.data ?? {}) };
     delete data.external;
@@ -850,28 +856,49 @@ function RunFields({ node, onNode }: { node: GNode; onNode: (change: Partial<GNo
         hint={
           external
             ? "A request to the outside is made when the state starts; the state closes when its result comes back."
-            : run
-              ? "The engine queues the command when the state starts; a worker runs it and the state closes with the result."
+            : checked
+              ? "The step waits for the files asked for below. Check then runs the command on them, and the step closes with its result."
+              : run
+                ? "The engine queues the command when the state starts; a worker runs it and the state closes with the result."
               : "A manual action: the state stays open until a person closes it (GUI, API or MCP)."
         }
       >
         <select
-          value={external ? "external" : run ? "worker" : "person"}
+          value={external ? "external" : checked ? "checked" : run ? "worker" : "person"}
           onChange={(e) => {
             const choice = e.target.value;
+            // Leaving the checked hand-in: the wait goes with it, and a command that starts by itself cannot ask.
+            const trigger = checked ? undefined : node.trigger;
+            const plain = () => {
+              const data = withoutExternal();
+              if (checked && choice !== "person") delete data.asks;
+              return Object.keys(data).length ? data : undefined;
+            };
             if (choice === "external") {
-              onNode({ run: undefined, data: { ...(node.data ?? {}), external: { type: "", result: { version: 1, outcomes: {} } } } });
+              onNode({ run: undefined, trigger, data: { ...(plain() ?? {}), external: { type: "", result: { version: 1, outcomes: {} } } } });
+            } else if (choice === "checked") {
+              // A command reads files: what was asked as a tick or an answer does not come along.
+              const before = Array.isArray(node.data?.asks) ? (node.data?.asks as { type?: string }[]).filter((a) => (a.type ?? "artifact") === "artifact") : [];
+              onNode({ run: run ?? { command: "" }, trigger: "manual", data: { ...withoutExternal(), asks: before.length ? before : [{ name: "file" }] } });
             } else {
-              onNode({ run: choice === "worker" ? { command: "" } : undefined, data: withoutExternal() });
+              onNode({ run: choice === "worker" ? (run ?? { command: "" }) : undefined, trigger, data: plain() });
             }
           }}
         >
           <option value="person">A person (manual action)</option>
           <option value="worker">A worker (runs a command)</option>
+          <option value="checked">A person hands in, a command checks it</option>
           <option value="external">Outside Tracegate (a request a responder answers)</option>
         </select>
       </Field>
       {external && <ExternalFields node={node} onNode={onNode} />}
+      {checked && asked}
+      {checked && (
+        <p className="muted small help">
+          The command finds each file as <code>$TG_GIVEN_&lt;NAME&gt;</code> (the name in capitals). What it writes as <code>message</code> in <code>$TG_OUTPUT</code> is shown to the person. To send a refused file back, tick{" "}
+          <i>a failure is a result</i> below and follow the step with a gate whose flows read <code>{node.id}.ok</code>.
+        </p>
+      )}
       {run && !external && (
         <div className="run-fields">
           <Field label="Command" hint={(run.command ?? "").trim() ? undefined : "Without a command the action stays manual."}>
@@ -1001,7 +1028,7 @@ function Properties(props: {
     };
     const isGate = kind?.category === "gate";
     // A command that waits to be started: a person hands in what it checks.
-    const handInFirst = commanded && kind?.category === "action" && (node.trigger ?? kind?.default_trigger) === "manual";
+    const handInFirst = kind?.category === "action" && !ownWork && checksHandIns(node);
     // A step a person closes: what to do, and what is asked of them, lead the panel.
     const byPerson = resolved ? resolved.performer === "person" : (kind?.category === "action" || isGate) && !commanded && !ownWork;
     // A plain task or gate: the settings few steps need are folded away. Other kinds show all of
@@ -1036,38 +1063,29 @@ function Properties(props: {
             onChange={(e) => patchNode(node.id, { description: e.target.value || undefined })}
           />
         </Field>
-        {kind?.category === "action" && !ownWork && <RunFields key={`run-${node.id}`} node={node} onNode={(change) => patchNode(node.id, change)} />}
+        {kind?.category === "action" && !ownWork && (
+          <RunFields
+            key={`run-${node.id}`}
+            node={node}
+            onNode={(change) => patchNode(node.id, change)}
+            asked={<AskFields key={`asks-${node.id}-command`} node={node} graph={graph} mode="command" onNode={(change) => patchNode(node.id, change)} />}
+          />
+        )}
         {isGate && plainStep && (
           <p className="muted small decided-by">
             {resolved?.performer === "person" || !resolved
               ? outgoing > 1
                 ? "A person decides here: each outgoing flow is a button, named after the flow (select a flow to name it or to give it a condition)."
                 : "A person passes the run on here. Draw several flows out of it to offer a choice."
-              : "Decided by the conditions on its outgoing flows. Without conditions, a person decides."}
+              : "Decided by the conditions on its outgoing flows. Without conditions, a person decides."}{" "}
+            A gate runs no script itself: to have a script decide on a file, put a task before it that is performed by <i>A person hands in, a command checks it</i>, and give this gate's flows conditions on its result (<code>check.ok</code>,{" "}
+            <code>not check.ok</code>, with the task's id for <code>check</code>).
           </p>
         )}
-        {commanded && kind?.category === "action" && !ownWork && (
-          <label className="check hand-in-first" title="The step then waits: the person hands in the files it asks for and presses Check, and the command is given them.">
-            <input
-              type="checkbox"
-              checked={handInFirst}
-              onChange={(e) => {
-                // Without the wait, a command cannot ask: what it asked for goes with it.
-                const { asks: _asks, ...rest } = data;
-                patchNode(node.id, e.target.checked ? { trigger: "manual" } : { trigger: undefined, data: Object.keys(rest).length ? rest : undefined });
-              }}
-            />{" "}
-            A person hands in what the command checks
-          </label>
-        )}
-        {handInFirst && (
-          <p className="muted small decided-by">
-            The step waits for the files asked below; <b>Check</b> then runs the command, which finds each as <code>$TG_GIVEN_&lt;NAME&gt;</code> (the name in capitals). To send a refused file back, tick <i>a failure is a result</i> and
-            follow the step with a gate whose flows read <code>{node.id}.ok</code>. What the command writes as <code>message</code> in <code>$TG_OUTPUT</code> is shown to the person.
-          </p>
-        )}
-        {byPerson || handInFirst || Array.isArray(data.asks) || Array.isArray(data.uses) ? (
-          <AskFields key={`asks-${node.id}-${handInFirst}`} node={node} graph={graph} mode={handInFirst ? "command" : isGate ? "gate" : "person"} onNode={(change) => patchNode(node.id, change)} />
+        {handInFirst ? null : commanded && kind?.category === "action" && !ownWork ? (
+          <AskFields key={`uses-${node.id}`} node={node} graph={graph} mode="uses" onNode={(change) => patchNode(node.id, change)} />
+        ) : byPerson || Array.isArray(data.asks) || Array.isArray(data.uses) ? (
+          <AskFields key={`asks-${node.id}`} node={node} graph={graph} mode={isGate ? "gate" : "person"} onNode={(change) => patchNode(node.id, change)} />
         ) : null}
         <MoreSettings fold={plainStep} set={beyond}>
         <Field label="Kind">
@@ -1621,7 +1639,7 @@ function ItemsTab({ process }: { process: Process }) {
           <table className="table">
             <thead>
               <tr>
-                <th>Item</th>
+                <th>Run</th>
                 <th>Status</th>
                 <th>Current state</th>
                 <th>Progress</th>
@@ -1703,7 +1721,7 @@ function ReportTab({ process }: { process: Process }) {
       <div className="tiles">
         <div className="tile">
           <span className="tile-value">{r.items.total}</span>
-          <span className="tile-label">Items</span>
+          <span className="tile-label">Runs</span>
         </div>
         <div className="tile">
           <span className="tile-value">{r.items.in_progress}</span>

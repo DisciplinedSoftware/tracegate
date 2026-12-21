@@ -305,3 +305,87 @@ fn what_a_command_cannot_be_asked_for_is_refused_when_the_process_is_saved() {
     ));
     assert!(e.contains("and repeats"), "{e}");
 }
+
+#[test]
+fn a_failed_check_is_not_run_again_on_nothing() {
+    let app = App::temporary().unwrap();
+    let p = run(&app, "process_create", json!({ "source": CHECKED.replace("ALLOW", "allow_failure: false") }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "r3" }))["id"].as_str().unwrap().to_string();
+    let draft = report(&app, &id, "draft\n");
+    run(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
+    let job = run(&app, "job_claim", json!({ "worker": "w" }))["job"].clone();
+    run(&app, "job_fail", json!({ "job_id": job["id"], "token": job["token"], "error": "exit code 1", "log": "" }));
+    // The refused file is taken back, and nothing is handed in instead.
+    run(&app, "document_delete", json!({ "document_id": draft["id"] }));
+    let refused = fails(&app, "job_retry", json!({ "job_id": job["id"] }));
+    assert!(refused.contains("asks for 'report' (The report) before its command runs"), "{refused}");
+    assert_eq!(run(&app, "job_get", json!({ "job_id": job["id"] }))["status"], "failed");
+}
+
+#[test]
+fn a_result_contract_and_a_protected_command_keep_what_they_were_given() {
+    let app = App::temporary().unwrap();
+    // The check reports an outcome of a contract; what it was handed is kept beside it.
+    let source = CHECKED
+        .replace("ALLOW", "result: { version: 1, outcomes: { complete: { exit_codes: [0] }, lacking: { exit_codes: [1] } } }");
+    let source = source
+        .replace("condition: check.ok", "condition: check.outcome = \"complete\"")
+        .replace("condition: \"not check.ok\"", "condition: check.outcome = \"lacking\"");
+    let p = run(&app, "process_create", json!({ "source": source }));
+    assert!(p["warnings"].as_array().is_none_or(|w| w.is_empty()), "{}", p["warnings"]);
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "r4" }))["id"].as_str().unwrap().to_string();
+    let good = report(&app, &id, "valid\n");
+    run(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
+    let job = run(&app, "job_claim", json!({ "worker": "w", "capabilities": ["result_contract"] }))["job"].clone();
+    assert_eq!(job["spec"]["given"][0]["handed"], true);
+    run(
+        &app,
+        "job_complete",
+        json!({ "job_id": job["id"], "token": job["token"], "exit_code": 0,
+                "result": { "tracegate_result": 1, "operation_id": job["operation_id"], "outcome": "complete",
+                            // What the command says it was handed is not what is kept.
+                            "data": { "handed": "nothing" }, "evidence": [] } }),
+    );
+    let view = item(&app, &id);
+    assert_eq!(view["status"], "completed", "{}", view["tracking"]);
+    let check = &view["variables"]["check"];
+    assert_eq!(check["outcome"], "complete");
+    assert_eq!(check["handed"][0]["document_id"], good["id"], "{check}");
+    assert_eq!(check["handed"][0]["sha256"], good["sha256"]);
+
+    // A protected command is frozen with what it is given: its fingerprint covers the files.
+    let protected = READ.replace(
+        "command: COMMAND",
+        "command: ./deploy\n      protected: true\n      result: { version: 1, outcomes: { done: { exit_codes: [0] } } }",
+    );
+    let (id, doc) = handed(&app, &protected, "design.md");
+    run(&app, "state_close", json!({ "item_id": id, "node_id": "write" }));
+    let queued = run(&app, "job_list", json!({ "item_id": id }))["jobs"][0].clone();
+    let job = run(&app, "job_get", json!({ "job_id": queued["id"] }));
+    assert_eq!(job["spec"]["protected"], true, "{job}");
+    assert_eq!(job["spec"]["given"][0]["sha256"], doc["sha256"]);
+    assert!(job["fingerprint"].as_str().is_some_and(|f| f.len() == 64), "{job}");
+}
+
+#[test]
+fn closing_a_checked_step_by_hand_is_a_persons_word_and_says_so() {
+    let app = App::temporary().unwrap();
+    let p = run(&app, "process_create", json!({ "source": CHECKED.replace("ALLOW", "allow_failure: false") }));
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "r5" }))["id"].as_str().unwrap().to_string();
+    // Not before it is started, and not without what it asks for.
+    let refused = fails(&app, "state_close", json!({ "item_id": id, "node_id": "check" }));
+    assert!(refused.contains("has not been started yet"), "{refused}");
+    report(&app, &id, "draft\n");
+    run(&app, "state_start", json!({ "item_id": id, "node_id": "check" }));
+    let job = run(&app, "job_claim", json!({ "worker": "w" }))["job"].clone();
+    run(&app, "job_fail", json!({ "job_id": job["id"], "token": job["token"], "error": "exit code 1", "log": "" }));
+    // The command refused the file. A person who closes the step all the same passes it on their
+    // own word: the result says it was by hand and by whom, not that the command accepted it.
+    let closed = run(&app, "state_close", json!({ "item_id": id, "node_id": "check", "actor": "ann" }));
+    let check = &closed["variables"]["check"];
+    assert_eq!(check["manual"], true, "{check}");
+    assert_eq!(check["actor"], "ann");
+    assert_eq!(check["ok"], true);
+    assert!(check.get("handed").is_none(), "no command was given these and accepted them: {check}");
+    assert_eq!(check["evidence"][0]["role"], "report", "what was handed in is still on record");
+}

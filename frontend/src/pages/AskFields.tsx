@@ -65,10 +65,12 @@ function artifactsOf(graph: Graph, but: string): string[] {
 /** What a step done by a person asks of them before it is closed (files and links to hand in,
  * boxes to tick, short answers), and which artifacts handed in earlier it shows them. Rows are
  * kept here while they are typed: only complete ones go to the diagram. */
-export function AskFields({ node, graph, mode, onNode }: { node: GNode; graph: Graph; mode: "person" | "gate" | "command"; onNode: (change: Partial<GNode>) => void }) {
+export function AskFields({ node, graph, mode, onNode }: { node: GNode; graph: Graph; mode: "person" | "gate" | "command" | "uses"; onNode: (change: Partial<GNode>) => void }) {
   const gate = mode === "gate";
   // A command reads files: it is asked for no tick and no answer.
   const files = mode === "command";
+  // A command that starts by itself asks nothing: it is only given what was handed in before.
+  const usesOnly = mode === "uses";
   const set = dataSetter(node, onNode);
   const [rows, setRows] = useState<Row[]>(() => rowsOf(node));
   const write = (next: Row[]) => {
@@ -108,6 +110,24 @@ export function AskFields({ node, graph, mode, onNode }: { node: GNode; graph: G
     set({ uses: next.length ? next : undefined });
   };
   const twice = rows.map((r, i) => r.name !== "" && rows.findIndex((x) => x.name === r.name) !== i);
+  const shown = [...new Set([...available, ...uses])];
+  if (usesOnly) {
+    if (shown.length === 0) return null;
+    return (
+      <div className="bpmn-fields ask-fields">
+        <div className="ask-uses">
+          <span className="field-label" title="Each is a file the command finds as $TG_GIVEN_<NAME>">
+            Give the command what was handed in before as
+          </span>
+          {shown.map((name) => (
+            <label key={name} className="check">
+              <input type="checkbox" checked={uses.includes(name)} onChange={(e) => toggle(name, e.target.checked)} /> <code>{name}</code>
+            </label>
+          ))}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="bpmn-fields ask-fields">
       <h4>{files ? "Before the command runs, the person" : gate ? "Before deciding, the person" : "Before closing it, the person"}</h4>
@@ -128,9 +148,14 @@ export function AskFields({ node, graph, mode, onNode }: { node: GNode; graph: G
             <label className="check" title="The step cannot be closed without it">
               <input type="checkbox" checked={r.required} onChange={(e) => patch(i, { required: e.target.checked })} /> required
             </label>
-            <button type="button" className="icon-btn" aria-label={`Remove ask ${i + 1}`} onClick={() => write(rows.filter((_, j) => j !== i))}>
-              <Icon name="x" size={14} />
-            </button>
+            {/* A command that checks a hand-in asks for at least one file. */}
+            {files && rows.length === 1 ? (
+              <span />
+            ) : (
+              <button type="button" className="icon-btn" aria-label={`Remove ask ${i + 1}`} onClick={() => write(rows.filter((_, j) => j !== i))}>
+                <Icon name="x" size={14} />
+              </button>
+            )}
             {r.kind === "artifact" && (
               <input
                 className="mono ask-name"
@@ -168,8 +193,8 @@ export function AskFields({ node, graph, mode, onNode }: { node: GNode; graph: G
       </div>
       {(available.length > 0 || uses.length > 0) && (
         <div className="ask-uses">
-          <span className="field-label">Show the person what was handed in before as</span>
-          {[...new Set([...available, ...uses])].map((name) => (
+          <span className="field-label">{files ? "Give the command what was handed in before as" : "Show the person what was handed in before as"}</span>
+          {shown.map((name) => (
             <label key={name} className="check">
               <input type="checkbox" checked={uses.includes(name)} onChange={(e) => toggle(name, e.target.checked)} /> <code>{name}</code>
             </label>

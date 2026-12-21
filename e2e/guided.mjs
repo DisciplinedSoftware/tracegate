@@ -329,11 +329,83 @@ assert.deepEqual(checkedProc.warnings ?? [], []);
 // The editor says so in the step's panel, and asks for files only.
 await page.goto(`${base}/processes/${checkedProc.id}`);
 await page.locator(".tg-node", { hasText: "Hand in the report" }).first().click();
-assert.equal(await page.locator(".props").getByLabel("A person hands in what the command checks").isChecked(), true);
+const performed = page.locator(".props .field", { hasText: "Performed by" }).locator("select");
+assert.equal(await performed.inputValue(), "checked");
+assert.match(await page.locator(".props .field", { hasText: "What to do" }).locator("textarea").inputValue(), /Hand in the report/);
 await page.locator(".props .ask-fields").getByText("Before the command runs, the person").waitFor();
 assert.deepEqual(await page.locator(".props .ask-fields").getByLabel("Ask 1 kind").locator("option").allInnerTexts(), ["hands in a file"]);
 assert.equal(await page.locator(".props .ask-fields").getByRole("button", { name: "a box to tick" }).count(), 0);
-await page.locator(".props").screenshot({ path: `${shots}/checked-editor.png` });
+assert.equal(await page.locator(".props .ask-fields").getByRole("button", { name: "Remove ask 1" }).count(), 0, "it asks for one file at least");
+await page.screenshot({ path: `${shots}/checked-editor.png` });
+// The gate after it says where a script's decision comes from.
+await page.locator(".tg-node", { hasText: "Publish it?" }).first().click();
+await page.locator(".props").getByText(/A gate runs no script itself/).waitFor();
+
+// The choice made by hand, on a new process: a task done by a person becomes one whose command
+// checks a file, and back to a command that starts by itself, which asks nothing.
+const drawn = await ok("POST", "/processes", {
+  source: `name: Drawn by hand ${Date.now().toString(36)}
+nodes:
+  - { id: start, kind: "bpmn:startEvent", name: Start }
+  - { id: review, kind: "bpmn:task", name: Review the file, data: { asks: [{ name: notes }, { name: seen, type: confirm, description: "Seen" }] } }
+  - { id: end, kind: "bpmn:endEvent", name: End }
+edges:
+  - { from: start, to: review }
+  - { from: review, to: end }
+`,
+});
+const reviewNode = async () => (await ok("GET", `/processes/${drawn.id}`)).graph.nodes.find((n) => n.id === "review");
+const until = async (what, test) => {
+  for (let i = 0; i < 100; i++) {
+    if (test(await reviewNode())) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.fail(`${what}: ${JSON.stringify(await reviewNode())}`);
+};
+await page.goto(`${base}/processes/${drawn.id}`);
+await page.locator(".tg-node", { hasText: "Review the file" }).first().click();
+assert.equal(await performed.inputValue(), "person");
+await performed.selectOption("checked");
+// The files come along, the tick does not: a command reads files. The step now waits to be started.
+// (A command not written yet is not saved: until it is, the step is a person's that waits to be started.)
+await until("made a checked hand-in", (n) => n.trigger === "manual" && JSON.stringify(n.data.asks) === JSON.stringify([{ name: "notes" }]));
+await page.locator(".props .ask-fields").getByText("Before the command runs, the person").waitFor();
+await page.locator(".props .field", { hasText: "Command" }).locator("textarea").fill('test -s "$TG_GIVEN_NOTES"');
+await until("its command is saved", (n) => n.run?.command === 'test -s "$TG_GIVEN_NOTES"');
+assert.deepEqual((await ok("GET", `/processes/${drawn.id}`)).warnings ?? [], []);
+await performed.selectOption("worker");
+await until("back to a command that starts by itself", (n) => n.trigger === undefined && n.run?.command && n.data?.asks === undefined);
+assert.equal(await page.locator(".props .ask-fields h4").count(), 0, "a command that starts by itself asks nothing");
+await performed.selectOption("checked");
+await until("checked again, asking for a file", (n) => n.trigger === "manual" && n.data?.asks?.length === 1 && n.data.asks[0].name === "file");
+await page.locator(".props .field", { hasText: "Command" }).locator("textarea").fill('test -s "$TG_GIVEN_FILE"');
+await until("its command reads the file", (n) => n.run?.command === 'test -s "$TG_GIVEN_FILE"');
+
+// Its command fails for an empty file: the step stays, says so, and takes another file to check again.
+const drawnRun = await ok("POST", "/items", { process_id: drawn.id, name: "Drawn run" });
+await page.goto(`${base}/runs/${drawnRun.id}`);
+card = step("Review the file");
+writeFileSync(`${work}/empty.txt`, "");
+await card.getByLabel("File for file").setInputFiles(`${work}/empty.txt`);
+await card.getByRole("link", { name: "empty.txt" }).waitFor();
+await card.getByRole("button", { name: "Check", exact: true }).click();
+const again = card.getByRole("button", { name: "Check again" });
+await again.waitFor({ timeout: 20_000 });
+await card.getByText("Not accepted").waitFor();
+await card.getByText(/The command ended with exit code 1/).waitFor();
+// Taken back, there is nothing to check again.
+await card.getByRole("button", { name: "Remove empty.txt" }).click();
+await card.getByText("Hand in file first.").waitFor();
+assert.equal(await again.isDisabled(), true);
+await page.screenshot({ path: `${shots}/checked-failed.png` });
+writeFileSync(`${work}/full.txt`, "something\n");
+await card.getByLabel("File for file").setInputFiles(`${work}/full.txt`);
+await card.getByRole("link", { name: "full.txt" }).waitFor();
+await again.click();
+await page.getByRole("heading", { name: "Finished" }).waitFor({ timeout: 20_000 });
+assert.equal((await ok("GET", `/items/${drawnRun.id}`)).variables.review.handed[0].name, "full.txt");
+
+await page.goto(`${base}/processes/${checkedProc.id}`);
 
 await page.getByRole("button", { name: "Run", exact: true }).click();
 await page.waitForURL(/\/runs\//);

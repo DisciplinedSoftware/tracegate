@@ -89,7 +89,7 @@ assert.doesNotMatch(page.url(), /as_of=/);
 // The process's report, as of the moment: one item, not two.
 await page.goto(`${base}/processes/${signOff.id}`);
 await page.getByRole("tab", { name: "Report" }).or(page.getByRole("button", { name: "Report", exact: true })).first().click();
-const items = page.locator(".tile").filter({ hasText: "Items" }).locator(".tile-value");
+const items = page.locator(".tile").filter({ hasText: "Runs" }).locator(".tile-value");
 await items.filter({ hasText: /^2$/ }).waitFor();
 // Applied when the field is left.
 await page.getByLabel("As of").fill(local(moment));

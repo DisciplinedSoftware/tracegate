@@ -4530,6 +4530,8 @@ pub fn retry_job(ctx: &Ctx, job: &Job) -> Result<()> {
     }
     add_script(&mut rendered, graph.node(&job.node_id));
     if let Some(node) = graph.node(&job.node_id) {
+        // What it checks may have been taken back since it failed: it runs again on files, not on nothing.
+        crate::asks::starting(ctx.tx, node, &visit)?;
         add_given(ctx.tx, &job.item_id, node, &visit, &mut rendered)?;
     }
     if !locals.is_empty() {

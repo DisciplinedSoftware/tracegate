@@ -317,7 +317,7 @@ function SendDialog({ onClose }: { onClose: () => void }) {
         </p>
         {kind === "condition" ? (
           <label>
-            Item name <span className="muted">(optional: the name of the items this starts)</span>
+            Run name <span className="muted">(optional: the name of the runs this starts)</span>
             <input value={name} onChange={(e) => setName(e.target.value)} autoFocus aria-label="Item name" />
           </label>
         ) : (
@@ -451,7 +451,7 @@ export function Overview() {
       <div className="page-head">
         <div>
           <h1>Status</h1>
-          <p className="muted">Where every tracked item is in its process.</p>
+          <p className="muted">Where every run is in its process.</p>
         </div>
         <div className="page-head-actions">
           {overview.data && <span className="muted small">Updated {ago(overview.data.generated_at)}</span>}
@@ -489,7 +489,7 @@ export function Overview() {
         <div className="tiles">
           <div className="tile">
             <span className="tile-value">{s.items}</span>
-            <span className="tile-label">Items</span>
+            <span className="tile-label">Runs</span>
           </div>
           <div className="tile">
             <span className="tile-value">{s.by_status.in_progress}</span>
@@ -560,9 +560,9 @@ export function Overview() {
         <div className="empty">
           {overview.data.items.length === 0 ? (
             <>
-              <p>No items are being tracked yet.</p>
+              <p>No run has been started yet.</p>
               <p className="muted">
-                Create a process from a <Link to="/templates">template</Link>, then register an item in it.
+                Create a process from a <Link to="/templates">template</Link>, then press Run on it.
               </p>
             </>
           ) : (
@@ -574,7 +574,7 @@ export function Overview() {
           <table className="table">
             <thead>
               <tr>
-                <th>Item</th>
+                <th>Run</th>
                 <th>Process</th>
                 <th>Status</th>
                 <th>Current state</th>
