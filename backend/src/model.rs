@@ -73,9 +73,10 @@ pub struct Node {
     /// `message` + `correlation_key`, `signal`, `error`, `escalation`, `link`, `condition`
     /// (events), `interrupting` (boundary events), `called_process` (call activities),
     /// `multi_instance`, `loop`, `for_compensation`, `activity`, `set` (activities).
-    /// For a step a person closes: `asks`, the artifacts to hand in first (a list of
-    /// `{ name, description, required }`), and `uses`, the names of artifacts handed in earlier
-    /// that the step is shown.
+    /// For a step a person closes: `asks`, what the person hands in, confirms or answers first
+    /// (a list of `{ name, type, description, required }`, `type` being `artifact` (default),
+    /// `confirm` or `text`), and `uses`, the names of artifacts handed in earlier that the step
+    /// is shown.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub data: Map<String, Value>,
 }
@@ -208,20 +209,52 @@ pub struct Mandatory {
     pub inputs: Vec<String>,
 }
 
-/// An artifact a step asks the person who closes it to hand in (an entry of `data.asks`): a file,
-/// or a link. The step cannot be closed by hand until each one that is required is there.
+/// What a step asks of the person who closes it (an entry of `data.asks`): an artifact to hand in
+/// (a file or a link), a statement to confirm, or a short answer to type. The step cannot be
+/// closed by hand until each one that is required is there.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ask {
-    /// The artifact's name in this process: lower-case letters, digits and `_`. A later step that
-    /// names it in `uses` is shown the latest one handed in under this name.
+    /// Its name in this process: lower-case letters, digits and `_`. A later step that names an
+    /// artifact in `uses` is shown the latest one handed in under this name; a confirmation or an
+    /// answer is kept as `<node id>.answers.<name>`.
     pub name: String,
-    /// What is wanted, in the words shown to the person.
+    /// What kind of thing is asked. Default: an artifact.
+    #[serde(default, rename = "type", skip_serializing_if = "AskType::is_artifact")]
+    pub kind: AskType,
+    /// What is wanted, in the words shown to the person: what the artifact is, the statement to
+    /// confirm, or the question to answer.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// Whether the step can be closed without it. Default: it cannot.
     #[serde(default = "ask_required", skip_serializing_if = "Clone::clone")]
     pub required: bool,
+}
+
+/// The kinds of thing a step can ask of a person (`type` of an entry of `data.asks`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AskType {
+    /// A file or a link, handed in with document_add (`ask`) while the step is open.
+    #[default]
+    Artifact,
+    /// A statement the person ticks as true: `answers: { <name>: true }` when closing.
+    Confirm,
+    /// A short answer the person types: `answers: { <name>: "..." }` when closing.
+    Text,
+}
+
+impl AskType {
+    pub fn is_artifact(&self) -> bool {
+        *self == AskType::Artifact
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AskType::Artifact => "artifact",
+            AskType::Confirm => "confirm",
+            AskType::Text => "text",
+        }
+    }
 }
 
 fn ask_required() -> bool {
@@ -1748,7 +1781,7 @@ impl Graph {
             let Some(raw) = n.data.get("asks") else { continue };
             let asks: Vec<Ask> = serde_json::from_value(raw.clone()).map_err(|e| {
                 AppError::invalid(format!(
-                    "what '{}' asks for cannot be read ({e}): give asks as a list of {{ name, description, required }}",
+                    "what '{}' asks for cannot be read ({e}): give asks as a list of {{ name, type (artifact, confirm or text), description, required }}",
                     n.label()
                 ))
             })?;
@@ -1782,7 +1815,17 @@ impl Graph {
                 if !seen.insert(ask.name.as_str()) {
                     return Err(AppError::invalid(format!("'{}' asks for '{}' twice", n.label(), ask.name)));
                 }
-                asked.insert(ask.name.clone());
+                if ask.kind == AskType::Confirm && ask.description.trim().is_empty() {
+                    return Err(AppError::invalid(format!(
+                        "'{}' asks to confirm '{}' without saying what: give the statement as its description",
+                        n.label(),
+                        ask.name
+                    )));
+                }
+                // Only an artifact is something a later step can be shown.
+                if ask.kind.is_artifact() {
+                    asked.insert(ask.name.clone());
+                }
             }
         }
         for n in &self.nodes {

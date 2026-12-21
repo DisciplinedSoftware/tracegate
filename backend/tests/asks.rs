@@ -214,6 +214,114 @@ edges:
     assert_eq!(view["variables"]["write"]["evidence"][0]["role"], "design", "the same shape a hand-in leaves");
 }
 
+/// A step that asks the person to confirm statements and to type an answer, beside an artifact.
+const CHECKED: &str = r#"
+name: Release check
+nodes:
+  - { id: start, kind: "bpmn:startEvent" }
+  - id: ready
+    kind: "bpmn:exclusiveGateway"
+    name: Ready to release?
+    description: Go through the list, then decide.
+    data:
+      asks:
+        - { name: tests_pass, type: confirm, description: "The tests pass on the release branch" }
+        - { name: notes_sent, type: confirm, description: "The release notes were sent", required: false }
+        - { name: version, type: text, description: "The version being released" }
+        - { name: comment, type: text, required: false }
+        - { name: changelog, description: "The changelog" }
+  - { id: release, kind: "bpmn:task", name: Release }
+  - { id: fix, kind: "bpmn:task", name: Fix }
+  - { id: end, kind: "bpmn:endEvent" }
+edges:
+  - { from: start, to: ready }
+  - { from: ready, to: release, name: "yes" }
+  - { from: ready, to: fix, name: "no" }
+  - { from: release, to: end }
+  - { from: fix, to: ready }
+"#;
+
+#[test]
+fn a_step_asks_to_confirm_and_to_answer_and_is_not_closed_before() {
+    let app = App::temporary().unwrap();
+    let p = run(&app, "process_create", json!({ "source": CHECKED }));
+    assert!(p["warnings"].as_array().is_none_or(|w| w.is_empty()), "{}", p["warnings"]);
+    let id = run(&app, "item_create", json!({ "process_id": p["id"], "name": "v2" }))["id"].as_str().unwrap().to_string();
+    let a = action(&app, &id);
+    let kinds: Vec<&str> = a["asks"].as_array().unwrap().iter().map(|k| k["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["confirm", "confirm", "text", "text", "artifact"]);
+    hand_in(&app, &id, "changelog", "CHANGELOG.md", "## 2.0");
+
+    // A statement or an answer is not a document.
+    let refused = fails(&app, "document_add", json!({ "item_id": id, "ask": "tests_pass", "name": "x.md", "text": "x" }));
+    assert!(refused.contains("no open step of 'v2' asks for 'tests_pass'"), "{refused}");
+
+    // Whoever closes it: refused until what is required is confirmed and answered.
+    let close =
+        |answers: Value| json!({ "item_id": id, "node_id": "ready", "outcome": "yes", "actor": "ann", "answers": answers });
+    for source in ["rest", "mcp", "chat"] {
+        let refused = app
+            .run("state_close", json!({ "item_id": id, "node_id": "ready", "outcome": "yes" }), source)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("asks to confirm 'tests_pass' (The tests pass on the release branch)"), "{source}: {refused}");
+    }
+    let refused = fails(&app, "state_close", close(json!({ "tests_pass": false, "version": "2.0" })));
+    assert!(refused.contains("asks to confirm 'tests_pass'"), "{refused}");
+    let refused = fails(&app, "state_close", close(json!({ "tests_pass": true })));
+    assert!(refused.contains("asks for 'version' (The version being released)"), "{refused}");
+    let refused = fails(&app, "state_close", close(json!({ "tests_pass": true, "version": "  " })));
+    assert!(refused.contains("asks for 'version'"), "{refused}");
+    // Not what it asks, or not in the form it asks it.
+    let refused = fails(&app, "state_close", close(json!({ "tests_pass": true, "version": "2.0", "shipped": true })));
+    assert!(refused.contains("does not ask to confirm or answer 'shipped'"), "{refused}");
+    let refused = fails(&app, "state_close", close(json!({ "tests_pass": true, "version": "2.0", "changelog": true })));
+    assert!(refused.contains("it is an artifact"), "{refused}");
+    let refused = fails(&app, "state_close", close(json!({ "tests_pass": "yes", "version": "2.0" })));
+    assert!(refused.contains("confirmed with true"), "{refused}");
+    let refused = fails(&app, "state_close", close(json!({ "tests_pass": true, "version": 2 })));
+    assert!(refused.contains("is a text"), "{refused}");
+    assert_eq!(action(&app, &id)["node_id"], "ready", "nothing moved");
+
+    // The optional ones are left out. What was confirmed and answered is the step's, beside its evidence.
+    let moved = run(&app, "state_close", close(json!({ "tests_pass": true, "version": " 2.0 " })));
+    assert_eq!(moved["variables"]["ready"]["answers"], json!({ "tests_pass": true, "version": "2.0" }));
+    assert_eq!(moved["variables"]["ready"]["evidence"][0]["role"], "changelog");
+    assert_eq!(action(&app, &id)["node_id"], "release");
+    // The history says what was confirmed, and by whom.
+    let history = run(&app, "item_history", json!({ "item_id": id }));
+    let closed =
+        history["events"].as_array().unwrap().iter().find(|e| e["kind"] == "closed" && e["node_id"] == "ready").unwrap().clone();
+    assert!(closed["text"].as_str().unwrap().contains("confirmed 'tests_pass'"), "{closed}");
+    assert!(closed["text"].as_str().unwrap().contains("'version' = \"2.0\""), "{closed}");
+    assert_eq!(closed["actor"], "ann");
+
+    // Each stay asks anew: sent back, the list is gone through again.
+    let again = run(&app, "item_create", json!({ "process_id": p["id"], "name": "v3" }))["id"].as_str().unwrap().to_string();
+    hand_in(&app, &again, "changelog", "CHANGELOG.md", "## 3.0");
+    run(
+        &app,
+        "state_close",
+        json!({ "item_id": again, "node_id": "ready", "outcome": "no", "answers": { "tests_pass": true, "version": "3.0" } }),
+    );
+    run(&app, "state_close", json!({ "item_id": again, "node_id": "fix" }));
+    hand_in(&app, &again, "changelog", "CHANGELOG.md", "## 3.0.1");
+    let refused = fails(&app, "state_close", json!({ "item_id": again, "node_id": "ready", "outcome": "yes" }));
+    assert!(refused.contains("asks to confirm 'tests_pass'"), "{refused}");
+}
+
+#[test]
+fn a_statement_without_its_words_and_a_confirmation_shown_as_an_artifact_are_refused() {
+    let no_words = CHECKED.replace("type: confirm, description: \"The tests pass on the release branch\"", "type: confirm");
+    let e = refused(&no_words);
+    assert!(e.contains("asks to confirm 'tests_pass' without saying what"), "{e}");
+    let shown = CHECKED.replace("name: Release }", "name: Release, data: { uses: [tests_pass] } }");
+    let e = refused(&shown);
+    assert!(e.contains("uses the artifact 'tests_pass', which no step of this process asks for"), "{e}");
+    let odd = CHECKED.replace("type: text, required: false", "type: number");
+    assert!(refused(&odd).contains("cannot be read"), "{}", refused(&odd));
+}
+
 fn refused(source: &str) -> String {
     let app = App::temporary().unwrap();
     match app.run("process_create", json!({ "source": source }), "cli") {

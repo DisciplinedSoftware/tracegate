@@ -3377,6 +3377,8 @@ pub fn merge_variables(ctx: &Ctx, item: &mut Item, variables: &Vars) -> Result<(
 /// Closes an active state by hand. `outcomes` names the outgoing flow(s) to take: an edge id, an
 /// edge name, or the id or name of the next state; or one boundary event of the state, which then
 /// fires. Work the engine had handed out for the state is cancelled, with everything inside it.
+/// `answers` is what the person confirms and answers of what the step asks (see `asks`).
+#[allow(clippy::too_many_arguments)]
 pub fn close_state(
     ctx: &Ctx,
     item: &mut Item,
@@ -3385,6 +3387,7 @@ pub fn close_state(
     outcomes: &[String],
     actor: &str,
     variables: &Vars,
+    answers: &Vars,
 ) -> Result<()> {
     match visit.status.as_str() {
         "active" => {}
@@ -3432,9 +3435,9 @@ pub fn close_state(
     }
 
     // What the step asks the person for must be there before it closes.
-    let handed_in = match node {
-        Some(n) => crate::asks::closing(ctx.tx, n, visit)?,
-        None => Vec::new(),
+    let asked = match node {
+        Some(n) => crate::asks::closing(ctx.tx, n, visit, answers)?,
+        None => crate::asks::Closing::default(),
     };
 
     on_item(ctx, item, graph, |run| {
@@ -3471,7 +3474,7 @@ pub fn close_state(
                 variables.remove(&visit.node_id).unwrap_or_else(|| json!({ "ok": true, "manual": true, "actor": actor }));
             run.store_result(visit, n, result)?;
         }
-        if !handed_in.is_empty() {
+        if !asked.evidence.is_empty() || !asked.answers.is_empty() {
             // Under the step's name, as a result contract leaves its evidence, beside what the caller records there.
             let mut result = match variables.remove(&visit.node_id) {
                 Some(Value::Object(given)) => given,
@@ -3480,7 +3483,16 @@ pub fn close_state(
                     _ => Map::new(),
                 },
             };
-            result.insert("evidence".into(), json!(handed_in));
+            if !asked.evidence.is_empty() {
+                result.insert("evidence".into(), json!(asked.evidence));
+            }
+            if !asked.answers.is_empty() {
+                result.insert("answers".into(), Value::Object(asked.answers.clone()));
+                // With who gave them, for the history.
+                set_meta(ctx, &visit.id, |m| {
+                    m.insert("answers".into(), Value::Object(asked.answers.clone()));
+                })?;
+            }
             variables.insert(visit.node_id.clone(), Value::Object(result));
         }
         run.write_vars(Some(&visit.id), &variables)?;

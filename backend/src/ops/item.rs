@@ -871,6 +871,9 @@ struct StateCloseInput {
     /// command that did not finish, `{"<node id>": {"ok": false}}` records that it did not pass
     /// (the default is `ok: true`).
     variables: Option<Map<String, Value>>,
+    /// What the step asks the person to confirm or answer (`data.asks` of type confirm or text), by
+    /// name: `true` for a statement confirmed, a text for an answer. Kept as `<node id>.answers`.
+    answers: Option<Map<String, Value>>,
 }
 
 fn state_close(ctx: &Ctx, input: StateCloseInput) -> Result<ItemView> {
@@ -913,7 +916,7 @@ fn state_close(ctx: &Ctx, input: StateCloseInput) -> Result<ItemView> {
             visit.node_name, node.id
         )));
     }
-    engine::close_state(ctx, &mut item, &p.graph, &visit, &outcomes, actor, &variables)?;
+    engine::close_state(ctx, &mut item, &p.graph, &visit, &outcomes, actor, &variables, &input.answers.unwrap_or_default())?;
     if let Some(body) = input.note.filter(|n| !n.trim().is_empty()) {
         let at = now();
         ctx.tx.execute(
@@ -977,6 +980,19 @@ fn item_history(ctx: &Ctx, input: IdInput) -> Result<Value> {
                 "" => format!("Closed '{}'{run} with outcome '{}'", v.node_name, v.outcome_label),
                 ended => format!("'{}'{run} was {ended}: {}", v.node_name, v.meta_str("why")),
             };
+            // What the person confirmed and answered when closing it.
+            let said: Vec<String> = v
+                .meta
+                .get("answers")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| match value {
+                    Value::Bool(true) => format!("confirmed '{name}'"),
+                    other => format!("'{name}' = {other}"),
+                })
+                .collect();
+            let text = if said.is_empty() { text } else { format!("{text}; {}", said.join(", ")) };
             events.push(base(c, "closed", &v.close_actor, text));
         }
         if v.meta.get("compensated") == Some(&json!(true)) {

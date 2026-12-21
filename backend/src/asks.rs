@@ -13,15 +13,19 @@
 //! That is the shape a command's result contract leaves, so a condition written against a step
 //! done by hand still reads when the step is given a command whose contract names the same roles.
 //!
+//! A step can also ask the person to confirm a statement (`type: confirm`) or to type a short
+//! answer (`type: text`). These come with the close itself (`answers` of state_close), are checked
+//! in the same place, and are kept as `<node id>.answers.<name>`: `true`, or the text.
+//!
 //! A later step that names an artifact in `data.uses` is shown the latest one of that name: handed
 //! in by a person, or left as evidence of that role by an accepted result.
 
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::db::{self, Document, Item, Visit};
 use crate::error::{AppError, Result};
-use crate::model::{Graph, Node};
+use crate::model::{Ask, AskType, Graph, Node};
 
 /// The documents handed in during one stay in a step, oldest first.
 pub fn handed_in(tx: &Transaction, visit_id: &str) -> Result<Vec<Document>> {
@@ -43,19 +47,39 @@ fn entry(doc: &Document) -> Value {
     }
 }
 
+/// What a person closing a step leaves under the step's name.
+#[derive(Default)]
+pub struct Closing {
+    /// What was handed in, as evidence entries in the order the step asks (several of one name
+    /// in the order they came).
+    pub evidence: Vec<Value>,
+    /// What was confirmed and answered, by name.
+    pub answers: Map<String, Value>,
+}
+
+fn named(a: &Ask) -> String {
+    if a.description.is_empty() { format!("'{}'", a.name) } else { format!("'{}' ({})", a.name, a.description) }
+}
+
 /// A person is closing `visit`: every artifact its step requires must have been handed in during
-/// this stay. Gives what was handed in, as evidence entries in the order the step asks (several of
-/// one name in the order they came).
-pub fn closing(tx: &Transaction, node: &Node, visit: &Visit) -> Result<Vec<Value>> {
+/// this stay, and every statement and question it requires confirmed or answered in `answers`.
+pub fn closing(tx: &Transaction, node: &Node, visit: &Visit, answers: &Map<String, Value>) -> Result<Closing> {
     let asks = node.asks();
+    if let Some(unknown) = answers.keys().find(|k| !asks.iter().any(|a| !a.kind.is_artifact() && a.name == **k)) {
+        return Err(AppError::invalid(format!(
+            "'{}' does not ask to confirm or answer '{unknown}'{}",
+            visit.node_name,
+            if asks.iter().any(|a| a.name == *unknown) { ": it is an artifact, handed in with document_add (ask)" } else { "" }
+        )));
+    }
     if asks.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Closing::default());
     }
     let docs = handed_in(tx, &visit.id)?;
     let missing: Vec<String> = asks
         .iter()
-        .filter(|a| a.required && !docs.iter().any(|d| d.ask.as_deref() == Some(a.name.as_str())))
-        .map(|a| if a.description.is_empty() { format!("'{}'", a.name) } else { format!("'{}' ({})", a.name, a.description) })
+        .filter(|a| a.kind.is_artifact() && a.required && !docs.iter().any(|d| d.ask.as_deref() == Some(a.name.as_str())))
+        .map(named)
         .collect();
     if !missing.is_empty() {
         return Err(AppError::conflict(format!(
@@ -65,9 +89,51 @@ pub fn closing(tx: &Transaction, node: &Node, visit: &Visit) -> Result<Vec<Value
             if missing.len() == 1 { "it" } else { "them" }
         )));
     }
-    let mut out = Vec::new();
+    let mut out = Closing::default();
     for ask in &asks {
-        out.extend(docs.iter().filter(|d| d.ask.as_deref() == Some(ask.name.as_str())).map(entry));
+        let given = answers.get(&ask.name);
+        match ask.kind {
+            AskType::Artifact => {
+                out.evidence.extend(docs.iter().filter(|d| d.ask.as_deref() == Some(ask.name.as_str())).map(entry));
+            }
+            AskType::Confirm => match given {
+                Some(Value::Bool(true)) => {
+                    out.answers.insert(ask.name.clone(), json!(true));
+                }
+                Some(Value::Bool(false)) | None if !ask.required => {}
+                Some(Value::Bool(false)) | None => {
+                    return Err(AppError::conflict(format!(
+                        "'{}' asks to confirm {} before it is closed: close it with answers {{ \"{}\": true }} once that is so",
+                        visit.node_name,
+                        named(ask),
+                        ask.name
+                    )));
+                }
+                Some(other) => {
+                    return Err(AppError::invalid(format!("'{}' is confirmed with true, not with {other}", ask.name)));
+                }
+            },
+            AskType::Text => match given {
+                Some(Value::String(text)) if !text.trim().is_empty() => {
+                    if text.len() > 4000 {
+                        return Err(AppError::invalid(format!("the answer to '{}' is longer than 4,000 bytes", ask.name)));
+                    }
+                    out.answers.insert(ask.name.clone(), json!(text.trim()));
+                }
+                Some(Value::String(_)) | None if !ask.required => {}
+                Some(Value::String(_)) | None => {
+                    return Err(AppError::conflict(format!(
+                        "'{}' asks for {} before it is closed: close it with answers {{ \"{}\": \"...\" }}",
+                        visit.node_name,
+                        named(ask),
+                        ask.name
+                    )));
+                }
+                Some(other) => {
+                    return Err(AppError::invalid(format!("the answer to '{}' is a text, not {other}", ask.name)));
+                }
+            },
+        }
     }
     Ok(out)
 }
@@ -82,7 +148,8 @@ pub fn target(
     node: Option<&str>,
     visit_id: Option<&str>,
 ) -> Result<Visit> {
-    let asking = |v: &Visit| graph.node(&v.node_id).is_some_and(|n| n.asks().iter().any(|a| a.name == ask));
+    let asking =
+        |v: &Visit| graph.node(&v.node_id).is_some_and(|n| n.asks().iter().any(|a| a.kind.is_artifact() && a.name == ask));
     let open: Vec<Visit> = db::open_visits(tx, &item.id)?
         .into_iter()
         .filter(|v| v.status == "active" || v.status == "pending")
@@ -128,7 +195,7 @@ pub fn asked(tx: &Transaction, node: &Node, visit: &Visit) -> Result<Vec<Value>>
         .iter()
         .map(|a| {
             let mine: Vec<Value> = docs.iter().filter(|d| d.ask.as_deref() == Some(a.name.as_str())).map(shown).collect();
-            json!({ "name": a.name, "description": a.description, "required": a.required, "documents": mine })
+            json!({ "name": a.name, "type": a.kind.as_str(), "description": a.description, "required": a.required, "documents": mine })
         })
         .collect())
 }
